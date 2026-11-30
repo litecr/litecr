@@ -106,7 +106,7 @@ GitHub 本身就是“是否审过”的真相来源（review 的 `commit_id`、
 
 1. 用任务附带的 installation token 取 PR；已关闭、draft、作者不在名单、该 head 已有 bot review（自动任务）→ `skipped`。命令任务：命令之后 bot 已发过 review → `skipped`；否则校验评论者权限、点 👀。
 2. 浅 clone PR head 和 base，算 merge-base，取 diff。
-3. 调 LLM：默认 `claude -p`，结构化输出（`--json-schema`），只允许读文件、grep、只读 git 命令；不能改文件、不能联网。提示词与现在相同（读仓库的 AGENTS.md / CLAUDE.md 等规则，只报经过验证的 P1/P2/P3 真问题）。仓库里可放 `.github/review-bot.md` 追加审查规则。
+3. 调 LLM：默认 `claude -p`，结构化输出（`--json-schema`），只允许读 checkout 内的文件（Read/Grep/Glob），不给任何 Bash（git 的 `--output` 之类参数也能写文件），diff 和提交列表以文件形式放进 checkout；不能改文件、不能联网，环境变量只留最小集合。提示词与现在相同（读仓库的 AGENTS.md / CLAUDE.md 等规则，只报经过验证的 P1/P2/P3 真问题）。仓库里可放 `.github/review-bot.md` 追加审查规则。
 4. inline comment 只落在 diff 内的行；落不上的写进正文的 “Findings outside the diff”；422 时退化为全部写正文。
 5. 回报 `done`（带 review id）或 `failed`（带原因）。
 

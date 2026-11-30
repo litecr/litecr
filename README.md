@@ -107,7 +107,8 @@ into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and `REVIEW_AUTH
 - The App's private key stays in the Worker. Runners receive, per task, an installation token that is
   limited to the repository under review and lasts an hour.
 - Webhooks are verified with `X-Hub-Signature-256`; runners authenticate with `RUNNER_TOKEN`.
-- The reviewer cannot edit files, run project code or use the network beyond the model; it reads only the
+- The reviewer has no shell (the diff and commit list are given to it as files), cannot edit files, run
+  project code or use the network beyond the model; it reads only the
   checkout and runs with a minimal environment (no `RUNNER_TOKEN` or notification settings).
 
 ## Development

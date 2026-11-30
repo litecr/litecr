@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { github } from './github.js';
-import { buildPrompt, RESULT_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS } from './prompt.js';
+import { buildPrompt, RESULT_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, LOG_FILE } from './prompt.js';
 import { runReviewTask, parseResult } from './task.js';
 
 export { diffLines, parseResult, reviewBody } from './task.js';
@@ -43,6 +43,10 @@ async function review(repo, pr, token, config, log) {
   try {
     const diff = git(run, ['diff', '--no-color', '-U3', `${base}...${head}`]);
     if (Buffer.byteLength(diff) > config.maxDiffBytes) log('large diff', Buffer.byteLength(diff), 'bytes');
+    // The reviewer has no git: it gets the diff and the commit list as files in the (throwaway) checkout.
+    fs.mkdirSync(path.join(run, path.dirname(DIFF_FILE)), { recursive: true });
+    fs.writeFileSync(path.join(run, DIFF_FILE), diff);
+    fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
     const parsed = parseResult(await runClaude(run, buildPrompt({ bot: config.bot, repo, pr, base, head }), config));
     return { diff, summary: parsed.summary, comments: parsed.comments };
   } finally {

@@ -102,3 +102,10 @@ test('a failing model is an error, and nothing is posted', async t => {
   await assert.rejects(run({ repo: 'acme/app', pr: 1, trigger: 'auto' }), /reviewer exited 3/);
   assert.equal(gh.s.reviews['acme/app#1'].length, 0);
 });
+
+test('an auto task for an older head is skipped as superseded', async t => {
+  const { gh, run } = await setup(t);
+  const r = await run({ repo: 'acme/app', pr: 1, trigger: 'auto', headSha: 'f'.repeat(40) });
+  assert.equal(r.reason, 'superseded by a newer head');
+  assert.equal(gh.s.reviews['acme/app#1'].length, 0);
+});

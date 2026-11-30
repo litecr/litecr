@@ -116,7 +116,9 @@ export class Hub extends DurableObject {
     return (await this.app.installationToken(id, t.repo, 50 * 60 * 1000)).token;
   }
 
-  taskBody(t) { return { repo: t.repo, pr: t.pr, trigger: t.trigger, ...(t.comment_id ? { commentId: t.comment_id } : {}) }; }
+  taskBody(t) {
+    return { repo: t.repo, pr: t.pr, trigger: t.trigger, ...(t.head_sha ? { headSha: t.head_sha } : {}), ...(t.comment_id ? { commentId: t.comment_id } : {}) };
+  }
 
   /** Offers every pending task to the provider tree, oldest first. */
   async dispatch() {
@@ -130,7 +132,7 @@ export class Hub extends DurableObject {
           try {
             const r = await this.provider.offer(t);
             if (r !== 'assigned') this.save(t, {}); // keep the cascade's stage
-          } catch (e) { this.notify(`dispatching ${t.repo}#${t.pr} failed: ${e.message}`); }
+          } catch (e) { this.notify(`dispatching ${t.repo}#${t.pr} failed: ${e.message}`, 'dispatch-error'); }
         }
       } while (this.redispatch);
     } finally { this.dispatching = false; }
@@ -359,7 +361,14 @@ export class Hub extends DurableObject {
   }
 
   // ---------- notifications ----------
-  notify(text) {
+  /** With a key, the same problem is reported at most once an hour. */
+  notify(text, key) {
+    if (key) {
+      const k = 'notified:' + key;
+      const last = Number(this.sql.exec('SELECT v FROM kv WHERE k = ?', k).toArray()[0]?.v || 0);
+      if (Date.now() - last < 3600 * 1000) return;
+      this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', k, String(Date.now()));
+    }
     const msg = `${this.cfg.bot}: ${text}`;
     console.log('NOTIFY', msg);
     for (const r of this.runners()) { try { r.ws.send(JSON.stringify({ type: 'notify', text: msg })); } catch {} }

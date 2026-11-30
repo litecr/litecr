@@ -52,7 +52,7 @@ class GitHubActions {
       await this.hub.dispatchWorkflow(task, this.path, this);
       return 'assigned';
     } catch (e) {
-      this.hub.notify(`could not start the review workflow in ${this.repo}: ${e.message}`);
+      this.hub.notify(`could not start the review workflow in ${this.repo}: ${e.message}`, `dispatch:${this.path}`);
       return 'unavailable';
     }
   }
@@ -95,8 +95,9 @@ class Cascade {
     const now = Date.now();
     let st = this.stage(task);
     for (;;) {
+      task.sched[this.path] = st; // before the offer: a child that takes the task saves it with this stage
       const r = await this.children[st.i].offer(task);
-      if (r === 'assigned') { task.sched[this.path] = st; return r; }
+      if (r === 'assigned') return r;
       const last = st.i === this.children.length - 1;
       if (!last && (r === 'unavailable' || now - st.since >= this.after)) { st = { i: st.i + 1, since: now }; continue; }
       task.sched[this.path] = st;

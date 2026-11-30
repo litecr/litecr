@@ -41,14 +41,14 @@ async function startWorker(extra) {
     `GITHUB_APP_PRIVATE_KEY="${pem.trim().replace(/\n/g, '\\n')}"`, ...extra, ''].join('\n'));
   wrangler = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['wrangler', 'dev', '-c', 'wrangler.test.jsonc', '--port', String(PORT), '--ip', '127.0.0.1',
     '--env-file', envFile, '--persist-to', persist],
-    { cwd: path.join(root, 'worker'), stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
+    { cwd: path.join(root, 'worker'), stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32', detached: process.platform !== 'win32' });
   wrangler.stdout.on('data', d => wlog += d); wrangler.stderr.on('data', d => wlog += d);
   await until('wrangler dev', async () => { try { return (await fetch(BASE + '/')).ok; } catch { return false; } }, 90000);
 }
 function stopWorker() {
   if (!wrangler) return;
   if (process.platform === 'win32') { try { execFileSync('taskkill', ['/T', '/F', '/PID', String(wrangler.pid)], { stdio: 'ignore' }); } catch {} }
-  else wrangler.kill();
+  else { try { process.kill(-wrangler.pid, 'SIGTERM'); } catch { wrangler.kill(); } } // the whole group: npx, wrangler, workerd
   wrangler = null;
 }
 

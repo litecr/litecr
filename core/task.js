@@ -11,6 +11,8 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce 
   const pr = await gh('GET', `/repos/${task.repo}/pulls/${task.pr}`);
   const head = pr.head.sha;
   if (pr.state !== 'open') return { status: 'skipped', reason: 'closed', head };
+  // An auto task is for one head; once the PR moved on, the newer head's own task reviews it.
+  if (task.trigger === 'auto' && task.headSha && task.headSha !== head) return { status: 'skipped', reason: 'superseded by a newer head', head };
 
   if (task.trigger === 'command') {
     const c = await gh('GET', `/repos/${task.repo}/issues/comments/${task.commentId}`);

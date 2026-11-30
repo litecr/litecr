@@ -7,22 +7,26 @@ export const RESULT_SCHEMA = {
   },
 };
 
-// The reviewer reads code; it never changes it, runs it or goes online.
-// Reads are limited to the checkout (the reviewer's working directory: anything else needs a permission
+// The reviewer reads code; it never changes it, runs anything or goes online. No Bash at all (even
+// "read-only" git commands take flags like --output=<file>): the diff and the commit list are handed to
+// it as files inside the checkout. Reads are limited to the checkout (anything else needs a permission
 // that print mode never grants); a few system paths are denied outright as well.
-export const ALLOWED_TOOLS = 'Read(./**),Grep,Glob,LS,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git blame:*),Bash(git ls-files:*)';
-export const DISALLOWED_TOOLS = 'Edit,Write,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(//sys/**),Read(//etc/**)';
+export const ALLOWED_TOOLS = 'Read(./**),Grep,Glob,LS';
+export const DISALLOWED_TOOLS = 'Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(//sys/**),Read(//etc/**)';
+export const DIFF_FILE = '.pr-review/changes.diff';
+export const LOG_FILE = '.pr-review/commits.txt';
 
 export function buildPrompt({ bot, repo, pr, base, head }) {
   return `You are ${bot}, an automated code reviewer for GitHub pull request ${repo}#${pr.number}: "${pr.title}".
-The working directory is a checkout of the PR head (${head}). The PR's changes are \`git diff ${base}...${head}\`.
+The working directory is a checkout of the PR head (${head}). The PR's changes (\`git diff ${base}...${head}\`) are in
+${DIFF_FILE} and its commits in ${LOG_FILE}; those two files are not part of the PR.
 
 PR description:
 ${(pr.body || '(none)').slice(0, 6000)}
 
 Do this:
 1. Read the repository's AGENTS.md / CLAUDE.md / CONTRIBUTING.md / .github/copilot-instructions.md / .github/review-bot.md (root and in directories the PR touches) if present; their rules count.
-2. Read the full diff, then read the surrounding code as needed to understand it.
+2. Read the full diff (${DIFF_FILE}), then read the surrounding code as needed to understand it.
 3. Find real problems only: bugs, security issues, data loss, broken contracts/edge cases, and clear design problems, plus violations of the repo's own rules. No style nits, no naming preferences, no "consider adding tests" unless a missing test hides a real bug.
 4. Verify every suspicion against the code before reporting it. Drop anything you cannot back with a concrete scenario.
 5. Do not modify any files.
