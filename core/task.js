@@ -27,7 +27,7 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce 
     }
   } else {
     if (pr.draft) return { status: 'skipped', reason: 'draft', head };
-    if (config.authors.length && !config.authors.includes(pr.user?.login)) return { status: 'skipped', reason: `author ${pr.user?.login} not in REVIEW_AUTHORS`, head };
+    if (config.authors.length && !config.authors.includes(String(pr.user?.login).toLowerCase())) return { status: 'skipped', reason: `author ${pr.user?.login} not in REVIEW_AUTHORS`, head };
     if (await reviewedHead(gh, task.repo, task.pr, head, config.botLogin)) return { status: 'skipped', reason: 'head already reviewed', head };
   }
 

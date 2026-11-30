@@ -12,7 +12,7 @@ export function loadConfig(env = process.env) {
     botLogin: `${bot}[bot]`,
     command: `@${bot} review`,
     // Authors whose PRs are reviewed automatically; empty = everyone. Commands work for anyone with write access.
-    authors: list(env.REVIEW_AUTHORS),
+    authors: list(env.REVIEW_AUTHORS).map(s => s.toLowerCase()), // logins are case-insensitive
     api: env.GITHUB_API || 'https://api.github.com',
     gitBase: env.GITHUB_GIT_BASE || 'https://github.com',
     workDir: env.WORK_DIR || path.join(os.tmpdir(), 'pr-review-bot'),

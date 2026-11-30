@@ -109,3 +109,8 @@ test('an auto task for an older head is skipped as superseded', async t => {
   assert.equal(r.reason, 'superseded by a newer head');
   assert.equal(gh.s.reviews['acme/app#1'].length, 0);
 });
+
+test('REVIEW_AUTHORS matches logins regardless of case', async t => {
+  const { run } = await setup(t, { authors: 'Alice' });
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'auto' })).status, 'done');
+});
