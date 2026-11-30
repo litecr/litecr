@@ -77,6 +77,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         const list = s.reviews[`${m[1]}#${m[2]}`] ||= [];
         if (req.method === 'GET') return json(res, 200, list);
         if (req.headers.authorization !== 'Bearer inst-token') return json(res, 401, { message: 'bad token' });
+        if (s.refuseVerdicts && body.event !== 'COMMENT') return json(res, 422, { message: 'Can not approve your own pull request' });
         const r = { id: s.nextId++, user: { login: BOT_LOGIN, type: 'Bot' }, commit_id: body.commit_id, event: body.event, body: body.body,
           comments: (body.comments || []).map(c => ({ ...c, id: s.nextId++, replies: [], resolved: false })),
           submitted_at: new Date().toISOString(), html_url: `https://github.test/r/${s.nextId}` };

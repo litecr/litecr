@@ -71,7 +71,7 @@ npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider
 | `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
 | `ANTHROPIC_BASE_URL` | optional: an Anthropic-compatible endpoint for the in-Worker provider |
 | `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
-| `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, `APPROVE` when clean, otherwise `COMMENT`). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
+| `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, otherwise `APPROVE`, with any minor notes kept in the review; an approval also lifts an earlier request for changes). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
 
 `PROVIDER` examples:
 

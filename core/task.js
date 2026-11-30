@@ -209,11 +209,13 @@ export function reviewBody(r, config) {
   return parts.join('\n\n') + '\n\n' + footer + (r.marker ? `\n<!-- ${r.marker} -->` : '') + (block ? '\n' + block : '');
 }
 
-/** COMMENT unless the task asks for verdicts (CHECK=full): blocking -> REQUEST_CHANGES, clean -> APPROVE. */
+/**
+ * COMMENT unless the task asks for verdicts (CHECK=full): blocking -> REQUEST_CHANGES, otherwise APPROVE
+ * (minor notes stay in the review; an APPROVE also lifts an earlier REQUEST_CHANGES, which a COMMENT would not).
+ */
 export function reviewEvent(r, verdicts) {
   if (!verdicts) return 'COMMENT';
-  const v = verdictOf(r);
-  return v === 'blocking' ? 'REQUEST_CHANGES' : v === 'clean' ? 'APPROVE' : 'COMMENT';
+  return verdictOf(r) === 'blocking' ? 'REQUEST_CHANGES' : 'APPROVE';
 }
 
 export async function postReview(gh, repo, pr, r, config, { verdicts = false } = {}) {
@@ -225,10 +227,14 @@ export async function postReview(gh, repo, pr, r, config, { verdicts = false } =
     return await post(event, body, comments);
   } catch (e) {
     if (e.status !== 422) throw e;
-    // Refused. Inline comments that do not fit: every finding goes into the body (and its hidden block).
-    // A verdict GitHub will not take (e.g. on the App's own pull request): the same review as a COMMENT.
-    const all = r.comments.length ? reviewBody({ ...r, loose: [...r.comments, ...r.loose], comments: [] }, config) : body;
-    try { return await post(event, all); }
-    catch (e2) { if (e2.status !== 422 || event === 'COMMENT') throw e2; return post('COMMENT', all); }
+    // Refused. First suspect the verdict (GitHub will not take one on, e.g., the App's own pull request):
+    // the same review as a COMMENT, inline comments kept, so its threads still exist.
+    const comments = r.comments.map(c => ({ path: c.path, line: c.line, side: c.side, body: defang(c.body) }));
+    if (event !== 'COMMENT') {
+      try { return await post('COMMENT', body, comments); } catch (e2) { if (e2.status !== 422) throw e2; }
+    }
+    // Then the inline comments (a line GitHub does not accept): every finding goes into the body.
+    if (!r.comments.length) throw e;
+    return post('COMMENT', reviewBody({ ...r, loose: [...r.comments, ...r.loose], comments: [] }, config));
   }
 }

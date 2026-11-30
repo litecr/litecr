@@ -545,7 +545,7 @@ test('CHECK=full: reviews carry the verdict (REQUEST_CHANGES / APPROVE / COMMENT
   const { reviewEvent } = await import('../core/task.js');
   assert.equal(reviewEvent({ comments: [], loose: [], previous: [] }, true), 'APPROVE');
   assert.equal(reviewEvent({ comments: [], loose: [], previous: [] }, false), 'COMMENT');
-  assert.equal(reviewEvent({ comments: [{ severity: 'note' }], loose: [], previous: [] }, true), 'COMMENT');
+  assert.equal(reviewEvent({ comments: [{ severity: 'note' }], loose: [], previous: [] }, true), 'APPROVE'); // notes only: approve, notes stay in the review
 });
 
 test('checkLevel: one CHECK setting, older settings still understood', async () => {
@@ -556,4 +556,13 @@ test('checkLevel: one CHECK setting, older settings still understood', async () 
   assert.equal(checkLevel({ CHECK_MODE: 'strict' }), 'strict');
   assert.equal(checkLevel({ CHECKS: 'off', CHECK_MODE: 'strict' }), 'off');
   assert.throws(() => checkLevel({ CHECK: 'loud' }), /CHECK must be one of/);
+});
+
+test('a verdict GitHub refuses is posted as a COMMENT with its inline comments kept', async t => {
+  const { gh, run } = await setup(t);
+  gh.s.refuseVerdicts = true;
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'auto', verdicts: true })).status, 'done');
+  const [rev] = gh.s.reviews['acme/app#1'];
+  assert.equal(rev.event, 'COMMENT');
+  assert.deepEqual(rev.comments.map(c => [c.path, c.line]), [['app.js', 2]]);
 });

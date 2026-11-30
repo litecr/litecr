@@ -73,7 +73,7 @@
 - `off`：不建 Check，review 只是 COMMENT；
 - `info`：Check 只有 “No issues found” 为 success，其余 neutral；
 - `strict`：有 Blocking（新发现、仍存在或没复核到的旧发现）时 Check 为 failure，可在 ruleset 里设为必需；
-- `full`：strict，并且 review 带结论：Blocking → `REQUEST_CHANGES`，干净 → `APPROVE`，只有小问题 → `COMMENT`。GitHub 不接受该结论时（如 App 自己的 PR）退回 COMMENT。
+- `full`：strict，并且 review 带结论：Blocking → `REQUEST_CHANGES`，否则 `APPROVE`（小问题留在 review 里；只有 APPROVE 能解除之前的 REQUEST_CHANGES，COMMENT 不能）。GitHub 不接受该结论时（如 App 自己的 PR）先以 COMMENT 重发并保留 inline 评论。
 
 结论由 Worker 随任务下发（`verdicts`），审查核心按 verdict 选 event；thread 跟进不发 review。旧的 `CHECKS=off` / `CHECK_MODE=strict` 仍兼容。
 
