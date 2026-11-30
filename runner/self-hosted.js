@@ -13,7 +13,7 @@ export function startSelfHosted({ workerUrl, runnerToken, capacity = 1, name = '
     if (running.has(m.id)) return;
     const p = (async () => {
       let res;
-      try { res = await runTask(m.task, { token: m.token, config, log }); }
+      try { res = await runTask({ ...m.task, id: m.id }, { token: m.token, config: { ...config, via: 'self-hosted' }, log, attempt: `${m.id}.${m.attempt}` }); }
       catch (e) {
         res = { status: 'failed', reason: e.message };
         notify(`review of ${m.task.repo}#${m.task.pr} failed: ${e.message}`);

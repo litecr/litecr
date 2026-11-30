@@ -8,6 +8,7 @@ import { reviewWithModel } from './llm.js';
 import { github } from '../../core/github.js';
 import { runReviewTask } from '../../core/task.js';
 import { buildDiffPrompt } from '../../core/prompt.js';
+import { previousSection } from '../../core/history.js';
 
 const MAX_ATTEMPTS = 3;
 const LEASE_MS = 60 * 60 * 1000;        // no result this long after it started (claimed / assigned) = retried; > the 45-minute job timeout
@@ -238,15 +239,24 @@ export class Hub extends DurableObject {
       try {
         const token = await this.tokenFor(t);
         const gh = github({ token, api: this.cfg.api, userAgent: this.cfg.bot });
-        const config = { bot: this.cfg.bot, botLogin: `${this.cfg.bot}[bot]`, command: this.cfg.command, authors: this.cfg.authors };
-        res = await runReviewTask(this.taskBody(t), { gh, config, produce: async pr => {
-          let diff = await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' });
-          diff = typeof diff === 'string' ? diff : JSON.stringify(diff);
+        const config = { bot: this.cfg.bot, botLogin: `${this.cfg.bot}[bot]`, command: this.cfg.command, authors: this.cfg.authors,
+          api: this.cfg.api, via: 'worker', model: p.model };
+        const asText = d => (typeof d === 'string' ? d : JSON.stringify(d));
+        res = await runReviewTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async (pr, previous) => {
+          let diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' }));
           const truncated = diff.length > p.maxDiffBytes;
           if (truncated) diff = diff.slice(0, p.maxDiffBytes);
+          // What changed since the bot's previous review (fails after a force-push: then only the full diff).
+          let since = null;
+          if (previous?.lastSha && previous.lastSha !== pr.head.sha) {
+            since = await gh('GET', `/repos/${t.repo}/compare/${previous.lastSha}...${pr.head.sha}`, { accept: 'application/vnd.github.diff' })
+              .then(asText, () => null);
+            if (since && since.length > p.maxDiffBytes / 2) since = since.slice(0, p.maxDiffBytes / 2);
+          }
+          const prev = previousSection(previous, { head: pr.head.sha, sinceDiff: since ? 'the <since-last-review> block below' : null });
           const out = await reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined,
-            model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated }) });
-          return { diff, summary: out.summary, comments: out.comments };
+            model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated, previous: prev, since }) });
+          return { diff, ...out };
         } });
       } catch (e) { res = { status: 'failed', reason: e.message }; }
       await this.result(t.id, { ...res, attempt }, row => row.provider === path);

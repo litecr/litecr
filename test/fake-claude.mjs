@@ -1,16 +1,24 @@
 import fs from 'node:fs';
 // Stand-in for `claude -p` in tests: checks it was asked for read-only structured output and answers
-// with FAKE_REVIEW (JSON) or one finding on line 2 of app.js. FAKE_CLAUDE_FAIL=1 makes it fail.
+// with FAKE_REVIEW (JSON) or one finding on line 2 of app.js, marking every earlier finding it is shown
+// as fixed. FAKE_CLAUDE_FAIL=1 makes it fail; FAKE_PROMPT_LOG appends each prompt to that file.
 const args = process.argv.slice(2);
 let prompt = '';
 process.stdin.on('data', d => prompt += d);
 process.stdin.on('end', () => {
+  if (process.env.FAKE_PROMPT_LOG) fs.appendFileSync(process.env.FAKE_PROMPT_LOG, prompt + '\n=====\n');
   if (process.env.FAKE_CLAUDE_FAIL === '1') { console.error('model unavailable'); process.exit(3); }
   if (!args.includes('-p') || !args.includes('--json-schema') || !args.join(' ').includes('Edit,Write')) { console.error('bad args'); process.exit(4); }
   if (!prompt.includes('automated code reviewer')) { console.error('bad prompt'); process.exit(5); }
   if (!/^Bash,/.test(args[args.indexOf('--disallowedTools') + 1]) || !fs.readFileSync('.pr-review/changes.diff', 'utf8').includes('+++ b/app.js')) { console.error('no diff file or Bash allowed'); process.exit(7); }
   if (process.env.RUNNER_TOKEN || process.env.NOTIFY_WEBHOOK) { console.error('runner secrets leaked into the reviewer'); process.exit(6); }
-  const review = process.env.FAKE_REVIEW ? JSON.parse(process.env.FAKE_REVIEW)
-    : { summary: 'Adds app.js.', comments: [{ path: 'app.js', line: 2, body: '**[P2] off by one**\n\ndetails' }, { path: 'other.js', line: 9, body: 'outside' }] };
+  if (prompt.includes('.pr-review/since-last.diff') && !fs.existsSync('.pr-review/since-last.diff')) { console.error('since-last diff promised but missing'); process.exit(8); }
+  const refs = [...prompt.matchAll(/^- Finding #(\d+) /gm)].map(m => Number(m[1]));
+  const review = process.env.FAKE_REVIEW ? JSON.parse(process.env.FAKE_REVIEW) : {
+    summary: 'Adds app.js.',
+    comments: [{ path: 'app.js', line: 2, severity: 'blocking', body: '**[P2] off by one**\n\ndetails' }, { path: 'other.js', line: 9, severity: 'note', body: 'outside' }],
+    previous: refs.map(ref => ({ ref, status: 'fixed', note: 'the line changed' })),
+    validation: 'Read app.js and the diff.',
+  };
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: review }));
 });

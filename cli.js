@@ -32,7 +32,7 @@ if (cmd === 'runner') {
   catch (e) { log('claim failed:', e.message); process.exit(1); }
   log('task', arg, claim.task.trigger, `${claim.task.repo}#${claim.task.pr}`);
   let res;
-  try { res = await runTask(claim.task, { token: claim.token, config, log }); }
+  try { res = await runTask({ ...claim.task, id: Number(arg) }, { token: claim.token, config: { ...config, via: 'github-actions' }, log, attempt: `${arg}.${claim.attempt}` }); }
   catch (e) { res = { status: 'failed', reason: e.message }; }
   log('result', res.status, res.reason || res.reviewId || '');
   await call(`/tasks/${arg}/result`, { ...res, attempt: claim.attempt }).catch(e => log('report failed:', e.message));

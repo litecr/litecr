@@ -1,13 +1,17 @@
 // What every provider shares, with no Node-only dependencies (the Worker imports it too): deciding
 // whether a task still needs a review, anchoring findings to the diff, and posting the COMMENT review.
 // Stateless: whether a head or a command was handled is read from GitHub itself.
+import { loadPrevious } from './history.js';
+
+const MARKER = 'pr-review-bot:v1';
 
 /**
- * Runs one task. `produce(pr)` does the actual reviewing and returns {diff, summary, comments}
- * (comments: [{path, line, body}] from the model).
+ * Runs one task. `produce(pr, previous)` does the actual reviewing and returns the model's answer with the
+ * diff it reviewed: {diff, summary, comments, previous, validation}. `previous` is what the bot said in
+ * earlier rounds (core/history.js), or null. `attempt` (e.g. "12.0") goes into the hidden marker.
  * @returns {Promise<{status: 'done'|'skipped', reason?: string, reviewId?: number, head?: string, findings?: number}>}
  */
-export async function runReviewTask(task, { gh, config, log = () => {}, produce }) {
+export async function runReviewTask(task, { gh, config, log = () => {}, produce, attempt = '' }) {
   const pr = await gh('GET', `/repos/${task.repo}/pulls/${task.pr}`);
   const head = pr.head.sha;
   if (pr.state !== 'open') return { status: 'skipped', reason: 'closed', head };
@@ -32,8 +36,23 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce 
   }
 
   log('reviewing', `${task.repo}#${task.pr}@${head.slice(0, 7)}`, task.trigger);
-  const out = await produce(pr);
-  const result = anchor(out, head);
+  let previous = null;
+  try { previous = await loadPrevious(gh, config, task.repo, task.pr); }
+  catch (e) { log('could not read the previous round', e.message); }
+  const out = await produce(pr, previous);
+
+  // Revision fence: a push during the review makes this one stale; the new head has its own task.
+  const now = await gh('GET', `/repos/${task.repo}/pulls/${task.pr}`);
+  if (now.state !== 'open') return { status: 'skipped', reason: 'closed during the review', head };
+  if (now.head.sha !== head) return { status: 'skipped', reason: 'superseded by a push during the review', head };
+
+  const result = {
+    ...anchor(out, head),
+    previous: previousStatus(previous, out.previous),
+    validation: String(out.validation || ''),
+    footer: [config.via, config.model].filter(Boolean).join(' · '),
+    marker: `${MARKER} task=${task.id ?? '-'} attempt=${attempt || '-'} head=${head}`,
+  };
   const posted = await postReview(gh, task.repo, pr, result, config);
   log('posted review', posted.html_url || posted.id);
   return { status: 'done', reviewId: posted.id, head, findings: result.comments.length + result.loose.length };
@@ -78,10 +97,22 @@ export function anchor({ diff, summary, comments }, head) {
   const inline = [], loose = [];
   for (const c of comments || []) {
     const line = Number(c.line);
-    if (c.path && valid[c.path] && valid[c.path].has(line)) inline.push({ path: c.path, line, side: 'RIGHT', body: String(c.body) });
-    else loose.push(c);
+    const severity = c.severity === 'note' ? 'note' : 'blocking';
+    if (c.path && valid[c.path] && valid[c.path].has(line)) inline.push({ path: c.path, line, side: 'RIGHT', body: String(c.body), severity });
+    else loose.push({ ...c, severity });
   }
   return { summary: String(summary || ''), comments: inline, loose, head };
+}
+
+/** Earlier findings with the status the model gave them; those it did not cover are "unchecked". */
+export function previousStatus(prev, answers) {
+  if (!prev?.findings?.length) return [];
+  const by = new Map((answers || []).map(a => [Number(a.ref), a]));
+  return prev.findings.map(f => {
+    const a = by.get(f.ref);
+    const status = ['fixed', 'still_present', 'withdrawn'].includes(a?.status) ? a.status : 'unchecked';
+    return { ref: f.ref, path: f.path, line: f.line, title: f.title, status, note: String(a?.note || '') };
+  });
 }
 
 export function parseResult(out) {
@@ -93,22 +124,37 @@ export function parseResult(out) {
   return JSON.parse(blocks[blocks.length - 1][1]);
 }
 
+// Model text must not be able to pass for the bot's own marker.
+const defang = s => String(s ?? '').replace(/pr-review-bot:v1/gi, 'pr-review-bot\u200b:v1');
+const one = s => defang(s).replace(/\n+/g, ' ');
+const where = c => '`' + (c.path || '?') + (c.line ? ':' + c.line : '') + '`';
+const ICON = { fixed: '✅ fixed', still_present: '⚠️ still present', withdrawn: '↩️ withdrawn', unchecked: '❔ not re-checked' };
+
 export function reviewBody(r, config) {
   const short = r.head.slice(0, 7);
-  let body = r.comments.length || r.loose.length ? r.summary : `No issues found for ${short}.\n\n${r.summary}`.trim();
-  if (r.loose.length) {
-    body += '\n\n**Findings outside the diff**\n' + r.loose.map(c => `- \`${c.path || '?'}${c.line ? ':' + c.line : ''}\` ${String(c.body).replace(/\n+/g, ' ')}`).join('\n');
+  const previous = r.previous || [];
+  // "No issues found" (other tools look for it): no new finding and nothing from before still present.
+  const clean = !r.comments.length && !r.loose.length && !previous.some(p => p.status === 'still_present');
+  const parts = [clean ? `No issues found for ${short}.\n\n${defang(r.summary)}`.trim() : defang(r.summary)];
+  const blocking = r.loose.filter(c => c.severity !== 'note'), notes = r.loose.filter(c => c.severity === 'note');
+  if (blocking.length) parts.push('**Blocking** (not on a diff line)\n' + blocking.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));
+  if (notes.length) parts.push('**Notes** (not on a diff line)\n' + notes.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));
+  if (previous.length) {
+    parts.push('**Previous findings**\n' + previous.map(p => `- ${ICON[p.status]} · #${p.ref} ${where(p)} ${one(p.title)}${p.note ? ' — ' + one(p.note) : ''}`).join('\n'));
   }
-  return body + `\n\n<sub>Automated review of ${short}. Comment \`${config.command}\` to review again.</sub>`;
+  if (r.validation) parts.push('**Validation**\n' + defang(r.validation));
+  const footer = `<sub>Reviewed ${short}${r.footer ? ' · ' + r.footer : ''}. Comment \`${config.command}\` to review again.</sub>`;
+  return parts.join('\n\n') + '\n\n' + footer + (r.marker ? `\n<!-- ${r.marker} -->` : '');
 }
 
 export async function postReview(gh, repo, pr, r, config) {
   const body = reviewBody(r, config);
   try {
-    return await gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event: 'COMMENT', body, comments: r.comments } });
+    const comments = r.comments.map(c => ({ path: c.path, line: c.line, side: c.side, body: defang(c.body) }));
+    return await gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event: 'COMMENT', body, comments } });
   } catch (e) {
     if (e.status !== 422 || !r.comments.length) throw e;
-    const all = body + '\n\n' + r.comments.map(c => `- \`${c.path}:${c.line}\` ${c.body.replace(/\n+/g, ' ')}`).join('\n');
+    const all = body + '\n\n' + r.comments.map(c => `- ${where(c)} ${one(c.body)}`).join('\n');
     return gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event: 'COMMENT', body: all } });
   }
 }
