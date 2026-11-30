@@ -61,7 +61,7 @@
 
 ## M3：Check Run（需要 App 权限 `Checks: write`，订阅 `check_run`）— 已完成（#6）：结论默认 informational（仅 “No issues found” 为 success，其余 neutral），`CHECK_MODE=strict` 时有 Blocking 为 failure；check 只跟随任务状态由 DO 串行更新，completed 后不再改
 
-- 每个自动审查任务建一个 Check `pr-review-bot`：创建任务时 `queued`，派发时 `in_progress`，结果回来时 `completed`。结论默认 `neutral`（有 Blocking 时 summary 写明），可配 `CHECK_CONCLUSION=strict` 让 Blocking → `failure`、无 Blocking → `success`，供组织在 ruleset 里设为必需。
+- 每个自动审查任务建一个 Check `pr-review-bot`：创建任务时 `queued`，派发时 `in_progress`，结果回来时 `completed`。结论默认 informational：只有 “No issues found” 为 `success`，其余 `neutral`（summary 写明结论并链接 review）；`CHECK_MODE=strict` 时有 Blocking 为 `failure`、否则 `success`，供组织在 ruleset 里设为必需。`CHECKS=off` 关闭。
 - Check 的 Re-run（`check_run.rerequested`）等同 `@bot review`，按触发者权限判定。
 - check run id 存在任务行里；Checks API 没有幂等键，所以只在 DO 内串行创建、记下 id 后复用。
 - 全局 PR 流程可改为“等 `pr-review-bot` check 完成”，不必轮询 review。
