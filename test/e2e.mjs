@@ -149,13 +149,15 @@ try {
 
   // --- reconciliation picks up a command whose webhook never arrived
   gh.s.prs['acme/app#2'] = { ...gh.s.prs['acme/app#1'], number: 2, user: { login: 'Copilot' }, head: { sha: 'c'.repeat(40), ref: 'x' } };
+  addComment(gh.s, { pr: 'acme/app#2', body: `@${BOT} review`, login: 'mallory', at: new Date(Date.now() + 500) }); // recovered, then refused (no write access)
   const c2 = addComment(gh.s, { body: `hey @${BOT} review please`, at: new Date(Date.now() + 500) });
   await sleep(600);
   const rec = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
-  assert.equal(rec.created, 1);
+  assert.equal(rec.created, 2); // the command on #1, and the command (not an auto review) on Copilot's #2
+  assert.equal((await status()).recent.filter(t => t.pr === 2).map(t => t.trigger).join(), 'command');
+  const ds = await until('two dispatches', () => gh.s.dispatches.length >= 3 && gh.s.dispatches.slice(1, 3), 40000);
+  for (const d2 of ds) assert.equal((await runTaskCli(d2.inputs.task_id)).code, 0);
   delete gh.s.prs['acme/app#2'];
-  const d2 = await until('second dispatch', () => gh.s.dispatches[1], 40000);
-  assert.equal((await runTaskCli(d2.inputs.task_id)).code, 0);
   assert.equal(reviews().length, 4);
   assert.deepEqual(gh.s.reactions[c2].map(x => x.content), ['eyes']);
   const rec2 = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
@@ -169,7 +171,7 @@ try {
   await until('runner back', async () => (await status()).runners.length === 1);
   process.env.FAKE_CLAUDE_FAIL = '1';
   await hook('pull_request', prEvent());
-  const d3 = await until('retry dispatched to Actions after the runner failed', () => gh.s.dispatches[2], 40000);
+  const d3 = await until('retry dispatched to Actions after the runner failed', () => gh.s.dispatches[3], 40000);
   delete process.env.FAKE_CLAUDE_FAIL;
   assert.ok(notes.some(n => /failed/.test(n)), 'runner failure notified');
   assert.equal((await runTaskCli(d3.inputs.task_id)).code, 0);

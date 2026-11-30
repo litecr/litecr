@@ -350,11 +350,12 @@ export class Hub extends DurableObject {
         }
         for (const pr of prs) {
           if (!pr?.repository) continue;
-          // Search's author: qualifier also matches PRs an agent opened for that user; check the real author.
-          if (this.cfg.authors.length && !this.cfg.authors.includes(String(pr.author?.login).toLowerCase())) continue;
           const repo = pr.repository.nameWithOwner;
           const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login));
-          if (!reviews.some(r => r.commit?.oid === pr.headRefOid)) {
+          // Search's author: qualifier also matches PRs an agent opened for that user, so check the real
+          // author before an auto review (commands below work on any PR). GraphQL drops a bot's "[bot]".
+          const authorOk = !this.cfg.authors.length || this.cfg.authors.some(a => a.replace(/[bot]$/, '') === String(pr.author?.login).toLowerCase());
+          if (authorOk && !reviews.some(r => r.commit?.oid === pr.headRefOid)) {
             if (this.upsertTask({ repo, pr: pr.number, headSha: pr.headRefOid, trigger: 'auto', installationId: inst.id, source: 'reconcile' })) created++;
           }
           for (const c of pr.comments.nodes) {
