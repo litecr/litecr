@@ -9,7 +9,7 @@ export function eventTask(event, p, cfg) {
   if (event === 'pull_request' && PR_ACTIONS.has(p.action) && p.pull_request && p.repository) {
     const pr = p.pull_request;
     if (pr.draft || pr.state !== 'open') return null;
-    if (cfg.authors.length && !cfg.authors.includes(pr.user?.login)) return null;
+    if (cfg.authors.length && !cfg.authors.includes(String(pr.user?.login).toLowerCase())) return null;
     return { trigger: 'auto', repo: p.repository.full_name, pr: pr.number, headSha: pr.head.sha, installationId: p.installation?.id };
   }
   if (event === 'issue_comment' && p.action === 'created' && p.issue?.pull_request && p.repository &&

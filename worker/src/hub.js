@@ -350,6 +350,8 @@ export class Hub extends DurableObject {
         }
         for (const pr of prs) {
           if (!pr?.repository) continue;
+          // Search's author: qualifier also matches PRs an agent opened for that user; check the real author.
+          if (this.cfg.authors.length && !this.cfg.authors.includes(String(pr.author?.login).toLowerCase())) continue;
           const repo = pr.repository.nameWithOwner;
           const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login));
           if (!reviews.some(r => r.commit?.oid === pr.headRefOid)) {
@@ -394,7 +396,7 @@ const RECONCILE_QUERY = `query($q: String!, $after: String) {
   search(query: $q, type: ISSUE, first: 50, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest {
-      number headRefOid repository { nameWithOwner }
+      number headRefOid author { login } repository { nameWithOwner }
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt } }
       comments(last: 30) { nodes { databaseId body createdAt author { login } } }
     } }

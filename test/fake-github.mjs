@@ -101,7 +101,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       }
       if (p === '/graphql' && req.method === 'POST') {
         const nodes = Object.entries(s.prs).filter(([, pr]) => pr.state === 'open' && !pr.draft).map(([k, pr]) => ({
-          number: pr.number, headRefOid: pr.head.sha, repository: { nameWithOwner: k.split('#')[0] },
+          number: pr.number, headRefOid: pr.head.sha, author: { login: pr.user.login }, repository: { nameWithOwner: k.split('#')[0] },
           reviews: { nodes: (s.reviews[k] || []).map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at })) },
           comments: { nodes: Object.values(s.comments).filter(c => c.pr === k).map(c => ({ databaseId: c.id, body: c.body, createdAt: c.created_at, author: { login: c.user.login } })) },
         }));

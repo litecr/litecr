@@ -148,10 +148,12 @@ try {
   log('ok  fallback to GitHub Actions');
 
   // --- reconciliation picks up a command whose webhook never arrived
+  gh.s.prs['acme/app#2'] = { ...gh.s.prs['acme/app#1'], number: 2, user: { login: 'Copilot' }, head: { sha: 'c'.repeat(40), ref: 'x' } };
   const c2 = addComment(gh.s, { body: `hey @${BOT} review please`, at: new Date(Date.now() + 500) });
   await sleep(600);
   const rec = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
   assert.equal(rec.created, 1);
+  delete gh.s.prs['acme/app#2'];
   const d2 = await until('second dispatch', () => gh.s.dispatches[1], 40000);
   assert.equal((await runTaskCli(d2.inputs.task_id)).code, 0);
   assert.equal(reviews().length, 4);
