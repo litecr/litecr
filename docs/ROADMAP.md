@@ -9,7 +9,7 @@
 - **发布由代码执行**：模型只给结构化结果；仓库、PR、head sha 由任务的可信元数据决定，不由模型给出。
 - **默认只发 COMMENT**：是否改用 APPROVE / REQUEST_CHANGES 是 owner 的决定，不在本路线图内（见 M4）。
 
-## M1：记得上一轮 + 发布前防护 + 格式（不改 App 设置）
+## M1：记得上一轮 + 发布前防护 + 格式（不改 App 设置）— 已完成（#4）
 
 ### 1.1 上一轮的上下文（所有 provider）
 
@@ -50,7 +50,7 @@
 - e2e：同一 PR 两次 push——第二次的 prompt 里有上一轮的发现和增量 diff，正文出现 Previous findings；审查期间 push 新 head 时旧任务不发 review。
 - 上线：部署 Worker + 重启 devbox1 runner，在一个真实 PR 上看到 Previous findings。
 
-## M2：跟进 thread（需要 App 订阅 `pull_request_review_comment`）
+## M2：跟进 thread（需要 App 订阅 `pull_request_review_comment`）— 已完成（#5）：resolve 需要 Contents: write，只由 Worker 持有
 
 - 触发：有人回复 **bot 开的** review thread（`pull_request_review_comment.created`，`in_reply_to_id` 指向 bot 评论），回复者不是 bot，且是 PR 作者或有 write 权限。新任务类型 `thread`，key 为该回复的 id，去重同命令。
 - 执行：在**当前 head** 上核实回复里的说法（视为不可信，必须对照代码），模型输出 `{status: fixed | still_present | clarified, reply}`。
@@ -59,7 +59,7 @@
 - 全局 PR 流程相应更新：作者在 thread 里说明并交给 bot 确认，而不是自己 resolve。
 - 验收：e2e 覆盖回复→核实→回复并 resolve、无权限者回复被忽略、对账补漏；线上在真实 PR 上回复一次 thread。
 
-## M3：Check Run（需要 App 权限 `Checks: write`，订阅 `check_run`）— 已实现：结论默认 informational（仅 “No issues found” 为 success，其余 neutral），`CHECK_MODE=strict` 时有 Blocking 为 failure；check 只跟随任务状态由 DO 串行更新，completed 后不再改
+## M3：Check Run（需要 App 权限 `Checks: write`，订阅 `check_run`）— 已完成（#6）：结论默认 informational（仅 “No issues found” 为 success，其余 neutral），`CHECK_MODE=strict` 时有 Blocking 为 failure；check 只跟随任务状态由 DO 串行更新，completed 后不再改
 
 - 每个自动审查任务建一个 Check `pr-review-bot`：创建任务时 `queued`，派发时 `in_progress`，结果回来时 `completed`。结论默认 `neutral`（有 Blocking 时 summary 写明），可配 `CHECK_CONCLUSION=strict` 让 Blocking → `failure`、无 Blocking → `success`，供组织在 ruleset 里设为必需。
 - Check 的 Re-run（`check_run.rerequested`）等同 `@bot review`，按触发者权限判定。
