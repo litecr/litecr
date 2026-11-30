@@ -3,7 +3,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { GitHubApp } from './github.js';
 import { buildProvider } from './providers.js';
-import { safeEqual, settings } from './util.js';
+import { safeEqual, settings, graphqlAuthorAllowed } from './util.js';
 import { reviewWithModel } from './llm.js';
 import { github } from '../../core/github.js';
 import { runReviewTask } from '../../core/task.js';
@@ -354,7 +354,7 @@ export class Hub extends DurableObject {
           const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login));
           // Search's author: qualifier also matches PRs an agent opened for that user, so check the real
           // author before an auto review (commands below work on any PR). GraphQL drops a bot's "[bot]".
-          const authorOk = !this.cfg.authors.length || this.cfg.authors.some(a => a.replace(/[bot]$/, '') === String(pr.author?.login).toLowerCase());
+          const authorOk = !this.cfg.authors.length || graphqlAuthorAllowed(this.cfg.authors, pr.author?.login);
           if (authorOk && !reviews.some(r => r.commit?.oid === pr.headRefOid)) {
             if (this.upsertTask({ repo, pr: pr.number, headSha: pr.headRefOid, trigger: 'auto', installationId: inst.id, source: 'reconcile' })) created++;
           }

@@ -25,3 +25,9 @@ export function settings(env) {
     provider: env.PROVIDER || '{"type":"worker"}',
   };
 }
+
+/** REVIEW_AUTHORS (lower-cased) against a GraphQL login, which drops a bot's "[bot]" suffix. */
+export function graphqlAuthorAllowed(authors, login) {
+  const l = String(login || '').toLowerCase();
+  return authors.some(a => a.replace(/\[bot\]$/, '') === l);
+}

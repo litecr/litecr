@@ -56,3 +56,11 @@ test('the worker provider is unavailable without a model key; default tree is th
   assert.equal(await buildProvider({ type: 'github-actions', repo: 'me/r' }, fakeHub({ actionsFail: true })).offer({ sched: {} }), 'unavailable');
   assert.throws(() => buildProvider({ type: 'nope' }, hub), /unknown provider/);
 });
+
+test('graphqlAuthorAllowed strips only a literal [bot] suffix', async () => {
+  const { graphqlAuthorAllowed } = await import('../worker/src/util.js');
+  assert.equal(graphqlAuthorAllowed(['scott', 'bob'], 'Scott'), true);
+  assert.equal(graphqlAuthorAllowed(['bob'], 'bo'), false);
+  assert.equal(graphqlAuthorAllowed(['dependabot[bot]'], 'dependabot'), true);
+  assert.equal(graphqlAuthorAllowed(['alice'], 'Copilot'), false);
+});
