@@ -132,7 +132,11 @@ try {
   const headB = newHead('b');
   await hook('pull_request', prEvent());
   await until('command review', () => reviews().length >= 2);
-  await until('queued review after the busy runner', () => reviews().some(r => r.commit_id === headB));
+  // The command may review headB itself; either way the waiting auto task must reach a final state
+  // before the runner is stopped below.
+  await until('queued task finished after the busy runner', async () =>
+    ['done', 'skipped'].includes((await status()).recent.find(t => t.head_sha === headB && t.trigger === 'auto')?.state));
+  assert.ok(reviews().some(r => r.commit_id === headB));
   assert.ok(!/syntax error/.test(wlog), 'hub saved a waiting task');
   assert.deepEqual(gh.s.reactions[c1].map(x => x.content), ['eyes']);
   log('ok  review command');
