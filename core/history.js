@@ -10,7 +10,7 @@ const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt } }
-      reviewThreads(first: 100) { nodes {
+      reviewThreads(last: 100) { nodes {
         isResolved isOutdated path line originalLine
         comments(first: 20) { nodes { databaseId author { login } body createdAt } }
       } }
@@ -32,10 +32,14 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
   const isBot = login => { const l = String(login || '').toLowerCase(); return l === bot.toLowerCase() || l === `${bot.toLowerCase()}[bot]`; };
   const mine = p.reviews.nodes.filter(v => isBot(v.author?.login)).sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
   if (!mine.length) return null;
+  // Open threads before resolved ones, newest first, so the latest round always fits under the cap.
+  const threads = p.reviewThreads.nodes
+    .filter(t => t.comments.nodes[0] && isBot(t.comments.nodes[0].author?.login))
+    .sort((x, y) => (x.isResolved - y.isResolved) || (Date.parse(y.comments.nodes[0].createdAt) - Date.parse(x.comments.nodes[0].createdAt)))
+    .slice(0, MAX_FINDINGS);
   const findings = [];
-  for (const t of p.reviewThreads.nodes) {
+  for (const t of threads) {
     const [first, ...rest] = t.comments.nodes;
-    if (!first || !isBot(first.author?.login)) continue;
     findings.push({
       ref: findings.length + 1,
       path: t.path,
@@ -46,7 +50,6 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
       outdated: !!t.isOutdated,
       replies: rest.slice(-MAX_REPLIES).map(c => ({ author: c.author?.login || 'ghost', bot: isBot(c.author?.login), body: clip(c.body, 400) })),
     });
-    if (findings.length >= MAX_FINDINGS) break;
   }
   return { lastSha: mine[mine.length - 1].commit?.oid || null, findings };
 }

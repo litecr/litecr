@@ -172,3 +172,36 @@ test('model text cannot imitate the hidden marker; "No issues found" needs nothi
   assert.ok(!body.startsWith('No issues found'));
   assert.match(body, /⚠️ still present · #1/);
 });
+
+test('a command still gets its review when a push lands during it', async t => {
+  const { gh, run } = await setup(t);
+  const c = addComment(gh.s, { body: `@${BOT} review`, at: new Date(Date.now() - 1000) });
+  gh.s.prs['acme/app#1'].draft = true; // no auto task would take over
+  const realFetch = globalThis.fetch;
+  let pulls = 0;
+  globalThis.fetch = async (url, init) => {
+    if (/\/pulls\/1$/.test(String(url)) && (!init?.method || init.method === 'GET') && ++pulls === 2) gh.s.prs['acme/app#1'].head.sha = 'e'.repeat(40);
+    return realFetch(url, init);
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'command', commentId: c })).status, 'done');
+  assert.equal(gh.s.reviews['acme/app#1'].length, 1);
+});
+
+test('loadPrevious lists open threads first, newest first, only the bot\'s, up to 30', async () => {
+  const { loadPrevious } = await import('../core/history.js');
+  const at = i => new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString();
+  const thread = (i, resolved, login = BOT) => ({ isResolved: resolved, isOutdated: false, path: `f${i}.js`, line: i, originalLine: i,
+    comments: { nodes: [{ databaseId: i, author: { login }, body: `**[P2] t${i}**\n\nbody`, createdAt: at(i) }] } });
+  const nodes = [...Array.from({ length: 40 }, (_, i) => thread(i, true)), thread(41, false), thread(42, false, 'alice')];
+  const gh = async () => ({ data: { repository: { pullRequest: {
+    reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(1) }, { author: { login: BOT }, commit: { oid: 'b'.repeat(40) }, submittedAt: at(50) }] },
+    reviewThreads: { nodes } } } } });
+  const prev = await loadPrevious(gh, { api: 'http://x', bot: BOT }, 'acme/app', 1);
+  assert.equal(prev.lastSha, 'b'.repeat(40));
+  assert.equal(prev.findings.length, 30);
+  assert.equal(prev.findings[0].path, 'f41.js');
+  assert.equal(prev.findings[1].path, 'f39.js');
+  assert.ok(!prev.findings.some(f => f.path === 'f42.js'));
+  assert.deepEqual(prev.findings.map(f => f.ref).slice(0, 3), [1, 2, 3]);
+});

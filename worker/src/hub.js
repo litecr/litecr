@@ -246,11 +246,13 @@ export class Hub extends DurableObject {
           let diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' }));
           const truncated = diff.length > p.maxDiffBytes;
           if (truncated) diff = diff.slice(0, p.maxDiffBytes);
-          // What changed since the bot's previous review (fails after a force-push: then only the full diff).
+          // What changed since the bot's previous review, only when that commit is still an ancestor of the head
+          // (after a rebase, compare would diff from the old fork point instead).
           let since = null;
           if (previous?.lastSha && previous.lastSha !== pr.head.sha) {
-            since = await gh('GET', `/repos/${t.repo}/compare/${previous.lastSha}...${pr.head.sha}`, { accept: 'application/vnd.github.diff' })
-              .then(asText, () => null);
+            const url = `/repos/${t.repo}/compare/${previous.lastSha}...${pr.head.sha}`;
+            const cmp = await gh('GET', url).catch(() => null);
+            if (cmp?.status === 'ahead') since = await gh('GET', url, { accept: 'application/vnd.github.diff' }).then(asText, () => null);
             if (since && since.length > p.maxDiffBytes / 2) since = since.slice(0, p.maxDiffBytes / 2);
           }
           const prev = previousSection(previous, { head: pr.head.sha, sinceDiff: since ? 'the <since-last-review> block below' : null });

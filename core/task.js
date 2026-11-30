@@ -41,10 +41,12 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
   catch (e) { log('could not read the previous round', e.message); }
   const out = await produce(pr, previous);
 
-  // Revision fence: a push during the review makes this one stale; the new head has its own task.
+  // Revision fence: a push during an auto review makes it stale; the new head has its own task.
   const now = await gh('GET', `/repos/${task.repo}/pulls/${task.pr}`);
   if (now.state !== 'open') return { status: 'skipped', reason: 'closed during the review', head };
-  if (now.head.sha !== head) return { status: 'skipped', reason: 'superseded by a push during the review', head };
+  // A command asked for a review and gets this complete one even if a push came in meanwhile (drafts and
+  // other authors have no auto task to take over).
+  if (task.trigger === 'auto' && now.head.sha !== head) return { status: 'skipped', reason: 'superseded by a push during the review', head };
 
   const result = {
     ...anchor(out, head),

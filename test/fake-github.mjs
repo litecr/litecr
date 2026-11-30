@@ -103,6 +103,10 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
           previous: refs.map(ref => ({ ref, status: 'still_present', note: 'unchanged' })), validation: 'Diff only.' } }] });
       }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/)) && bare) {
+        if (!String(req.headers.accept).includes('diff')) {
+          let ahead = true; try { execFileSync('git', ['merge-base', '--is-ancestor', m[1], m[2]], { cwd: bare }); } catch { ahead = false; }
+          return json(res, 200, { status: ahead ? 'ahead' : 'diverged' });
+        }
         try { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(execFileSync('git', ['diff', m[1], m[2]], { cwd: bare, encoding: 'utf8' })); }
         catch { return json(res, 404, { message: 'Not Found' }); }
       }
