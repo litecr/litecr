@@ -70,7 +70,9 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
 const BLOCK = /<!-- pr-review-bot:v1 findings=([A-Za-z0-9+/=]+) -->/;
 const unb64 = s => (typeof Buffer !== 'undefined' ? Buffer.from(s, 'base64').toString('utf8') : decodeURIComponent(escape(atob(s))));
 export function bodyFindings(body) {
-  const m = String(body || '').match(BLOCK);
+  // The bot's own block is the last thing in the body; anything earlier that looks like one is not trusted.
+  const all = [...String(body || '').matchAll(new RegExp(BLOCK.source, 'g'))];
+  const m = all[all.length - 1];
   if (!m) return [];
   try { const list = JSON.parse(unb64(m[1])); return Array.isArray(list) ? list.filter(f => f && typeof f.title === 'string').slice(0, 100) : []; }
   catch { return []; }

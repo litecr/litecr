@@ -36,9 +36,11 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
   }
 
   log('reviewing', `${task.repo}#${task.pr}@${head.slice(0, 7)}`, task.trigger);
-  let previous = null;
+  // Without the previous round the review would drop the findings it carries, so a failed read fails the
+  // task (it is retried) instead of posting.
+  let previous;
   try { previous = await loadPrevious(gh, config, task.repo, task.pr); }
-  catch (e) { log('could not read the previous round', e.message); }
+  catch (e) { throw new Error('could not read the previous round: ' + e.message); }
   const out = await produce(pr, previous);
 
   // Revision fence: a push during an auto review makes it stale; the new head has its own task.
@@ -130,7 +132,7 @@ export function parseResult(out) {
 // Model text must not be able to pass for the bot's own marker.
 const defang = s => String(s ?? '').replace(/pr-review-bot:v1/gi, 'pr-review-bot\u200b:v1');
 const one = s => defang(s).replace(/\n+/g, ' ');
-const where = c => '`' + (c.path || '?') + (c.line ? ':' + c.line : '') + '`';
+const where = c => '`' + defang(c.path || '?').replace(/[`\r\n]/g, ' ') + (c.line ? ':' + c.line : '') + '`';
 const ICON = { fixed: '✅ fixed', still_present: '⚠️ still present', withdrawn: '↩️ withdrawn', unchecked: '❔ not re-checked' };
 
 // Findings with no review thread (off-diff, or all of them when inline comments were refused) go into a
@@ -138,7 +140,7 @@ const ICON = { fixed: '✅ fixed', still_present: '⚠️ still present', withdr
 // that are not settled yet are carried forward.
 const b64 = s => (typeof Buffer !== 'undefined' ? Buffer.from(s, 'utf8').toString('base64') : btoa(unescape(encodeURIComponent(s))));
 export function bodyFindingsBlock(r) {
-  const own = r.loose.map(c => ({ path: c.path || null, line: Number(c.line) || null, severity: c.severity, title: firstLine(c.body) }));
+  const own = r.loose.map(c => ({ path: c.path ? defang(c.path) : null, line: Number(c.line) || null, severity: c.severity, title: firstLine(c.body) }));
   const carried = (r.previous || []).filter(p => p.inBody && !['fixed', 'withdrawn'].includes(p.status))
     .map(p => ({ path: p.path, line: p.line, severity: p.severity || 'blocking', title: p.title }));
   // Hidden-block findings that did not fit in this round's prompt are kept as they were.
@@ -152,8 +154,8 @@ export function reviewBody(r, config) {
   const short = r.head.slice(0, 7);
   const previous = r.previous || [];
   // "No issues found" (other tools look for it): no new finding and nothing from before still present.
-  // Earlier findings that were not even shown this round (overflow) are not known to be settled either.
-  const clean = !r.comments.length && !r.loose.length && !previous.some(p => p.status === 'still_present') && !(r.overflow || []).length;
+  // Earlier findings the model left unanswered, or that did not fit this round (overflow), are not known to be settled either.
+  const clean = !r.comments.length && !r.loose.length && !previous.some(p => p.status === 'still_present' || p.status === 'unchecked') && !(r.overflow || []).length;
   const parts = [clean ? `No issues found for ${short}.\n\n${defang(r.summary)}`.trim() : defang(r.summary)];
   const blocking = r.loose.filter(c => c.severity !== 'note'), notes = r.loose.filter(c => c.severity === 'note');
   if (blocking.length) parts.push('**Blocking** (not on a diff line)\n' + blocking.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));
