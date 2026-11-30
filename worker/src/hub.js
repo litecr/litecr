@@ -151,7 +151,7 @@ export class Hub extends DurableObject {
 
   taskBody(t) {
     return { repo: t.repo, pr: t.pr, trigger: t.trigger, ...(t.head_sha ? { headSha: t.head_sha } : {}), ...(t.comment_id ? { commentId: t.comment_id } : {}),
-      ...(t.requester ? { requester: t.requester } : {}) };
+      ...(t.requester ? { requester: t.requester } : {}), ...(this.cfg.check === 'full' && t.trigger !== 'thread' ? { verdicts: true } : {}) };
   }
 
   /** Offers every pending task to the provider tree, oldest first. */
@@ -342,7 +342,7 @@ export class Hub extends DurableObject {
   // Auto reviews and re-runs have a Check "pr-review-bot" on their head: queued -> in_progress -> completed.
   // syncCheck brings the Check in line with the task row; calls for one task run one after another.
   syncCheckLater(id) {
-    if (this.cfg.checks === 'off') return;
+    if (this.cfg.check === 'off') return;
     const prev = this.checkChains.get(id) || Promise.resolve();
     const next = prev.then(() => this.syncCheck(id)).catch(e => this.notify(`could not update the Check of task ${id}: ${e.message}`, 'checks'));
     this.checkChains.set(id, next);
@@ -377,7 +377,7 @@ export class Hub extends DurableObject {
     const link = t.review_url ? `\n\n[The review](${t.review_url})` : '';
     if (t.state === 'failed') return { conclusion: 'neutral', output: { title: 'Review failed', summary: `The review could not be completed: ${t.detail || 'unknown error'}` } };
     if (t.state === 'skipped') return { conclusion: 'skipped', output: { title: 'Skipped', summary: String(t.detail || '') } };
-    const strict = this.cfg.checkMode === 'strict';
+    const strict = this.cfg.check === 'strict' || this.cfg.check === 'full';
     const v = t.verdict || 'blocking';
     const titles = { clean: 'No issues found', notes: 'Minor notes', blocking: 'Issues found' };
     const conclusion = v === 'clean' ? 'success' : strict ? (v === 'blocking' ? 'failure' : 'success') : 'neutral';

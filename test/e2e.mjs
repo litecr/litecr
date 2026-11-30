@@ -239,13 +239,15 @@ try {
   await runner.stop(); runner = null;
   stopWorker();
   await until('port free', async () => { try { await fetch(BASE + '/'); return false; } catch { return true; } });
-  await startWorker(['ANTHROPIC_API_KEY=test-model-key', `ANTHROPIC_BASE_URL=${gh.api}`]);
+  await startWorker(['ANTHROPIC_API_KEY=test-model-key', `ANTHROPIC_BASE_URL=${gh.api}`, 'CHECK=full']);
   const head4 = newHead(4);
   await hook('pull_request', prEvent());
   await until('in-Worker review', () => reviews().at(-1).commit_id === head4);
   const w = reviews().at(-1);
   assert.match(w.body, /^Diff-only review./);
   assert.match(w.body, /⚠️ still present · #1/);
+  assert.equal(w.event, 'REQUEST_CHANGES'); // CHECK=full: a still-present finding blocks
+  { const c = await until('strict check', () => gh.s.checks.find(x => x.head_sha === head4 && x.status === 'completed')); assert.equal(c.conclusion, 'failure'); }
   assert.match(w.body, /· worker · claude-sonnet-5-5./);
   assert.match(gh.s.modelCalls[0].messages[0].content, /<since-last-review>/);
   assert.deepEqual(w.comments.map(c => [c.path, c.line]), [['app.js', 1]]);

@@ -15,6 +15,21 @@ export async function hmacHex(secret, body) {
 const list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
 const logins = v => list(v).map(s => s.toLowerCase()); // GitHub logins are case-insensitive
 
+// CHECK: how much the bot's verdict counts.
+//   off    no Check; reviews are comments
+//   info   (default) a Check that is a success only for "No issues found", otherwise neutral
+//   strict the Check fails on blocking findings (make it required in a ruleset to block merging)
+//   full   strict, and reviews carry the verdict: REQUEST_CHANGES on blocking findings, APPROVE when clean
+// The older CHECKS=off / CHECK_MODE=strict still work.
+export const CHECK_LEVELS = ['off', 'info', 'strict', 'full'];
+export function checkLevel(env) {
+  const v = String(env.CHECK || '').toLowerCase();
+  if (CHECK_LEVELS.includes(v)) return v;
+  if (v) throw new Error(`CHECK must be one of ${CHECK_LEVELS.join(', ')}`);
+  if (env.CHECKS === 'off') return 'off';
+  return env.CHECK_MODE === 'strict' ? 'strict' : 'info';
+}
+
 export function settings(env) {
   if (!env.BOT_SLUG) throw new Error('BOT_SLUG is not set');
   return {
@@ -24,8 +39,7 @@ export function settings(env) {
     api: env.GITHUB_API || 'https://api.github.com',
     provider: env.PROVIDER || '{"type":"worker"}',
     appId: String(env.GITHUB_APP_ID || ''),
-    checks: env.CHECKS === 'off' ? 'off' : 'on',          // Check Runs for auto reviews and re-runs
-    checkMode: env.CHECK_MODE === 'strict' ? 'strict' : 'informational',
+    check: checkLevel(env),
   };
 }
 

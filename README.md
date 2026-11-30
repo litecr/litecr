@@ -17,7 +17,7 @@ What it does:
 - reviews again when someone with write access comments `@<your-app> review` (it reacts 👀 first) or
   presses **Re-run** on its `pr-review-bot` Check;
 - shows each auto review as a Check on the head: queued, in progress, then its verdict;
-- posts a `COMMENT` review with inline comments on the diff, split into blocking findings and notes,
+- posts a review (a `COMMENT`, or with `CHECK=full` a `REQUEST_CHANGES` / `APPROVE` verdict) with inline comments on the diff, split into blocking findings and notes,
   with a validation note; a clean review starts with `No issues found for <sha>.`;
 - continues from the previous round: it is shown its earlier findings, their review threads and the
   replies (as claims to check, not instructions) plus the diff since its last review, and reports each
@@ -71,8 +71,7 @@ npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider
 | `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
 | `ANTHROPIC_BASE_URL` | optional: an Anthropic-compatible endpoint for the in-Worker provider |
 | `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
-| `CHECKS` | `off` disables the `pr-review-bot` Check (default on) |
-| `CHECK_MODE` | `informational` (default: success only for "No issues found", otherwise neutral) or `strict` (failure when there are blocking findings, for a required check) |
+| `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, otherwise `APPROVE`, with any minor notes kept in the review; an approval also lifts an earlier request for changes). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
 
 `PROVIDER` examples:
 
