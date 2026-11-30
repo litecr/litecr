@@ -404,7 +404,7 @@ test('a reply in a bot thread is checked, answered once, and the thread resolved
   assert.ok(answer.body.startsWith(`✅ **Confirmed fixed** at ${git.head.slice(0, 7)}. Checked app.js:2 (fixed).`), answer.body);
   assert.match(answer.body, /<!-- pr-review-bot:v1 thread task=- attempt=- head=[0-9a-f]{40} status=fixed -->$/);
   assert.ok(root.resolved);
-  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: reply })).reason, 'reply already answered');
+  assert.match((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: reply })).reason, /^thread already resolved$/); // answered and resolved
 });
 
 test('still present: answered, thread stays open; replies from people without access are ignored', async t => {
@@ -442,4 +442,28 @@ test('gh raw: returns file text untouched, even when it is JSON', async t => {
   const { github } = await import('../core/github.js');
   const gh = github({ token: 't', api: `http://127.0.0.1:${srv.address().port}` });
   assert.equal(await gh('GET', '/x', { raw: true }), '{\n  "a": 1 // c\n}\n');
+});
+
+test('a later reply from someone the bot ignores does not hide an answerable one', async t => {
+  const { gh, run } = await setup(t);
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  const root = gh.s.reviews['acme/app#1'][0].comments[0];
+  const a = replyInThread(gh.s, { rootId: root.id, body: 'Fixed in the latest push.', at: new Date(Date.now() - 2000) });
+  const m = replyInThread(gh.s, { rootId: root.id, body: '+1', login: 'mallory' });
+  // the stranger's task (e.g. queued by reconciliation, which sees only the last comment) answers alice
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: m })).status, 'done');
+  const answer = root.replies.at(-1);
+  assert.equal(answer.login, `${BOT}[bot]`);
+  assert.match((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a })).reason, /already (answered|resolved)/);
+});
+
+test('a reply the bot already answered is skipped while the thread stays open', async t => {
+  const { gh, run } = await setup(t);
+  process.env.FAKE_THREAD_STATUS = 'still_present';
+  t.after(() => delete process.env.FAKE_THREAD_STATUS);
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  const root = gh.s.reviews['acme/app#1'][0].comments[0];
+  const a = replyInThread(gh.s, { rootId: root.id, body: 'Intended.', at: new Date(Date.now() - 2000) });
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a })).status, 'done');
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a })).reason, 'reply already answered');
 });

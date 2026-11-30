@@ -56,20 +56,25 @@ export async function runThreadTask(task, { gh, config, log = () => {}, produce,
 
   const comments = (await listReviewComments(gh, task.repo, task.pr))
     .filter(c => c.id === rootId || c.in_reply_to_id === rootId)
-    .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
-  if (comments.some(c => c.user?.login === config.botLogin && c.id !== rootId && Date.parse(c.created_at) > Date.parse(reply.created_at))) {
-    return { status: 'skipped', reason: 'reply already answered', head };
-  }
-  // Only the newest reply is answered (its own task does that), with the whole thread in view.
-  if (comments.some(c => c.user?.login !== config.botLogin && c.id !== reply.id && c.id !== rootId && Date.parse(c.created_at) > Date.parse(reply.created_at))) {
-    return { status: 'skipped', reason: 'superseded by a later reply', head };
-  }
+    .sort((x, y) => Date.parse(x.created_at) - Date.parse(y.created_at));
   const thread = await threadNode(gh, config.api, task.repo, task.pr, rootId);
   if (thread?.isResolved) return { status: 'skipped', reason: 'thread already resolved', head };
-  if (!(await mayDiscuss(gh, task.repo, pr, reply.user))) return { status: 'skipped', reason: `reply by ${reply.user?.login} (not the author, no write access)`, head };
 
-  log('following up', `${task.repo}#${task.pr}`, 'thread', rootId, 'reply', reply.id);
-  const replies = comments.filter(c => c.id !== rootId).map(c => ({ author: c.user?.login || 'ghost', bot: c.user?.login === config.botLogin, body: c.body, latest: c.id === reply.id }));
+  // The reply to answer: the newest one since the bot last spoke that comes from someone the bot answers
+  // (the PR author or a writer; never a bot). Replies from others neither get an answer nor hide one.
+  const lastBot = Math.max(0, ...comments.filter(c => c.id !== rootId && c.user?.login === config.botLogin).map(c => Date.parse(c.created_at)));
+  const pending = comments.filter(c => c.id !== rootId && c.user?.type !== 'Bot' && c.user?.login !== config.botLogin && Date.parse(c.created_at) > lastBot);
+  let target = null;
+  for (const c of [...pending].reverse()) if (await mayDiscuss(gh, task.repo, pr, c.user)) { target = c; break; }
+  if (!target) {
+    return { status: 'skipped', reason: Date.parse(reply.created_at) <= lastBot ? 'reply already answered' : `no reply to answer (${reply.user?.login} is not the author and has no write access)`, head };
+  }
+  // A newer answerable reply has its own task; this one stands down (an older or ignored reply's task,
+  // e.g. one queued by reconciliation, answers the newest answerable reply instead).
+  if (target.id !== reply.id && Date.parse(target.created_at) > Date.parse(reply.created_at)) return { status: 'skipped', reason: 'superseded by a later reply', head };
+
+  log('following up', `${task.repo}#${task.pr}`, 'thread', rootId, 'reply', target.id);
+  const replies = comments.filter(c => c.id !== rootId).map(c => ({ author: c.user?.login || 'ghost', bot: c.user?.login === config.botLogin, body: c.body, latest: c.id === target.id }));
   const out = await produce({ pr, root, replies, path: root.path, line: root.line ?? root.original_line ?? null });
   const status = Object.hasOwn(LABEL, out?.status) ? out.status : 'needs_info';
 
