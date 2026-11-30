@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { BOT, makeGitRemote, startFakeGitHub, addComment } from './fake-github.mjs';
+import { BOT, makeGitRemote, startFakeGitHub, addComment, replyInThread } from './fake-github.mjs';
 import { startSelfHosted } from '../runner/self-hosted.js';
 import { loadConfig } from '../core/config.js';
 
@@ -53,7 +53,7 @@ function stopWorker() {
 }
 
 const config = loadConfig({ BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd'),
-  CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL' });
+  CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL,FAKE_THREAD_STATUS' });
 const notes = [];
 let runner;
 
@@ -88,7 +88,7 @@ function runTaskCli(id) {
   return new Promise((resolve) => {
     const p = spawn(process.execPath, [path.join(root, 'cli.js'), 'run-task', String(id)], { env: { ...process.env, WORKER_URL: BASE, RUNNER_TOKEN,
       BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd-actions'),
-      CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL' }, stdio: ['ignore', 'pipe', 'pipe'] });
+      CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL,FAKE_THREAD_STATUS' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; p.stdout.on('data', d => out += d); p.stderr.on('data', d => out += d);
     p.on('exit', code => resolve({ code, out }));
   });
@@ -140,6 +140,22 @@ try {
   assert.ok(!/syntax error/.test(wlog), 'hub saved a waiting task');
   assert.deepEqual(gh.s.reactions[c1].map(x => x.content), ['eyes']);
   log('ok  review command');
+
+  // --- a reply in the bot's thread: checked by the runner and answered (the stand-in says still present, so it stays open)
+  {
+    process.env.FAKE_THREAD_STATUS = 'still_present';
+    const root = reviews().at(-1).comments[0]; // the open thread of the latest round (earlier ones were judged fixed and resolved)
+    assert.ok(reviews()[0].comments[0].resolved, 'round 2 resolved the thread it judged fixed');
+    const id = replyInThread(gh.s, { rootId: root.id, body: 'Fixed, please check.' });
+    const [code2] = await hook('pull_request_review_comment', { action: 'created', pull_request: { number: 1 },
+      comment: { id, in_reply_to_id: root.id, body: 'Fixed, please check.', user: { login: 'alice', type: 'User' } } });
+    assert.equal(code2, 202);
+    await until('thread answered', () => root.replies.at(-1).login === `${BOT}[bot]`);
+    assert.match(root.replies.at(-1).body, /Still present/);
+    assert.ok(!root.resolved);
+    delete process.env.FAKE_THREAD_STATUS;
+    log('ok  thread follow-up');
+  }
 
   // --- runner offline: the cascade falls back to GitHub Actions
   await runner.stop(); runner = null;
@@ -208,6 +224,19 @@ try {
   assert.match(gh.s.modelCalls[0].messages[0].content, /const a = 4;/);
   await until('task done', async () => (await status()).recent.find(t => t.head_sha === head4)?.state === 'done');
   log('ok  in-Worker (diff-only) review after a PROVIDER change');
+
+  // --- reconciliation finds a reply nobody answered (no webhook); the in-Worker provider answers it
+  {
+    const root = reviews().at(-1).comments[0];
+    replyInThread(gh.s, { rootId: root.id, body: 'This is intended.' });
+    const rec = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
+    assert.ok(rec.created >= 1);
+    await until('thread answered in the Worker', () => root.replies.at(-1).login === `${BOT}[bot]`);
+    assert.match(root.replies.at(-1).body, /Still present/);
+    assert.match(gh.s.threadModelCalls[0].messages[0].content, /<file path="app\.js">/);
+    assert.ok(!root.resolved);
+    log('ok  thread follow-up by reconciliation, in the Worker');
+  }
 
   console.log('e2e passed');
   cleanup();

@@ -2,13 +2,13 @@
 // tool call, so the answer is always the review's JSON shape.
 import { RESULT_SCHEMA } from '../../core/prompt.js';
 
-export async function reviewWithModel({ apiKey, baseUrl = 'https://api.anthropic.com', model, prompt, maxTokens = 8000 }) {
+export async function reviewWithModel({ apiKey, baseUrl = 'https://api.anthropic.com', model, prompt, maxTokens = 8000, schema = RESULT_SCHEMA }) {
   const r = await fetch(baseUrl.replace(/\/$/, '') + '/v1/messages', {
     method: 'POST',
     headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({
       model, max_tokens: maxTokens,
-      tools: [{ name: 'submit_review', description: 'Submit the code review.', input_schema: RESULT_SCHEMA }],
+      tools: [{ name: 'submit_review', description: 'Submit the code review.', input_schema: schema }],
       tool_choice: { type: 'tool', name: 'submit_review' },
       messages: [{ role: 'user', content: prompt }],
     }),

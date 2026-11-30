@@ -7,7 +7,8 @@ import { safeEqual, settings, graphqlAuthorAllowed } from './util.js';
 import { reviewWithModel } from './llm.js';
 import { github } from '../../core/github.js';
 import { runReviewTask } from '../../core/task.js';
-import { buildDiffPrompt } from '../../core/prompt.js';
+import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.js';
+import { runThreadTask, threadText } from '../../core/thread.js';
 import { previousSection, BASE_MERGED_NOTE } from '../../core/history.js';
 
 const MAX_ATTEMPTS = 3;
@@ -81,7 +82,7 @@ export class Hub extends DurableObject {
   /** Creates or re-opens the task for an event; returns its id, or null when nothing is to be done. */
   upsertTask({ repo, pr, headSha, trigger, commentId, installationId, source, force }) {
     const now = Date.now();
-    const key = trigger === 'command' ? `cmd:${repo}:${commentId}` : `${repo}#${pr}@${headSha}`;
+    const key = trigger === 'command' ? `cmd:${repo}:${commentId}` : trigger === 'thread' ? `thread:${repo}:${commentId}` : `${repo}#${pr}@${headSha}`;
     if (trigger === 'auto') {
       // A newer head supersedes reviews of older ones that have not started yet.
       this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'superseded by a newer head', updated_at = ?
@@ -242,6 +243,16 @@ export class Hub extends DurableObject {
         const config = { bot: this.cfg.bot, botLogin: `${this.cfg.bot}[bot]`, command: this.cfg.command, authors: this.cfg.authors,
           api: this.cfg.api, via: 'worker', model: p.model };
         const asText = d => (typeof d === 'string' ? d : JSON.stringify(d));
+        if (t.trigger === 'thread') {
+          res = await runThreadTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async ctx => {
+            const diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' })).slice(0, p.maxDiffBytes / 2);
+            const file = await gh('GET', `/repos/${t.repo}/contents/${ctx.path.split('/').map(encodeURIComponent).join('/')}?ref=${ctx.pr.head.sha}`, { accept: 'application/vnd.github.raw' })
+              .then(asText, () => null);
+            return reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined, model: p.model, schema: THREAD_SCHEMA,
+              prompt: buildThreadDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr: ctx.pr, head: ctx.pr.head.sha, path: ctx.path, line: ctx.line,
+                thread: threadText(ctx), file: file == null ? null : file.slice(0, p.maxDiffBytes / 2), diff }) });
+          } });
+        } else
         res = await runReviewTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async (pr, previous) => {
           let diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' }));
           const truncated = diff.length > p.maxDiffBytes;
@@ -386,6 +397,12 @@ export class Hub extends DurableObject {
           if (authorOk && !reviews.some(r => r.commit?.oid === pr.headRefOid)) {
             if (this.upsertTask({ repo, pr: pr.number, headSha: pr.headRefOid, trigger: 'auto', installationId: inst.id, source: 'reconcile' })) created++;
           }
+          // Replies in the bot's open threads that the bot has not answered (the reply is the thread's last word).
+          for (const th of pr.reviewThreads?.nodes || []) {
+            const last = th.latest.nodes[0];
+            if (th.isResolved || !isBot(th.opening.nodes[0]?.author?.login) || !last || isBot(last.author?.login) || Date.parse(last.createdAt) < since) continue;
+            if (this.upsertTask({ repo, pr: pr.number, trigger: 'thread', commentId: last.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
+          }
           for (const c of pr.comments.nodes) {
             if (!c || isBot(c.author?.login) || Date.parse(c.createdAt) < since || !String(c.body || '').toLowerCase().includes(cmd)) continue;
             if (reviews.some(r => Date.parse(r.submittedAt) > Date.parse(c.createdAt))) continue;
@@ -428,6 +445,7 @@ const RECONCILE_QUERY = `query($q: String!, $after: String) {
       number headRefOid author { login } repository { nameWithOwner }
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt } }
       comments(last: 30) { nodes { databaseId body createdAt author { login } } }
+      reviewThreads(last: 50) { nodes { isResolved opening: comments(first: 1) { nodes { author { login } } } latest: comments(last: 1) { nodes { databaseId createdAt author { login } } } } }
     } }
   }
 }`;

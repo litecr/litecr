@@ -12,6 +12,11 @@ export function eventTask(event, p, cfg) {
     if (cfg.authors.length && !cfg.authors.includes(String(pr.user?.login).toLowerCase())) return null;
     return { trigger: 'auto', repo: p.repository.full_name, pr: pr.number, headSha: pr.head.sha, installationId: p.installation?.id };
   }
+  // A reply in a review thread; the reviewer checks that the thread is the bot's and who may discuss it.
+  if (event === 'pull_request_review_comment' && p.action === 'created' && p.comment?.in_reply_to_id && p.pull_request && p.repository &&
+      p.comment.user?.type !== 'Bot') {
+    return { trigger: 'thread', repo: p.repository.full_name, pr: p.pull_request.number, commentId: p.comment.id, installationId: p.installation?.id };
+  }
   if (event === 'issue_comment' && p.action === 'created' && p.issue?.pull_request && p.repository &&
       p.comment?.user?.type !== 'Bot' && String(p.comment?.body || '').toLowerCase().includes(cfg.command.toLowerCase())) {
     return { trigger: 'command', repo: p.repository.full_name, pr: p.issue.number, commentId: p.comment.id, installationId: p.installation?.id };

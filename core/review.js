@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { github } from './github.js';
-import { buildPrompt, RESULT_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.js';
+import { buildPrompt, buildThreadPrompt, RESULT_SCHEMA, THREAD_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.js';
 import { runReviewTask, parseResult } from './task.js';
+import { runThreadTask, threadText } from './thread.js';
 import { previousSection, BASE_MERGED_NOTE } from './history.js';
 
 export { diffLines, parseResult, reviewBody } from './task.js';
@@ -16,6 +17,12 @@ export { diffLines, parseResult, reviewBody } from './task.js';
  */
 export function runTask(task, { token, config, log = () => {}, attempt = '' }) {
   const gh = github({ token, api: config.api, userAgent: config.bot });
+  if (task.trigger === 'thread') {
+    return runThreadTask(task, { gh, config, log, attempt, produce: ctx => withCheckout(task.repo, ctx.pr, token, config, log, async ({ run, head }) => {
+      const prompt = buildThreadPrompt({ bot: config.bot, repo: task.repo, pr: ctx.pr, head, path: ctx.path, line: ctx.line, thread: threadText(ctx) });
+      return parseResult(await runClaude(run, prompt, config, THREAD_SCHEMA));
+    }) });
+  }
   return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous) => review(task.repo, pr, previous, token, config, log) });
 }
 
@@ -24,7 +31,8 @@ function git(cwd, args, token) {
   return execFileSync('git', [...auth, ...args], { cwd, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-async function review(repo, pr, previous, token, config, log) {
+/** A throwaway worktree of the PR head with the diff and commit list under .pr-review/; fn({run, base, head, diff}). */
+async function withCheckout(repo, pr, token, config, log, fn) {
   const cache = path.join(config.workDir, 'repos', repo.replace('/', '__'));
   const runs = path.join(config.workDir, 'runs');
   fs.mkdirSync(runs, { recursive: true });
@@ -48,6 +56,15 @@ async function review(repo, pr, previous, token, config, log) {
     fs.mkdirSync(path.join(run, path.dirname(DIFF_FILE)), { recursive: true });
     fs.writeFileSync(path.join(run, DIFF_FILE), diff);
     fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
+    return await fn({ run, base, head, diff });
+  } finally {
+    try { git(cache, ['worktree', 'remove', '--force', run]); }
+    catch { fs.rmSync(run, { recursive: true, force: true }); try { git(cache, ['worktree', 'prune']); } catch {} }
+  }
+}
+
+function review(repo, pr, previous, token, config, log) {
+  return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }) => {
     // What changed since the bot's previous review, when that commit is still in the head's history.
     let sinceDiff = null, rewritten = false, sinceNote = null;
     if (previous?.lastSha && previous.lastSha !== head) {
@@ -69,15 +86,12 @@ async function review(repo, pr, previous, token, config, log) {
     const prompt = buildPrompt({ bot: config.bot, repo, pr, base, head, previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }) });
     const parsed = parseResult(await runClaude(run, prompt, config));
     return { diff, ...parsed };
-  } finally {
-    try { git(cache, ['worktree', 'remove', '--force', run]); }
-    catch { fs.rmSync(run, { recursive: true, force: true }); try { git(cache, ['worktree', 'prune']); } catch {} }
-  }
+  });
 }
 
-function runClaude(cwd, prompt, config) {
+function runClaude(cwd, prompt, config, schema = RESULT_SCHEMA) {
   return new Promise((resolve, reject) => {
-    const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(RESULT_SCHEMA),
+    const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(schema),
       '--allowedTools', ALLOWED_TOOLS, '--disallowedTools', DISALLOWED_TOOLS];
     if (config.model) args.push('--model', config.model);
     const env = reviewerEnv(process.env, config.reviewerEnv);
