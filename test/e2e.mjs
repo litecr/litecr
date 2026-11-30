@@ -124,6 +124,26 @@ try {
   assert.equal(reviews().length, 1);
   log('ok  same head is not reviewed twice');
 
+  // --- the Check of that review: queued -> in_progress -> completed (informational), untouched by the redelivery
+  {
+    const [c] = gh.s.checks.filter(x => x.head_sha === git.head);
+    assert.equal(gh.s.checks.filter(x => x.head_sha === git.head).length, 1);
+    assert.equal(c.name, 'pr-review-bot');
+    await until('check completed', () => c.status === 'completed');
+    assert.deepEqual(c.history, ['queued', 'in_progress', 'completed']);
+    assert.equal(c.conclusion, 'neutral');
+    assert.equal(c.output.title, 'Issues found');
+    assert.match(c.output.summary, /\[The review\]\(https:\/\/github\.test\/r\//);
+    const before = reviews().length;
+    const [code3] = await hook('check_run', { action: 'rerequested', sender: { login: 'alice' },
+      check_run: { id: c.id, name: 'pr-review-bot', app: { id: 1 }, head_sha: git.head, pull_requests: [{ number: 1 }] } });
+    assert.equal(code3, 202);
+    await until('re-run review', () => reviews().length === before + 1);
+    const rerun = await until('re-run check completed', () => gh.s.checks.filter(x => x.head_sha === git.head && x.status === 'completed').length === 2 && gh.s.checks.at(-1));
+    assert.notEqual(rerun.id, c.id);
+    log('ok  check run lifecycle and re-run');
+  }
+
   // --- review command through the runner
   const c1 = addComment(gh.s, { body: `@${BOT} review`, at: new Date(Date.now() + 500) });
   await sleep(600);

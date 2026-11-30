@@ -486,3 +486,23 @@ test('a reply posted while the bot was answering another one still gets its answ
   assert.equal(r.status, 'done');
   assert.match(root.replies.at(-1).body, new RegExp(`reply=${b} `));
 });
+
+test('verdictOf: blocking / notes / clean', async () => {
+  const { verdictOf } = await import('../core/task.js');
+  assert.equal(verdictOf({ comments: [], loose: [], previous: [] }), 'clean');
+  assert.equal(verdictOf({ comments: [{ severity: 'note' }], loose: [], previous: [] }), 'notes');
+  assert.equal(verdictOf({ comments: [], loose: [{ severity: 'blocking' }], previous: [] }), 'blocking');
+  assert.equal(verdictOf({ comments: [], loose: [], previous: [{ status: 'still_present' }] }), 'blocking');
+  assert.equal(verdictOf({ comments: [], loose: [], previous: [{ status: 'fixed' }], overflow: [{}] }), 'blocking');
+  assert.equal(verdictOf({ comments: [], loose: [], previous: [{ status: 'unchecked', severity: 'note' }] }), 'notes');
+});
+
+test('a Check re-run reviews the head again, only for people with write access', async t => {
+  const { gh, run } = await setup(t);
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  assert.match((await run({ repo: 'acme/app', pr: 1, trigger: 'rerun', requester: 'mallory' })).reason, /without write access/);
+  const r = await run({ repo: 'acme/app', pr: 1, trigger: 'rerun', requester: 'alice' });
+  assert.equal(r.status, 'done');
+  assert.equal(r.verdict, 'blocking');
+  assert.equal(gh.s.reviews['acme/app#1'].length, 2);
+});

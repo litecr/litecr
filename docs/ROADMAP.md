@@ -59,7 +59,7 @@
 - 全局 PR 流程相应更新：作者在 thread 里说明并交给 bot 确认，而不是自己 resolve。
 - 验收：e2e 覆盖回复→核实→回复并 resolve、无权限者回复被忽略、对账补漏；线上在真实 PR 上回复一次 thread。
 
-## M3：Check Run（需要 App 权限 `Checks: write`，订阅 `check_run`）
+## M3：Check Run（需要 App 权限 `Checks: write`，订阅 `check_run`）— 已实现：结论默认 informational（仅 “No issues found” 为 success，其余 neutral），`CHECK_MODE=strict` 时有 Blocking 为 failure；check 只跟随任务状态由 DO 串行更新，completed 后不再改
 
 - 每个自动审查任务建一个 Check `pr-review-bot`：创建任务时 `queued`，派发时 `in_progress`，结果回来时 `completed`。结论默认 `neutral`（有 Blocking 时 summary 写明），可配 `CHECK_CONCLUSION=strict` 让 Blocking → `failure`、无 Blocking → `success`，供组织在 ruleset 里设为必需。
 - Check 的 Re-run（`check_run.rerequested`）等同 `@bot review`，按触发者权限判定。

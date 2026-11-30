@@ -17,6 +17,12 @@ export function eventTask(event, p, cfg) {
       p.comment.user?.type !== 'Bot') {
     return { trigger: 'thread', repo: p.repository.full_name, pr: p.pull_request.number, commentId: p.comment.id, rootId: p.comment.in_reply_to_id, installationId: p.installation?.id };
   }
+  // "Re-run" on the bot's own Check (GitHub sends rerequested to the App that created it).
+  if (event === 'check_run' && p.action === 'rerequested' && p.check_run && p.repository && String(p.check_run.app?.id) === cfg.appId
+      && p.check_run.name === 'pr-review-bot' && p.check_run.pull_requests?.[0]?.number) {
+    return { trigger: 'rerun', repo: p.repository.full_name, pr: p.check_run.pull_requests[0].number, headSha: p.check_run.head_sha,
+      commentId: p.check_run.id, requester: p.sender?.login, installationId: p.installation?.id };
+  }
   if (event === 'issue_comment' && p.action === 'created' && p.issue?.pull_request && p.repository &&
       p.comment?.user?.type !== 'Bot' && String(p.comment?.body || '').toLowerCase().includes(cfg.command.toLowerCase())) {
     return { trigger: 'command', repo: p.repository.full_name, pr: p.issue.number, commentId: p.comment.id, installationId: p.installation?.id };
