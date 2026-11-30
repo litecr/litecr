@@ -71,9 +71,8 @@ export async function runThreadTask(task, { gh, config, log = () => {}, produce,
   for (const c of [...candidates].reverse()) if (await mayDiscuss(gh, task.repo, pr, c.user)) { target = c; break; }
   if (!target) return { status: 'skipped', reason: `no reply to answer (${reply.user?.login} is not the author and has no write access)`, head };
   if (answered.has(target.id)) return { status: 'skipped', reason: 'reply already answered', head };
-  // A newer answerable reply has its own task; this one stands down (an older or ignored reply's task,
-  // e.g. one queued by reconciliation, answers the newest answerable reply instead).
-  if (target.id !== reply.id && Date.parse(target.created_at) > Date.parse(reply.created_at)) return { status: 'skipped', reason: 'superseded by a later reply', head };
+  // Whichever reply triggered this (one task per thread; webhooks may arrive out of order), the newest
+  // answerable reply is the one answered.
 
   log('following up', `${task.repo}#${task.pr}`, 'thread', rootId, 'reply', target.id);
   const replies = comments.filter(c => c.id !== rootId).map(c => ({ author: c.user?.login || 'ghost', bot: c.user?.login === config.botLogin, body: c.body, latest: c.id === target.id }));

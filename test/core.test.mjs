@@ -425,14 +425,17 @@ test('still present: answered, thread stays open; replies from people without ac
   assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: later })).reason, 'thread already resolved');
 });
 
-test('only the newest reply in a thread is answered', async t => {
+test('a thread task always answers the newest answerable reply, whichever reply triggered it', async t => {
   const { gh, run } = await setup(t);
   await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
   const root = gh.s.reviews['acme/app#1'][0].comments[0];
   const a = replyInThread(gh.s, { rootId: root.id, body: 'This is intended.', at: new Date(Date.now() - 2000) });
   const b = replyInThread(gh.s, { rootId: root.id, body: 'Actually, I pushed a fix.' });
-  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a })).reason, 'superseded by a later reply');
-  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: b })).status, 'done');
+  // the task for A answers B, the newest answerable reply; B's task then has nothing left
+  const ra = await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a });
+  assert.equal(ra.status, 'done');
+  assert.match(root.replies.at(-1).body, new RegExp(`reply=${b} `));
+  assert.match((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: b })).reason, /already (answered|resolved)/);
   assert.equal(root.replies.filter(x => x.login === `${BOT}[bot]`).length, 1);
 });
 
