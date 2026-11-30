@@ -1,0 +1,48 @@
+# Reusable workflow: the GitHub Actions provider. A runner repository calls it from a
+# workflow_dispatch workflow that the Worker starts with a task id (see examples/runner-repo).
+name: pr-review-bot task
+on:
+  workflow_call:
+    inputs:
+      task_id: { required: true, type: string }
+      worker_url: { required: true, type: string }
+      bot_slug: { required: true, type: string }
+      review_authors: { required: false, type: string, default: '' }
+      review_model: { required: false, type: string, default: '' }
+      bot_repo: { required: false, type: string, default: stkevintan/pr-review-bot }
+      bot_ref: { required: false, type: string, default: main }
+    secrets:
+      RUNNER_TOKEN: { required: true }
+      ANTHROPIC_API_KEY: { required: false }
+      ANTHROPIC_BASE_URL: { required: false }
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.bot_repo }}
+          ref: ${{ inputs.bot_ref }}
+          path: .pr-review-bot
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+      - name: Review
+        env:
+          TASK_ID: ${{ inputs.task_id }}
+          WORKER_URL: ${{ inputs.worker_url }}
+          BOT_SLUG: ${{ inputs.bot_slug }}
+          REVIEW_AUTHORS: ${{ inputs.review_authors }}
+          REVIEW_MODEL: ${{ inputs.review_model }}
+          RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          WORK_DIR: ${{ runner.temp }}/pr-review-bot
+        run: node .pr-review-bot/cli.js run-task "$TASK_ID"

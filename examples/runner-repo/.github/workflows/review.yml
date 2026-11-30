@@ -1,0 +1,22 @@
+# Put this in your (private) runner repository as .github/workflows/review.yml.
+# Repository variables: WORKER_URL, BOT_SLUG, REVIEW_AUTHORS (optional).
+# Repository secrets: RUNNER_TOKEN, ANTHROPIC_API_KEY.
+name: review
+run-name: review task ${{ inputs.task_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: Task id given by the Worker
+        required: true
+jobs:
+  review:
+    uses: stkevintan/pr-review-bot/.github/workflows/review.yml@main
+    with:
+      task_id: ${{ inputs.task_id }}
+      worker_url: ${{ vars.WORKER_URL }}
+      bot_slug: ${{ vars.BOT_SLUG }}
+      review_authors: ${{ vars.REVIEW_AUTHORS }}
+    secrets:
+      RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

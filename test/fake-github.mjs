@@ -1,0 +1,104 @@
+// A small in-memory GitHub (REST + the one GraphQL query the Worker uses) plus a local git remote,
+// enough to run the reviewer and the Worker end to end without the network.
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+export const BOT = 'test-review-bot';
+const BOT_LOGIN = `${BOT}[bot]`;
+
+function sh(cwd, ...args) { return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+
+/** A repo acme/app with main and a PR branch (PR #1) adding app.js; returns the git base URL and shas. */
+export function makeGitRemote() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prb-git-'));
+  const work = path.join(root, 'work');
+  fs.mkdirSync(work);
+  sh(work, 'init', '-q', '-b', 'main');
+  sh(work, 'config', 'core.autocrlf', 'false'); sh(work, 'config', 'core.safecrlf', 'false');
+  sh(work, 'config', 'user.email', 't@example.com'); sh(work, 'config', 'user.name', 't');
+  fs.writeFileSync(path.join(work, 'README.md'), 'hello\n');
+  sh(work, 'add', '-A'); sh(work, 'commit', '-qm', 'init');
+  sh(work, 'checkout', '-qb', 'feature');
+  fs.writeFileSync(path.join(work, 'app.js'), 'const a = 1;\nconst b = a + 1;\nexport { b };\n');
+  sh(work, 'add', '-A'); sh(work, 'commit', '-qm', 'feature');
+  const head = sh(work, 'rev-parse', 'HEAD');
+  const bare = path.join(root, 'remote', 'acme', 'app.git');
+  fs.mkdirSync(path.dirname(bare), { recursive: true });
+  sh(root, 'clone', '-q', '--bare', work, bare);
+  sh(bare, 'update-ref', 'refs/pull/1/head', head);
+  sh(bare, 'config', 'uploadpack.allowFilter', 'true');
+  return { root, gitBase: 'file:///' + path.join(root, 'remote').replace(/\\/g, '/').replace(/^\//, ''), head, work, bare };
+}
+
+export function startFakeGitHub({ head, author = 'alice' }) {
+  const s = {
+    prs: { 'acme/app#1': { number: 1, state: 'open', draft: false, title: 'Add app', body: 'adds app.js', user: { login: author },
+      head: { sha: head, ref: 'feature' }, base: { ref: 'main' } } },
+    reviews: { 'acme/app#1': [] },
+    comments: {},           // id -> {id, body, user, created_at, pr}
+    reactions: {},          // comment id -> [{content, user}]
+    permissions: { alice: 'write', mallory: 'read' },
+    dispatches: [],
+    calls: [],
+    nextId: 1000,
+  };
+  const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(body === undefined ? '' : JSON.stringify(body)); };
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', d => raw += d);
+    req.on('end', () => {
+      const u = new URL(req.url, 'http://x');
+      const p = u.pathname;
+      const body = raw ? JSON.parse(raw) : null;
+      s.calls.push(`${req.method} ${p}`);
+      let m;
+      if (req.method === 'GET' && p === '/app/installations') return json(res, 200, [{ id: 1, account: { login: 'acme', type: 'User' } }]);
+      if (req.method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
+      if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/installation$/.test(p)) return json(res, 200, { id: 1 });
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/)) && req.method === 'GET') {
+        const pr = s.prs[`${m[1]}#${m[2]}`]; return pr ? json(res, 200, pr) : json(res, 404, { message: 'Not Found' });
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/reviews$/))) {
+        const list = s.reviews[`${m[1]}#${m[2]}`] ||= [];
+        if (req.method === 'GET') return json(res, 200, list);
+        if (req.headers.authorization !== 'Bearer inst-token') return json(res, 401, { message: 'bad token' });
+        const r = { id: s.nextId++, user: { login: BOT_LOGIN, type: 'Bot' }, commit_id: body.commit_id, event: body.event, body: body.body,
+          comments: body.comments || [], submitted_at: new Date().toISOString(), html_url: `https://github.test/r/${s.nextId}` };
+        list.push(r); return json(res, 200, r);
+      }
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/)) && req.method === 'GET') {
+        const c = s.comments[m[1]]; return c ? json(res, 200, c) : json(res, 404, { message: 'Not Found' });
+      }
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)\/reactions$/))) {
+        const list = s.reactions[m[1]] ||= [];
+        if (req.method === 'GET') return json(res, 200, list.filter(r => !u.searchParams.get('content') || r.content === u.searchParams.get('content')));
+        list.push({ content: body.content, user: { login: BOT_LOGIN } }); return json(res, 201, {});
+      }
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/collaborators\/([^/]+)\/permission$/))) {
+        const perm = s.permissions[decodeURIComponent(m[1])]; return perm ? json(res, 200, { permission: perm }) : json(res, 404, {});
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/actions\/workflows\/([^/]+)\/dispatches$/)) && req.method === 'POST') {
+        s.dispatches.push({ repo: m[1], workflow: decodeURIComponent(m[2]), ...body }); res.writeHead(204); return res.end();
+      }
+      if (p === '/graphql' && req.method === 'POST') {
+        const nodes = Object.entries(s.prs).filter(([, pr]) => pr.state === 'open' && !pr.draft).map(([k, pr]) => ({
+          number: pr.number, headRefOid: pr.head.sha, repository: { nameWithOwner: k.split('#')[0] },
+          reviews: { nodes: (s.reviews[k] || []).map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at })) },
+          comments: { nodes: Object.values(s.comments).filter(c => c.pr === k).map(c => ({ databaseId: c.id, body: c.body, createdAt: c.created_at, author: { login: c.user.login } })) },
+        }));
+        return json(res, 200, { data: { search: { nodes } } });
+      }
+      json(res, 404, { message: `fake github: no route ${req.method} ${p}` });
+    });
+  });
+  return new Promise(r => server.listen(0, '127.0.0.1', () => r({ s, server, api: `http://127.0.0.1:${server.address().port}` })));
+}
+
+export function addComment(s, { pr = 'acme/app#1', body, login = 'alice', at = new Date() }) {
+  const id = s.nextId++;
+  s.comments[id] = { id, body, user: { login, type: 'User' }, created_at: at.toISOString(), pr };
+  return id;
+}

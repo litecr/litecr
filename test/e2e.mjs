@@ -1,0 +1,176 @@
+// End to end: `wrangler dev` (the real Worker + Hub) against a fake GitHub and a local git remote,
+// with an in-process self-hosted runner and the run-task CLI standing in for GitHub Actions.
+// Run: node test/e2e.mjs
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { BOT, makeGitRemote, startFakeGitHub, addComment } from './fake-github.mjs';
+import { startSelfHosted } from '../runner/self-hosted.js';
+import { loadConfig } from '../core/config.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.join(here, '..');
+const PORT = Number(process.env.E2E_PORT || 8788);
+const BASE = `http://127.0.0.1:${PORT}`;
+const SECRET = 'e2e-webhook-secret';
+const RUNNER_TOKEN = 'e2e-runner-token';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const log = (...a) => console.log('  ', ...a);
+
+async function until(what, fn, ms = 30000) {
+  const end = Date.now() + ms;
+  for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw new Error('timed out waiting for ' + what); await sleep(250); }
+}
+
+const git = makeGitRemote();
+const gh = await startFakeGitHub({ head: git.head });
+const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const pem = privateKey.export({ type: 'pkcs1', format: 'pem' }); // as GitHub hands it out
+const envFile = path.join(os.tmpdir(), `prb-e2e-${process.pid}.env`);
+const provider = { type: 'cascade', after: 4, providers: [{ type: 'self-hosted', offlineAfter: 2 }, { type: 'github-actions', repo: 'acme/runner' }] };
+// Everything goes through the env file: command-line quoting differs between shells.
+fs.writeFileSync(envFile, [`GITHUB_WEBHOOK_SECRET=${SECRET}`, `RUNNER_TOKEN=${RUNNER_TOKEN}`, `GITHUB_API=${gh.api}`,
+  `PROVIDER='${JSON.stringify(provider)}'`, `GITHUB_APP_PRIVATE_KEY="${pem.trim().replace(/\n/g, '\\n')}"`, ''].join('\n'));
+const persist = fs.mkdtempSync(path.join(os.tmpdir(), 'prb-e2e-state-'));
+
+const wrangler = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['wrangler', 'dev', '-c', 'wrangler.test.jsonc', '--port', String(PORT), '--ip', '127.0.0.1',
+  '--env-file', envFile, '--persist-to', persist],
+  { cwd: path.join(root, 'worker'), stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
+let wlog = '';
+wrangler.stdout.on('data', d => wlog += d); wrangler.stderr.on('data', d => wlog += d);
+
+const config = loadConfig({ BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd'),
+  CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice' });
+const notes = [];
+let runner;
+
+function cleanup() {
+  try { runner?.stop(); } catch {}
+  gh.server.close();
+  if (process.platform === 'win32') { try { execFileSync('taskkill', ['/T', '/F', '/PID', String(wrangler.pid)], { stdio: 'ignore' }); } catch {} }
+  else wrangler.kill();
+  fs.rmSync(envFile, { force: true });
+}
+
+async function hook(event, payload) {
+  const body = JSON.stringify({ installation: { id: 1 }, repository: { full_name: 'acme/app' }, ...payload });
+  const sig = 'sha256=' + crypto.createHmac('sha256', SECRET).update(body).digest('hex');
+  const r = await fetch(BASE + '/webhook', { method: 'POST', body, headers: { 'x-github-event': event, 'x-github-delivery': crypto.randomUUID(), 'x-hub-signature-256': sig } });
+  return [r.status, await r.text()];
+}
+const prEvent = (action = 'synchronize') => ({ action, pull_request: { ...gh.s.prs['acme/app#1'] } });
+const status = async () => (await fetch(BASE + '/status', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
+const reviews = () => gh.s.reviews['acme/app#1'];
+
+function newHead(n) {
+  const sh = (...a) => execFileSync('git', a, { cwd: git.work, encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(git.work, 'app.js'), `const a = ${n};\nconst b = a + 1;\nexport { b };\n`);
+  sh('commit', '-qam', `change ${n}`);
+  const head = sh('rev-parse', 'HEAD');
+  sh('push', '-q', git.bare, `HEAD:refs/pull/1/head`, '--force');
+  gh.s.prs['acme/app#1'].head.sha = head;
+  return head;
+}
+
+function runTaskCli(id) {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [path.join(root, 'cli.js'), 'run-task', String(id)], { env: { ...process.env, WORKER_URL: BASE, RUNNER_TOKEN,
+      BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd-actions'),
+      CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = ''; p.stdout.on('data', d => out += d); p.stderr.on('data', d => out += d);
+    p.on('exit', code => resolve({ code, out }));
+  });
+}
+
+try {
+  await until('wrangler dev', async () => { try { return (await fetch(BASE + '/')).ok; } catch { return false; } }, 90000);
+
+  // --- entry checks
+  {
+    const r = await fetch(BASE + '/webhook', { method: 'POST', body: '{}', headers: { 'x-github-event': 'ping', 'x-hub-signature-256': 'sha256=00' } });
+    assert.equal(r.status, 401);
+    assert.deepEqual(await hook('ping', {}), [200, 'pong']);
+    assert.equal((await hook('pull_request', { action: 'closed', pull_request: gh.s.prs['acme/app#1'] }))[0], 204);
+    assert.equal((await hook('pull_request', { action: 'synchronize', pull_request: { ...gh.s.prs['acme/app#1'], user: { login: 'eve' } } }))[0], 204);
+    assert.equal((await fetch(BASE + '/status', { method: 'POST' })).status, 404);
+    log('ok  signature, filters, auth');
+  }
+
+  // --- self-hosted runner reviews a push
+  runner = startSelfHosted({ workerUrl: BASE, runnerToken: RUNNER_TOKEN, capacity: 1, name: 'e2e', config, notify: t => notes.push(t), log: () => {} });
+  await until('runner connected', async () => (await status()).runners.length === 1);
+  const [code] = await hook('pull_request', prEvent());
+  assert.equal(code, 202);
+  await until('self-hosted review', () => reviews().length === 1);
+  assert.equal(reviews()[0].commit_id, git.head);
+  await until('task done', async () => (await status()).counts.done === 1);
+  log('ok  self-hosted review of a push');
+
+  // --- redelivery of the same push: no second review
+  await hook('pull_request', prEvent());
+  await sleep(3000);
+  assert.equal(reviews().length, 1);
+  log('ok  same head is not reviewed twice');
+
+  // --- review command through the runner
+  const c1 = addComment(gh.s, { body: `@${BOT} review`, at: new Date(Date.now() + 500) });
+  await sleep(600);
+  await hook('issue_comment', { action: 'created', issue: { number: 1, pull_request: {} }, comment: { id: c1, body: `@${BOT} review`, user: { login: 'alice', type: 'User' } } });
+  await until('command review', () => reviews().length === 2);
+  assert.deepEqual(gh.s.reactions[c1].map(x => x.content), ['eyes']);
+  log('ok  review command');
+
+  // --- runner offline: the cascade falls back to GitHub Actions
+  await runner.stop(); runner = null;
+  await until('runner gone', async () => (await status()).runners.length === 0);
+  const head2 = newHead(2);
+  await hook('pull_request', prEvent());
+  const d = await until('workflow dispatch', () => gh.s.dispatches[0], 40000);
+  assert.equal(d.repo, 'acme/runner'); assert.equal(d.workflow, 'review.yml'); assert.equal(d.ref, 'main');
+  const run1 = await runTaskCli(d.inputs.task_id);
+  assert.equal(run1.code, 0, run1.out);
+  assert.equal(reviews().at(-1).commit_id, head2);
+  const st = await status();
+  assert.equal(st.recent.find(t => String(t.id) === d.inputs.task_id).state, 'done');
+  assert.equal((await runTaskCli(d.inputs.task_id)).code, 1); // a finished task cannot be claimed again
+  log('ok  fallback to GitHub Actions');
+
+  // --- reconciliation picks up a command whose webhook never arrived
+  const c2 = addComment(gh.s, { body: `hey @${BOT} review please`, at: new Date(Date.now() + 500) });
+  await sleep(600);
+  const rec = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
+  assert.equal(rec.created, 1);
+  const d2 = await until('second dispatch', () => gh.s.dispatches[1], 40000);
+  assert.equal((await runTaskCli(d2.inputs.task_id)).code, 0);
+  assert.equal(reviews().length, 4);
+  assert.deepEqual(gh.s.reactions[c2].map(x => x.content), ['eyes']);
+  const rec2 = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
+  assert.equal(rec2.created, 0);
+  log('ok  reconciliation');
+
+  // --- a failed run is retried on the next provider; a runner coming back takes new work
+  const head3 = newHead(3);
+  runner = startSelfHosted({ workerUrl: BASE, runnerToken: RUNNER_TOKEN, capacity: 1, name: 'e2e', config, notify: t => notes.push(t), log: () => {} });
+  await until('runner back', async () => (await status()).runners.length === 1);
+  process.env.FAKE_CLAUDE_FAIL = '1';
+  await hook('pull_request', prEvent());
+  const d3 = await until('retry dispatched to Actions after the runner failed', () => gh.s.dispatches[2], 40000);
+  delete process.env.FAKE_CLAUDE_FAIL;
+  assert.ok(notes.some(n => /failed/.test(n)), 'runner failure notified');
+  assert.equal((await runTaskCli(d3.inputs.task_id)).code, 0);
+  assert.equal(reviews().at(-1).commit_id, head3);
+  log('ok  failure on self-hosted falls through to Actions');
+
+  console.log('e2e passed');
+  cleanup();
+  process.exit(0);
+} catch (e) {
+  console.error(e);
+  console.error('--- wrangler output (tail) ---\n' + wlog.slice(-4000));
+  cleanup();
+  process.exit(1);
+}

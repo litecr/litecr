@@ -1,0 +1,19 @@
+// Copy to wrangler.jsonc and fill in. Secrets (wrangler secret put):
+//   GITHUB_WEBHOOK_SECRET   the App's webhook secret
+//   GITHUB_APP_PRIVATE_KEY  the App's private key (PEM as downloaded from GitHub)
+//   RUNNER_TOKEN            shared with your runners (any long random string)
+{
+  "name": "pr-review-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "review-bot.example.com", "custom_domain": true }],
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "vars": {
+    "BOT_SLUG": "my-review-bot",
+    "GITHUB_APP_ID": "123456",
+    "REVIEW_AUTHORS": "",
+    "PROVIDER": "{\"type\":\"cascade\",\"after\":180,\"providers\":[{\"type\":\"self-hosted\"},{\"type\":\"github-actions\",\"repo\":\"me/pr-review-runner\"}]}"
+  }
+}

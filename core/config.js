@@ -1,0 +1,24 @@
+import os from 'node:os';
+import path from 'node:path';
+
+const list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
+
+// Reviewer settings, from the environment. Everything has a default except the bot's slug.
+export function loadConfig(env = process.env) {
+  const bot = env.BOT_SLUG;
+  if (!bot) throw new Error('BOT_SLUG is required (the GitHub App slug, e.g. my-review-bot)');
+  return {
+    bot,
+    botLogin: `${bot}[bot]`,
+    command: `@${bot} review`,
+    // Authors whose PRs are reviewed automatically; empty = everyone. Commands work for anyone with write access.
+    authors: list(env.REVIEW_AUTHORS),
+    api: env.GITHUB_API || 'https://api.github.com',
+    gitBase: env.GITHUB_GIT_BASE || 'https://github.com',
+    workDir: env.WORK_DIR || path.join(os.tmpdir(), 'pr-review-bot'),
+    claudeBin: env.CLAUDE_BIN || 'claude',
+    model: env.REVIEW_MODEL || '',
+    timeoutMs: Number(env.REVIEW_TIMEOUT_MS || 40 * 60 * 1000),
+    maxDiffBytes: Number(env.REVIEW_MAX_DIFF_BYTES || 2 * 1024 * 1024),
+  };
+}
