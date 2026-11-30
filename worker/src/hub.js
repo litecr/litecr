@@ -71,7 +71,8 @@ export class Hub extends DurableObject {
     const now = Date.now();
     if (fields.state === 'pending') fields = { ...fields, pending_since: now };
     const cols = Object.keys(fields);
-    this.sql.exec(`UPDATE tasks SET ${cols.map(c => `${c} = ?`).join(', ')}, sched = ?, updated_at = ? WHERE id = ?`,
+    // An empty `fields` still saves the schedule (a cascade's stage while the task waits).
+    this.sql.exec(`UPDATE tasks SET ${cols.map(c => `${c} = ?, `).join('')}sched = ?, updated_at = ? WHERE id = ?`,
       ...cols.map(c => fields[c]), JSON.stringify(t.sched || {}), now, t.id);
     Object.assign(t, fields, { updated_at: now });
   }
