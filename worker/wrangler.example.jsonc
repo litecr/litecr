@@ -14,6 +14,7 @@
     "BOT_SLUG": "my-review-bot",
     "GITHUB_APP_ID": "123456",
     "REVIEW_AUTHORS": "",
+    "CHECK": "info",
     "PROVIDER": "{\"type\":\"cascade\",\"after\":180,\"providers\":[{\"type\":\"self-hosted\"},{\"type\":\"github-actions\",\"repo\":\"me/pr-review-runner\"}]}"
   }
 }
