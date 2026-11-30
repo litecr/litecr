@@ -41,7 +41,9 @@ Design notes (Chinese): [docs/DESIGN.md](docs/DESIGN.md).
 Create a GitHub App (Settings → Developer settings → GitHub Apps):
 
 - Webhook URL: `https://<your worker domain>/webhook`, with a random webhook secret.
-- Repository permissions: Pull requests **read & write**, Issues **read & write**, Contents **read**,
+- Repository permissions: Pull requests **read & write**, Issues **read & write**, Contents **read & write**
+  (GitHub requires write to resolve review threads; only the Worker ever holds a contents-write token, for
+  that alone, while runners get tokens narrowed to contents read),
   Metadata **read**; add Actions **read & write** if you use the github-actions provider.
 - Events: **Pull request**, **Issue comment**, **Pull request review comment**.
 - Generate a private key, then install the App on the repositories to review (and on the runner repository).

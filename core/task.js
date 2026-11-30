@@ -73,16 +73,14 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
   } catch (e) { log('could not re-read reviews before posting', e.message); }
   const posted = await postReview(gh, task.repo, pr, result, config);
   log('posted review', posted.html_url || posted.id);
-  // Threads of earlier findings now judged fixed or withdrawn are resolved, so open threads stay the
+  // Threads of earlier findings now judged fixed or withdrawn get resolved, so open threads stay the
   // unsettled ones (and keep fitting in the next round).
-  for (const p of result.previous) {
-    const f = previous?.findings.find(x => x.ref === p.ref);
-    if (!f?.threadId || f.resolved || !['fixed', 'withdrawn'].includes(p.status)) continue;
-    await gh('POST', config.api.replace(/\/$/, '') + '/graphql', { body: {
-      query: 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { isResolved } } }', variables: { id: f.threadId } } })
-      .catch(e => log('could not resolve a thread', e.message));
-  }
-  return { status: 'done', reviewId: posted.id, head, findings: result.comments.length + result.loose.length };
+  // Resolving needs Contents: write, which runners never get: the Worker resolves the threads reported here.
+  const resolve = result.previous
+    .filter(p => ['fixed', 'withdrawn'].includes(p.status))
+    .map(p => previous?.findings.find(x => x.ref === p.ref))
+    .filter(f => f?.threadId && !f.resolved).map(f => f.threadId);
+  return { status: 'done', reviewId: posted.id, head, findings: result.comments.length + result.loose.length, resolve };
 }
 
 async function canCommand(gh, repo, user) {

@@ -59,7 +59,10 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       if (req.method === 'GET' && p === '/app/installations') return json(res, 200, [{ id: 2, account: { login: 'broken', type: 'Organization' } },
         { id: 3, account: { login: 'paused', type: 'User' }, suspended_at: '2026-01-01T00:00:00Z' }, { id: 1, account: { login: 'acme', type: 'User' } }]);
       if (req.method === 'POST' && /^\/app\/installations\/[23]\/access_tokens$/.test(p)) { s.calls.push('denied ' + p); return json(res, 403, { message: 'This installation has been suspended' }); }
-      if (req.method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
+      if (req.method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) {
+        (s.tokenPermissions ||= []).push(body?.permissions || {});
+        return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
+      }
       if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/installation$/.test(p)) return json(res, 200, { id: 1 });
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/)) && req.method === 'GET') {
         const pr = s.prs[`${m[1]}#${m[2]}`];
@@ -136,7 +139,18 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         try { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(execFileSync('git', ['diff', m[1], m[2]], { cwd: bare, encoding: 'utf8' })); }
         catch { return json(res, 404, { message: 'Not Found' }); }
       }
+      if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('nodes(ids')) {
+        const nodes = body.variables.ids.map(gid => {
+          for (const [k, rs] of Object.entries(s.reviews)) for (const r of rs) for (const c of r.comments) {
+            if (`T${c.id}` === gid) return { id: gid, isResolved: c.resolved, pullRequest: { number: Number(k.split('#')[1]), repository: { nameWithOwner: k.split('#')[0] } },
+              comments: { nodes: [{ author: { login: BOT } }] } };
+          }
+          return null;
+        });
+        return json(res, 200, { data: { nodes } });
+      }
       if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('resolveReviewThread')) {
+        if (!s.tokenPermissions?.some(pm => pm.contents === 'write')) return json(res, 200, { data: { resolveReviewThread: null }, errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] });
         const id = Number(String(body.variables.id).replace(/^T/, ''));
         for (const r of Object.values(s.reviews).flat()) for (const c of r.comments) if (c.id === id) c.resolved = true;
         s.resolvedThreads = [...(s.resolvedThreads || []), id];

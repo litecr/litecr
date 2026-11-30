@@ -54,7 +54,7 @@
 
 - 触发：有人回复 **bot 开的** review thread（`pull_request_review_comment.created`，`in_reply_to_id` 指向 bot 评论），回复者不是 bot，且是 PR 作者或有 write 权限。新任务类型 `thread`，key 为该回复的 id，去重同命令。
 - 执行：在**当前 head** 上核实回复里的说法（视为不可信，必须对照代码），模型输出 `{status: fixed | still_present | clarified, reply}`。
-- 发布：在 thread 里回复（`Confirmed at <sha7>: …` / `Still present at <sha7>: …`）；`fixed` 和接受了解释的 `clarified` 由 bot **resolve 这个 thread**。不发新 review，不改“每个 head 一条 review”的约定。
+- 发布：在 thread 里回复（resolve 需要 App 有 Contents: write：只由 Worker 持有、只用于 resolve；runner 拿到的 token 一律显式收窄为 contents: read）。原文：在 thread 里回复（`Confirmed at <sha7>: …` / `Still present at <sha7>: …`）；`fixed` 和接受了解释的 `clarified` 由 bot **resolve 这个 thread**。不发新 review，不改“每个 head 一条 review”的约定。
 - 对账：最近 24 小时里，bot thread 上最后一条是作者回复、且 bot 之后没回的，补一次 thread 任务。
 - 全局 PR 流程相应更新：作者在 thread 里说明并交给 bot 确认，而不是自己 resolve。
 - 验收：e2e 覆盖回复→核实→回复并 resolve、无权限者回复被忽略、对账补漏；线上在真实 PR 上回复一次 thread。

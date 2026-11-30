@@ -1,6 +1,7 @@
 // Following up a reply in one of the bot's review threads (no Node-only dependencies): check the reply's
 // claim against the current head, answer in the thread, and resolve the thread when the finding is
-// settled. One answer per reply; whether a reply was answered is read from GitHub.
+// settled (the thread ids are returned for the Worker to resolve). One answer per reply; whether a reply
+// was answered is read from GitHub.
 
 const MARKER = 'pr-review-bot:v1';
 const defang = s => String(s ?? '').replace(/pr-review-bot:v1/gi, 'pr-review-bot​:v1');
@@ -60,15 +61,16 @@ export async function runThreadTask(task, { gh, config, log = () => {}, produce,
   const thread = await threadNode(gh, config.api, task.repo, task.pr, rootId);
   if (thread?.isResolved) return { status: 'skipped', reason: 'thread already resolved', head };
 
-  // The reply to answer: the newest one since the bot last spoke that comes from someone the bot answers
-  // (the PR author or a writer; never a bot). Replies from others neither get an answer nor hide one.
-  const lastBot = Math.max(0, ...comments.filter(c => c.id !== rootId && c.user?.login === config.botLogin).map(c => Date.parse(c.created_at)));
-  const pending = comments.filter(c => c.id !== rootId && c.user?.type !== 'Bot' && c.user?.login !== config.botLogin && Date.parse(c.created_at) > lastBot);
+  // The reply to answer: the newest one from someone the bot answers (the PR author or a writer; never a
+  // bot). Replies from others neither get an answer nor hide one. The bot's answers name the reply they
+  // answer in their marker, so a reply posted while an answer was being written is not taken as answered.
+  const answered = new Set(comments.filter(c => c.user?.login === config.botLogin)
+    .flatMap(c => [...String(c.body).matchAll(/pr-review-bot:v1 thread [^>]*\breply=(\d+)/g)].map(m => Number(m[1]))));
+  const candidates = comments.filter(c => c.id !== rootId && c.user?.type !== 'Bot' && c.user?.login !== config.botLogin);
   let target = null;
-  for (const c of [...pending].reverse()) if (await mayDiscuss(gh, task.repo, pr, c.user)) { target = c; break; }
-  if (!target) {
-    return { status: 'skipped', reason: Date.parse(reply.created_at) <= lastBot ? 'reply already answered' : `no reply to answer (${reply.user?.login} is not the author and has no write access)`, head };
-  }
+  for (const c of [...candidates].reverse()) if (await mayDiscuss(gh, task.repo, pr, c.user)) { target = c; break; }
+  if (!target) return { status: 'skipped', reason: `no reply to answer (${reply.user?.login} is not the author and has no write access)`, head };
+  if (answered.has(target.id)) return { status: 'skipped', reason: 'reply already answered', head };
   // A newer answerable reply has its own task; this one stands down (an older or ignored reply's task,
   // e.g. one queued by reconciliation, answers the newest answerable reply instead).
   if (target.id !== reply.id && Date.parse(target.created_at) > Date.parse(reply.created_at)) return { status: 'skipped', reason: 'superseded by a later reply', head };
@@ -81,14 +83,11 @@ export async function runThreadTask(task, { gh, config, log = () => {}, produce,
   // The head may have moved while checking; the answer is about the head that was read.
   const body = `${LABEL[status]} at ${head.slice(0, 7)}. ${defang(out?.reply || '')}`.trim()
     + `\n\n<sub>${[config.via, config.model].filter(Boolean).join(' · ') || config.bot}</sub>`
-    + `\n<!-- ${MARKER} thread task=${task.id ?? '-'} attempt=${attempt || '-'} head=${head} status=${status} -->`;
+    + `\n<!-- ${MARKER} thread task=${task.id ?? '-'} attempt=${attempt || '-'} head=${head} reply=${target.id} status=${status} -->`;
   const posted = await gh('POST', `/repos/${task.repo}/pulls/${task.pr}/comments/${rootId}/replies`, { body: { body } });
-  if ((status === 'fixed' || status === 'withdrawn') && thread?.id) {
-    await gh('POST', config.api.replace(/\/$/, '') + '/graphql', { body: {
-      query: 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { isResolved } } }', variables: { id: thread.id } } })
-      .catch(e => log('could not resolve the thread', e.message));
-  }
-  return { status: 'done', reviewId: posted.id, head, reason: `thread ${status}` };
+  // Resolving needs Contents: write, which runners never get: the Worker resolves what is reported here.
+  const resolve = (status === 'fixed' || status === 'withdrawn') && thread?.id ? [thread.id] : [];
+  return { status: 'done', reviewId: posted.id, head, reason: `thread ${status}`, resolve };
 }
 
 /** The thread as text for a prompt. */

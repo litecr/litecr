@@ -145,7 +145,8 @@ try {
   {
     process.env.FAKE_THREAD_STATUS = 'still_present';
     const root = reviews().at(-1).comments[0]; // the open thread of the latest round (earlier ones were judged fixed and resolved)
-    assert.ok(reviews()[0].comments[0].resolved, 'round 2 resolved the thread it judged fixed');
+    assert.ok(reviews()[0].comments[0].resolved, 'the Worker resolved the thread round 2 judged fixed');
+    assert.ok(gh.s.tokenPermissions.some(pm => pm.contents === 'write') && gh.s.tokenPermissions.filter(pm => pm.pull_requests === 'write' && pm.issues === 'write').every(pm => pm.contents === 'read'), 'runner tokens never carry contents: write');
     const id = replyInThread(gh.s, { rootId: root.id, body: 'Fixed, please check.' });
     const [code2] = await hook('pull_request_review_comment', { action: 'created', pull_request: { number: 1 },
       comment: { id, in_reply_to_id: root.id, body: 'Fixed, please check.', user: { login: 'alice', type: 'User' } } });

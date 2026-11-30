@@ -340,7 +340,7 @@ test('open threads left out of a round block "No issues found" and are counted',
   assert.match(more, /older review threads were not loaded/);
 });
 
-test('threads of findings judged fixed are resolved; a block posted meanwhile is merged in', async t => {
+test('threads of findings judged fixed are reported for resolving; a block posted meanwhile is merged in', async t => {
   const { gh, git, run } = await setup(t);
   await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
   const first = gh.s.reviews['acme/app#1'][0];
@@ -362,10 +362,10 @@ test('threads of findings judged fixed are resolved; a block posted meanwhile is
   };
   t.after(() => { globalThis.fetch = realFetch; delete globalThis.__round2; });
   globalThis.__round2 = 1;
-  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  const r2 = await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
   const last = gh.s.reviews['acme/app#1'].at(-1);
   assert.equal(last.commit_id, gh.s.prs['acme/app#1'].head.sha);
-  assert.deepEqual(gh.s.resolvedThreads, [first.comments[0].id]); // round 1's inline finding, judged fixed
+  assert.deepEqual(r2.resolve, [`T${first.comments[0].id}`]); // round 1's inline finding, judged fixed: for the Worker to resolve
   const { bodyFindings } = await import('../core/history.js');
   assert.ok(bodyFindings(last.body).some(f => f.title === 'from the other review'));
 });
@@ -392,7 +392,7 @@ test('loadPrevious pages back past other people\'s reviews to find the bot\'s', 
   await assert.rejects(loadPrevious(none, { api: 'http://x', bot: BOT }, 'acme/app', 1), /threads by the bot but not its review/);
 });
 
-test('a reply in a bot thread is checked, answered once, and the thread resolved when fixed', async t => {
+test('a reply in a bot thread is checked, answered once, and reported for resolving when fixed', async t => {
   const { gh, git, run } = await setup(t);
   await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
   const root = gh.s.reviews['acme/app#1'][0].comments[0];
@@ -402,9 +402,10 @@ test('a reply in a bot thread is checked, answered once, and the thread resolved
   const answer = root.replies.at(-1);
   assert.equal(answer.login, `${BOT}[bot]`);
   assert.ok(answer.body.startsWith(`✅ **Confirmed fixed** at ${git.head.slice(0, 7)}. Checked app.js:2 (fixed).`), answer.body);
-  assert.match(answer.body, /<!-- pr-review-bot:v1 thread task=- attempt=- head=[0-9a-f]{40} status=fixed -->$/);
-  assert.ok(root.resolved);
-  assert.match((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: reply })).reason, /^thread already resolved$/); // answered and resolved
+  assert.match(answer.body, new RegExp(`<!-- pr-review-bot:v1 thread task=- attempt=- head=[0-9a-f]{40} reply=${reply} status=fixed -->$`));
+  assert.deepEqual(r.resolve, [`T${root.id}`]); // resolved by the Worker, which alone may
+  assert.ok(!root.resolved);
+  assert.match((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: reply })).reason, /^reply already answered$/);
 });
 
 test('still present: answered, thread stays open; replies from people without access are ignored', async t => {
@@ -466,4 +467,19 @@ test('a reply the bot already answered is skipped while the thread stays open', 
   const a = replyInThread(gh.s, { rootId: root.id, body: 'Intended.', at: new Date(Date.now() - 2000) });
   assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a })).status, 'done');
   assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a })).reason, 'reply already answered');
+});
+
+test('a reply posted while the bot was answering another one still gets its answer', async t => {
+  const { gh, run } = await setup(t);
+  process.env.FAKE_THREAD_STATUS = 'still_present';
+  t.after(() => delete process.env.FAKE_THREAD_STATUS);
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  const root = gh.s.reviews['acme/app#1'][0].comments[0];
+  const a = replyInThread(gh.s, { rootId: root.id, body: 'Intended.', at: new Date(Date.now() - 5000) });
+  await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a });
+  // B was written before the bot's answer to A landed
+  const b = replyInThread(gh.s, { rootId: root.id, body: 'Also, see the new commit.', at: new Date(Date.now() - 1000) });
+  const r = await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: b });
+  assert.equal(r.status, 'done');
+  assert.match(root.replies.at(-1).body, new RegExp(`reply=${b} `));
 });
