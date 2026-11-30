@@ -21,7 +21,7 @@ export function startSelfHosted({ workerUrl, runnerToken, capacity = 1, name = '
       log('task', m.id, res.status, res.reason || res.reviewId || '');
       // If the socket is down, the Worker reassigns the task after reconnecting; the review core
       // then finds the head already reviewed and skips it.
-      send({ type: 'result', id: m.id, ...res });
+      send({ type: 'result', id: m.id, attempt: m.attempt, ...res });
     })().finally(() => running.delete(m.id));
     running.set(m.id, p);
   }

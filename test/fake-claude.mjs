@@ -7,6 +7,7 @@ process.stdin.on('end', () => {
   if (process.env.FAKE_CLAUDE_FAIL === '1') { console.error('model unavailable'); process.exit(3); }
   if (!args.includes('-p') || !args.includes('--json-schema') || !args.join(' ').includes('Edit,Write')) { console.error('bad args'); process.exit(4); }
   if (!prompt.includes('automated code reviewer')) { console.error('bad prompt'); process.exit(5); }
+  if (process.env.RUNNER_TOKEN || process.env.NOTIFY_WEBHOOK) { console.error('runner secrets leaked into the reviewer'); process.exit(6); }
   const review = process.env.FAKE_REVIEW ? JSON.parse(process.env.FAKE_REVIEW)
     : { summary: 'Adds app.js.', comments: [{ path: 'app.js', line: 2, body: '**[P2] off by one**\n\ndetails' }, { path: 'other.js', line: 9, body: 'outside' }] };
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: review }));

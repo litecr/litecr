@@ -6,8 +6,10 @@ Worker, which keeps every review as a task in a Durable Object and hands it to a
 - **self-hosted**: a long-running runner (Docker or plain Node) on any machine with outbound HTTPS. It
   holds a WebSocket to the Worker, so it needs no public address.
 - **github-actions**: a workflow in a private runner repository, started per task.
-- **cascade**: tries a list of providers in order, e.g. your own machine first and GitHub Actions when it
-  is offline or busy.
+- **worker** (the default): reviews inside the Worker from the diff alone, calling the model API directly.
+  Nothing else to run, but the model sees only the diff.
+- **cascade**: tries a list of providers in order, e.g. your own machine first, GitHub Actions when it is
+  offline or busy, and the in-Worker review last.
 
 What it does:
 
@@ -45,6 +47,7 @@ npx wrangler deploy
 npx wrangler secret put GITHUB_WEBHOOK_SECRET
 npx wrangler secret put GITHUB_APP_PRIVATE_KEY < path/to/app.private-key.pem
 npx wrangler secret put RUNNER_TOKEN        # any long random string; runners use it too
+npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider
 ```
 
 | Variable | Meaning |
@@ -52,17 +55,20 @@ npx wrangler secret put RUNNER_TOKEN        # any long random string; runners us
 | `BOT_SLUG` | the App's slug (`@<slug> review` is the command, `<slug>[bot]` its login) |
 | `GITHUB_APP_ID` | the App's id |
 | `REVIEW_AUTHORS` | comma-separated logins whose PRs are reviewed automatically; empty = everyone |
-| `PROVIDER` | JSON provider tree, see below |
+| `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
+| `ANTHROPIC_BASE_URL` | optional: an Anthropic-compatible endpoint for the in-Worker provider |
 | `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
 
 `PROVIDER` examples:
 
 ```json
+{ "type": "worker", "model": "claude-sonnet-5-5", "maxConcurrency": 2, "maxDiffKB": 300 }
 { "type": "self-hosted" }
 { "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2 }
 { "type": "cascade", "after": 180,
   "providers": [ { "type": "self-hosted", "offlineAfter": 60 },
-                 { "type": "github-actions", "repo": "me/pr-review-runner" } ] }
+                 { "type": "github-actions", "repo": "me/pr-review-runner" },
+                 { "type": "worker" } ] }
 ```
 
 A cascade moves to its next provider when the current one is unavailable, has kept a task waiting
@@ -101,7 +107,8 @@ into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and `REVIEW_AUTH
 - The App's private key stays in the Worker. Runners receive, per task, an installation token that is
   limited to the repository under review and lasts an hour.
 - Webhooks are verified with `X-Hub-Signature-256`; runners authenticate with `RUNNER_TOKEN`.
-- The reviewer cannot edit files, run project code or use the network beyond the model.
+- The reviewer cannot edit files, run project code or use the network beyond the model; it reads only the
+  checkout and runs with a minimal environment (no `RUNNER_TOKEN` or notification settings).
 
 ## Development
 

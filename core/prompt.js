@@ -8,8 +8,10 @@ export const RESULT_SCHEMA = {
 };
 
 // The reviewer reads code; it never changes it, runs it or goes online.
-export const ALLOWED_TOOLS = 'Read,Grep,Glob,LS,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git blame:*),Bash(git ls-files:*)';
-export const DISALLOWED_TOOLS = 'Edit,Write,NotebookEdit,WebFetch,WebSearch';
+// Reads are limited to the checkout (the reviewer's working directory: anything else needs a permission
+// that print mode never grants); a few system paths are denied outright as well.
+export const ALLOWED_TOOLS = 'Read(./**),Grep,Glob,LS,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git blame:*),Bash(git ls-files:*)';
+export const DISALLOWED_TOOLS = 'Edit,Write,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(//sys/**),Read(//etc/**)';
 
 export function buildPrompt({ bot, repo, pr, base, head }) {
   return `You are ${bot}, an automated code reviewer for GitHub pull request ${repo}#${pr.number}: "${pr.title}".
@@ -29,4 +31,29 @@ Your final answer is structured output of this shape:
 {"summary": "<1-3 sentences: what the PR does and the overall verdict>",
  "comments": [{"path": "<file path relative to repo root>", "line": <line number in the NEW version of the file, on a line the diff added or kept>, "body": "<**[P1|P2|P3] short title**\\n\\nwhat is wrong, a concrete failure scenario, and the fix>"}]}
 P1 = will break in normal use or is a security issue, P2 = breaks in an edge case, P3 = minor but real. Use an empty comments array when nothing survives verification.`;
+}
+
+// For providers that only have the diff (the in-Worker reviewer): same standards, but it must not guess
+// about code it cannot see.
+export function buildDiffPrompt({ bot, repo, pr, diff, truncated }) {
+  return `You are ${bot}, an automated code reviewer for GitHub pull request ${repo}#${pr.number}: "${pr.title}".
+You only have the PR's unified diff below; you cannot open other files.
+
+PR description:
+${(pr.body || '(none)').slice(0, 6000)}
+
+Find real problems only: bugs, security issues, data loss, broken contracts/edge cases, and clear design problems.
+No style nits, no naming preferences, no "consider adding tests". Report only what the diff itself shows to be
+wrong, with a concrete failure scenario; do not speculate about code outside the diff.
+
+Submit the review with the submit_review tool:
+- summary: 1-3 sentences, what the PR does and the overall verdict${truncated ? ' (say that the diff was too large and only its start was reviewed)' : ''};
+- comments: [{path, line, body}], line = line number in the NEW version of the file, on a line the diff added or kept;
+  body = "**[P1|P2|P3] short title**\n\nwhat is wrong, a concrete failure scenario, and the fix".
+P1 = will break in normal use or is a security issue, P2 = breaks in an edge case, P3 = minor but real.
+Use an empty comments array when nothing survives scrutiny.
+
+<diff>
+${diff}
+</diff>`;
 }

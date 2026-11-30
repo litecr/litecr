@@ -17,6 +17,12 @@ test('diffLines keeps added and context lines in new-file numbering', () => {
   assert.equal(v['y.js'], undefined);
 });
 
+test('the reviewer gets a minimal environment', async () => {
+  const { reviewerEnv } = await import('../core/review.js');
+  const env = reviewerEnv({ PATH: '/bin', RUNNER_TOKEN: 's', NOTIFY_WEBHOOK: 'u', ANTHROPIC_API_KEY: 'k', CLAUDE_CODE_SESSION_ID: 'x', EXTRA: '1' }, ['EXTRA']);
+  assert.deepEqual(Object.keys(env).sort(), ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'EXTRA', 'PATH']);
+});
+
 test('parseResult takes structured output, plain JSON or the last fenced block', () => {
   assert.deepEqual(parseResult({ summary: 's', comments: [] }), { summary: 's', comments: [] });
   assert.equal(parseResult('{"summary":"x","comments":[]}').summary, 'x');
@@ -39,7 +45,7 @@ async function setup(t, opts = {}) {
   const gh = await startFakeGitHub({ head: git.head, ...opts });
   t.after(() => { gh.server.close(); fs.rmSync(git.root, { recursive: true, force: true }); });
   const config = loadConfig({ BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'work-dir'),
-    CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: opts.authors || '' });
+    CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: opts.authors || '', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL' });
   return { git, gh, config, run: task => runTask(task, { token: 'inst-token', config }) };
 }
 

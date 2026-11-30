@@ -78,6 +78,7 @@ GitHub delivery id 另存一张表，同一投递重发直接忽略。
 |---|---|---|
 | `self-hosted` | 推给在线且有空位的 runner（WebSocket）。没有 runner 连着超过 `offlineAfter` 秒就是 unavailable，否则 wait | `offlineAfter`（默认 60） |
 | `github-actions` | 在 runner 仓库 dispatch workflow；在途数达到上限就 wait，dispatch 出错就 unavailable | `repo`（必填）、`workflow`（默认 review.yml）、`ref`（默认 main）、`maxConcurrency`（默认 2） |
+| `worker` | **默认**。在 Worker 里用 GitHub API 取 diff、直接调模型 API（强制 tool 输出结构化结果）后发 review；只看得到 diff。没配 `ANTHROPIC_API_KEY` 时 unavailable | `model`（默认 claude-sonnet-5-5）、`maxConcurrency`（默认 2）、`maxDiffKB`（默认 300，超出截断并在 summary 里说明） |
 | `cascade` | 按顺序尝试子 provider：当前级 unavailable，或 wait 超过 `after` 秒，就降到下一级；某级接下后执行失败，重试从下一级开始。本身也是 provider，可嵌套 | `providers`（列表）、`after`（默认 180） |
 
 例：self-hosted 优先、3 分钟没接就交给 Actions：
@@ -88,7 +89,9 @@ GitHub delivery id 另存一张表，同一投递重发直接忽略。
                  { "type": "github-actions", "repo": "stkevintan/pr-review-runner" } ] }
 ```
 
-只用一种就直接写它，比如 `{ "type": "self-hosted" }`。有待派或在途任务时，DO 每 15 秒醒一次重新派发、检查租约。
+只用一种就直接写它，比如 `{ "type": "self-hosted" }`；不配置 `PROVIDER` 就是 `{ "type": "worker" }`。改了 `PROVIDER` 之后，挂在已不存在的 provider 上的任务会回到 pending，按新配置重新派发。
+
+每次派发带一个尝试序号（attempt），结果必须带回同一个序号，过期尝试的迟到结果会被忽略；Actions 的一次 dispatch 只能被领取一次。租约：self-hosted 60 分钟（从派发算）、Actions 60 分钟（从领取算）、worker 15 分钟。有待派或在途任务时，DO 每 15 秒醒一次重新派发、检查租约。
 
 ## 5. 对账（Worker Cron，每 15 分钟）
 

@@ -4,9 +4,13 @@ import { DurableObject } from 'cloudflare:workers';
 import { GitHubApp } from './github.js';
 import { buildProvider } from './providers.js';
 import { safeEqual, settings } from './util.js';
+import { reviewWithModel } from './llm.js';
+import { github } from '../../core/github.js';
+import { runReviewTask } from '../../core/task.js';
+import { buildDiffPrompt } from '../../core/prompt.js';
 
 const MAX_ATTEMPTS = 3;
-const LEASE_MS = 45 * 60 * 1000;        // an assigned task with no result by then is retried
+const LEASE_MS = 60 * 60 * 1000;        // no result this long after it started (claimed / assigned) = retried; > the 45-minute job timeout
 const CLAIM_MS = 10 * 60 * 1000;        // a dispatched workflow that never claimed its task by then is retried
 const ORPHAN_MS = 2 * 60 * 1000;        // a task whose runner dropped and did not come back is re-offered
 const TICK_MS = 15 * 1000;              // alarm cadence while tasks are pending or assigned
@@ -95,11 +99,13 @@ export class Hub extends DurableObject {
     return old.id;
   }
 
-  kindOf(path) {
+  /** The provider at a stored path, or null when the configured tree no longer has it (PROVIDER changed). */
+  nodeAt(path) {
     let node = this.provider;
-    for (const i of path.split('.').slice(1)) node = node.children[Number(i)];
-    return node.kind;
+    for (const i of String(path || '').split('.').slice(1)) { node = node?.children?.[Number(i)]; if (!node) return null; }
+    return path ? node : null;
   }
+  kindOf(path) { return this.nodeAt(path)?.kind || null; }
 
   inflight(path) { return this.sql.exec(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'assigned' AND provider = ?`, path).one().n; }
 
@@ -152,7 +158,7 @@ export class Hub extends DurableObject {
   async assignToRunner(t, path, runner) {
     const token = await this.tokenFor(t);
     this.save(t, { state: 'assigned', provider: path, runner: runner.st.id, assigned_at: Date.now(), orphan_at: null });
-    runner.ws.send(JSON.stringify({ type: 'task', id: t.id, task: this.taskBody(t), token }));
+    runner.ws.send(JSON.stringify({ type: 'task', id: t.id, attempt: t.attempts, task: this.taskBody(t), token }));
   }
 
   accept() {
@@ -212,15 +218,42 @@ export class Hub extends DurableObject {
   async claim(id) {
     const t = this.load(this.row(id));
     if (!t || t.state !== 'assigned' || this.kindOf(t.provider) !== 'github-actions') return new Response('no such task', { status: 404 });
+    if (t.claimed_at) return new Response('already claimed', { status: 409 }); // one run per dispatch
     const token = await this.tokenFor(t);
     this.save(t, { claimed_at: Date.now() });
-    return Response.json({ task: this.taskBody(t), token });
+    return Response.json({ task: this.taskBody(t), attempt: t.attempts, token });
+  }
+
+  // ---------- in-Worker reviews ----------
+  async reviewInWorker(t, path, p) {
+    this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: Date.now(), claimed_at: null, orphan_at: null });
+    const attempt = t.attempts;
+    const run = (async () => {
+      let res;
+      try {
+        const token = await this.tokenFor(t);
+        const gh = github({ token, api: this.cfg.api, userAgent: this.cfg.bot });
+        const config = { bot: this.cfg.bot, botLogin: `${this.cfg.bot}[bot]`, command: this.cfg.command, authors: this.cfg.authors };
+        res = await runReviewTask(this.taskBody(t), { gh, config, produce: async pr => {
+          let diff = await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' });
+          diff = typeof diff === 'string' ? diff : JSON.stringify(diff);
+          const truncated = diff.length > p.maxDiffBytes;
+          if (truncated) diff = diff.slice(0, p.maxDiffBytes);
+          const out = await reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined,
+            model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated }) });
+          return { diff, summary: out.summary, comments: out.comments };
+        } });
+      } catch (e) { res = { status: 'failed', reason: e.message }; }
+      await this.result(t.id, { ...res, attempt }, row => row.provider === path);
+    })();
+    this.ctx.waitUntil(run);
   }
 
   // ---------- results ----------
   async result(id, m, mayReport) {
     const t = this.load(this.row(id));
-    if (!t || t.state !== 'assigned' || !mayReport(t)) return false;
+    // Results carry the attempt they belong to: a late result from an attempt already given up on is ignored.
+    if (!t || t.state !== 'assigned' || !mayReport(t) || Number(m.attempt) !== t.attempts) return false;
     if (m.status === 'done' || m.status === 'skipped') {
       this.save(t, { state: m.status, detail: String(m.reason || m.reviewId || '').slice(0, 300) });
     } else {
@@ -253,8 +286,13 @@ export class Hub extends DurableObject {
     const now = Date.now();
     for (const r of this.sql.exec(`SELECT * FROM tasks WHERE state = 'assigned'`).toArray()) {
       const t = this.load(r);
-      const kind = t.provider ? this.kindOf(t.provider) : '';
-      if (now - t.assigned_at > LEASE_MS) this.failed(t, 'no result before the lease ran out');
+      const kind = this.kindOf(t.provider);
+      if (!kind) { // its provider is gone from PROVIDER: start over with the current tree
+        this.save(t, { state: 'pending', provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });
+        t.sched = {}; this.save(t, {});
+        continue;
+      }
+      if (now - (t.claimed_at || t.assigned_at) > (this.nodeAt(t.provider).leaseMs || LEASE_MS)) this.failed(t, 'no result before the lease ran out');
       else if (kind === 'github-actions' && !t.claimed_at && now - t.assigned_at > CLAIM_MS) this.failed(t, 'the workflow never claimed the task');
       else if (kind === 'self-hosted' && t.orphan_at && now - t.orphan_at > ORPHAN_MS) {
         // Not a failure of the review: offer it again (a cascade moves on if the runner stays away).
@@ -286,8 +324,14 @@ export class Hub extends DurableObject {
       const scope = inst.account.type === 'Organization' ? `org:${owner}` : `user:${owner}`;
       const queries = this.cfg.authors.length ? this.cfg.authors.map(a => `author:${a}`) : [''];
       for (const q of queries) {
-        const data = await this.app.graphql(token, RECONCILE_QUERY, { q: `is:pr is:open draft:false archived:false ${scope} ${q}`.trim() });
-        for (const pr of data.search.nodes) {
+        const prs = [];
+        for (let page = 0, after = null; page < 10; page++) { // most recently updated first, up to 500
+          const data = await this.app.graphql(token, RECONCILE_QUERY, { q: `is:pr is:open draft:false archived:false sort:updated-desc ${scope} ${q}`.trim(), after });
+          prs.push(...data.search.nodes);
+          if (!data.search.pageInfo?.hasNextPage) break;
+          after = data.search.pageInfo.endCursor;
+        }
+        for (const pr of prs) {
           if (!pr?.repository) continue;
           const repo = pr.repository.nameWithOwner;
           const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login));
@@ -325,8 +369,9 @@ export class Hub extends DurableObject {
   }
 }
 
-const RECONCILE_QUERY = `query($q: String!) {
-  search(query: $q, type: ISSUE, first: 50) {
+const RECONCILE_QUERY = `query($q: String!, $after: String) {
+  search(query: $q, type: ISSUE, first: 50, after: $after) {
+    pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest {
       number headRefOid repository { nameWithOwner }
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt } }

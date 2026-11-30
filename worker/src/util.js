@@ -21,6 +21,6 @@ export function settings(env) {
     command: `@${env.BOT_SLUG} review`,
     authors: list(env.REVIEW_AUTHORS),
     api: env.GITHUB_API || 'https://api.github.com',
-    provider: env.PROVIDER || '{"type":"self-hosted"}',
+    provider: env.PROVIDER || '{"type":"worker"}',
   };
 }

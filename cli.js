@@ -35,7 +35,7 @@ if (cmd === 'runner') {
   try { res = await runTask(claim.task, { token: claim.token, config, log }); }
   catch (e) { res = { status: 'failed', reason: e.message }; }
   log('result', res.status, res.reason || res.reviewId || '');
-  await call(`/tasks/${arg}/result`, res).catch(e => log('report failed:', e.message));
+  await call(`/tasks/${arg}/result`, { ...res, attempt: claim.attempt }).catch(e => log('report failed:', e.message));
   process.exit(res.status === 'failed' ? 1 : 0);
 } else {
   console.error('usage: pr-review-bot runner | pr-review-bot run-task <task-id>');

@@ -27,32 +27,40 @@ async function until(what, fn, ms = 30000) {
 }
 
 const git = makeGitRemote();
-const gh = await startFakeGitHub({ head: git.head });
+const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
 const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const pem = privateKey.export({ type: 'pkcs1', format: 'pem' }); // as GitHub hands it out
 const envFile = path.join(os.tmpdir(), `prb-e2e-${process.pid}.env`);
 const provider = { type: 'cascade', after: 4, providers: [{ type: 'self-hosted', offlineAfter: 2 }, { type: 'github-actions', repo: 'acme/runner' }] };
-// Everything goes through the env file: command-line quoting differs between shells.
-fs.writeFileSync(envFile, [`GITHUB_WEBHOOK_SECRET=${SECRET}`, `RUNNER_TOKEN=${RUNNER_TOKEN}`, `GITHUB_API=${gh.api}`,
-  `PROVIDER='${JSON.stringify(provider)}'`, `GITHUB_APP_PRIVATE_KEY="${pem.trim().replace(/\n/g, '\\n')}"`, ''].join('\n'));
 const persist = fs.mkdtempSync(path.join(os.tmpdir(), 'prb-e2e-state-'));
+let wrangler, wlog = '';
 
-const wrangler = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['wrangler', 'dev', '-c', 'wrangler.test.jsonc', '--port', String(PORT), '--ip', '127.0.0.1',
-  '--env-file', envFile, '--persist-to', persist],
-  { cwd: path.join(root, 'worker'), stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
-let wlog = '';
-wrangler.stdout.on('data', d => wlog += d); wrangler.stderr.on('data', d => wlog += d);
+// Everything goes through the env file: command-line quoting differs between shells.
+async function startWorker(extra) {
+  fs.writeFileSync(envFile, [`GITHUB_WEBHOOK_SECRET=${SECRET}`, `RUNNER_TOKEN=${RUNNER_TOKEN}`, `GITHUB_API=${gh.api}`,
+    `GITHUB_APP_PRIVATE_KEY="${pem.trim().replace(/\n/g, '\\n')}"`, ...extra, ''].join('\n'));
+  wrangler = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['wrangler', 'dev', '-c', 'wrangler.test.jsonc', '--port', String(PORT), '--ip', '127.0.0.1',
+    '--env-file', envFile, '--persist-to', persist],
+    { cwd: path.join(root, 'worker'), stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' });
+  wrangler.stdout.on('data', d => wlog += d); wrangler.stderr.on('data', d => wlog += d);
+  await until('wrangler dev', async () => { try { return (await fetch(BASE + '/')).ok; } catch { return false; } }, 90000);
+}
+function stopWorker() {
+  if (!wrangler) return;
+  if (process.platform === 'win32') { try { execFileSync('taskkill', ['/T', '/F', '/PID', String(wrangler.pid)], { stdio: 'ignore' }); } catch {} }
+  else wrangler.kill();
+  wrangler = null;
+}
 
 const config = loadConfig({ BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd'),
-  CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice' });
+  CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL' });
 const notes = [];
 let runner;
 
 function cleanup() {
   try { runner?.stop(); } catch {}
   gh.server.close();
-  if (process.platform === 'win32') { try { execFileSync('taskkill', ['/T', '/F', '/PID', String(wrangler.pid)], { stdio: 'ignore' }); } catch {} }
-  else wrangler.kill();
+  stopWorker();
   fs.rmSync(envFile, { force: true });
 }
 
@@ -80,14 +88,14 @@ function runTaskCli(id) {
   return new Promise((resolve) => {
     const p = spawn(process.execPath, [path.join(root, 'cli.js'), 'run-task', String(id)], { env: { ...process.env, WORKER_URL: BASE, RUNNER_TOKEN,
       BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd-actions'),
-      CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice' }, stdio: ['ignore', 'pipe', 'pipe'] });
+      CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = ''; p.stdout.on('data', d => out += d); p.stderr.on('data', d => out += d);
     p.on('exit', code => resolve({ code, out }));
   });
 }
 
 try {
-  await until('wrangler dev', async () => { try { return (await fetch(BASE + '/')).ok; } catch { return false; } }, 90000);
+  await startWorker([`PROVIDER='${JSON.stringify(provider)}'`]);
 
   // --- entry checks
   {
@@ -164,6 +172,22 @@ try {
   assert.equal((await runTaskCli(d3.inputs.task_id)).code, 0);
   assert.equal(reviews().at(-1).commit_id, head3);
   log('ok  failure on self-hosted falls through to Actions');
+
+  // --- redeploy with the default provider (in-Worker, diff only); the old tree's state must not get in the way
+  await runner.stop(); runner = null;
+  stopWorker();
+  await until('port free', async () => { try { await fetch(BASE + '/'); return false; } catch { return true; } });
+  await startWorker(['ANTHROPIC_API_KEY=test-model-key', `ANTHROPIC_BASE_URL=${gh.api}`]);
+  const head4 = newHead(4);
+  await hook('pull_request', prEvent());
+  await until('in-Worker review', () => reviews().at(-1).commit_id === head4);
+  const w = reviews().at(-1);
+  assert.match(w.body, /^Diff-only review./);
+  assert.deepEqual(w.comments.map(c => [c.path, c.line]), [['app.js', 1]]);
+  assert.equal(gh.s.modelCalls.length, 1);
+  assert.match(gh.s.modelCalls[0].messages[0].content, /const a = 4;/);
+  await until('task done', async () => (await status()).recent.find(t => t.head_sha === head4)?.state === 'done');
+  log('ok  in-Worker (diff-only) review after a PROVIDER change');
 
   console.log('e2e passed');
   cleanup();

@@ -33,7 +33,7 @@ export function makeGitRemote() {
   return { root, gitBase: 'file:///' + path.join(root, 'remote').replace(/\\/g, '/').replace(/^\//, ''), head, work, bare };
 }
 
-export function startFakeGitHub({ head, author = 'alice' }) {
+export function startFakeGitHub({ head, author = 'alice', bare }) {
   const s = {
     prs: { 'acme/app#1': { number: 1, state: 'open', draft: false, title: 'Add app', body: 'adds app.js', user: { login: author },
       head: { sha: head, ref: 'feature' }, base: { ref: 'main' } } },
@@ -42,6 +42,7 @@ export function startFakeGitHub({ head, author = 'alice' }) {
     reactions: {},          // comment id -> [{content, user}]
     permissions: { alice: 'write', mallory: 'read' },
     dispatches: [],
+    modelCalls: [],
     calls: [],
     nextId: 1000,
   };
@@ -59,7 +60,13 @@ export function startFakeGitHub({ head, author = 'alice' }) {
       if (req.method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
       if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/installation$/.test(p)) return json(res, 200, { id: 1 });
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/)) && req.method === 'GET') {
-        const pr = s.prs[`${m[1]}#${m[2]}`]; return pr ? json(res, 200, pr) : json(res, 404, { message: 'Not Found' });
+        const pr = s.prs[`${m[1]}#${m[2]}`];
+        if (!pr) return json(res, 404, { message: 'Not Found' });
+        if (String(req.headers.accept).includes('diff') && bare) {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          return res.end(execFileSync('git', ['diff', `main...${pr.head.sha}`], { cwd: bare, encoding: 'utf8' }));
+        }
+        return json(res, 200, pr);
       }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/reviews$/))) {
         const list = s.reviews[`${m[1]}#${m[2]}`] ||= [];
@@ -82,6 +89,13 @@ export function startFakeGitHub({ head, author = 'alice' }) {
       }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/actions\/workflows\/([^/]+)\/dispatches$/)) && req.method === 'POST') {
         s.dispatches.push({ repo: m[1], workflow: decodeURIComponent(m[2]), ...body }); res.writeHead(204); return res.end();
+      }
+      if (p === '/v1/messages' && req.method === 'POST') { // the model API, for the in-Worker reviewer
+        if (req.headers['x-api-key'] !== 'test-model-key') return json(res, 401, { error: 'bad key' });
+        s.modelCalls.push(body);
+        if (body.tool_choice?.name !== 'submit_review' || !body.messages[0].content.includes('<diff>')) return json(res, 400, { error: 'bad request' });
+        return json(res, 200, { content: [{ type: 'tool_use', name: 'submit_review', input: { summary: 'Diff-only review.',
+          comments: [{ path: 'app.js', line: 1, body: '**[P3] magic number** x' }] } }] });
       }
       if (p === '/graphql' && req.method === 'POST') {
         const nodes = Object.entries(s.prs).filter(([, pr]) => pr.state === 'open' && !pr.draft).map(([k, pr]) => ({

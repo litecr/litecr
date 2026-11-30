@@ -19,6 +19,8 @@ export function loadConfig(env = process.env) {
     claudeBin: env.CLAUDE_BIN || 'claude',
     model: env.REVIEW_MODEL || '',
     timeoutMs: Number(env.REVIEW_TIMEOUT_MS || 40 * 60 * 1000),
+    // Extra environment variables the reviewer process may see (it gets a minimal environment).
+    reviewerEnv: list(env.REVIEWER_ENV),
     maxDiffBytes: Number(env.REVIEW_MAX_DIFF_BYTES || 2 * 1024 * 1024),
   };
 }
