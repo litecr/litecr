@@ -491,7 +491,8 @@ export class Hub extends DurableObject {
         for (const pr of prs) {
           if (!pr?.repository) continue;
           const repo = pr.repository.nameWithOwner;
-          const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login));
+          // A thread reply is a review with an empty body on GitHub; only real reviews count.
+          const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login) && String(r.body || '').trim());
           // Search's author: qualifier also matches PRs an agent opened for that user, so check the real
           // author before an auto review (commands below work on any PR). GraphQL drops a bot's "[bot]".
           const authorOk = !this.cfg.authors.length || graphqlAuthorAllowed(this.cfg.authors, pr.author?.login);
@@ -544,7 +545,7 @@ const RECONCILE_QUERY = `query($q: String!, $after: String) {
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest {
       number headRefOid author { login } repository { nameWithOwner }
-      reviews(last: 50) { nodes { author { login } commit { oid } submittedAt } }
+      reviews(last: 50) { nodes { author { login } commit { oid } submittedAt body } }
       comments(last: 30) { nodes { databaseId body createdAt author { login } } }
       reviewThreads(last: 50) { nodes { isResolved opening: comments(first: 1) { nodes { databaseId author { login } } } latest: comments(last: 1) { nodes { databaseId createdAt author { login } } } } }
     } }

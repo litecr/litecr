@@ -99,7 +99,8 @@ async function canCommand(gh, repo, user) {
 async function botReviews(gh, repo, pr, botLogin, pred) {
   for (let page = 1; page <= 10; page++) {
     const rs = await gh('GET', `/repos/${repo}/pulls/${pr}/reviews?per_page=100&page=${page}`);
-    if (rs.some(r => r.user?.login === botLogin && pred(r))) return true;
+    // A reply in a review thread is also a review on GitHub, with an empty body: only real reviews count.
+    if (rs.some(r => r.user?.login === botLogin && String(r.body || '').trim() && pred(r))) return true;
     if (rs.length < 100) return false;
   }
   return false;
