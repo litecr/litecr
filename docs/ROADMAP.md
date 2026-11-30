@@ -20,7 +20,9 @@
 
 由此给模型一段“上一轮”：上次审的 commit、每条旧发现（编号、位置、标题、thread 状态、作者回复）。只取 bot 自己开的 thread，最多 30 条，每条截断。
 
-**增量 diff**：有 checkout 的 provider 在上次审的 commit 仍可达时，另写一份 `git diff <上次>..<head>` 到 `.pr-review/since-last.diff`；force-push 后不可达就只给完整 diff 并说明。worker provider 用 compare API 取同样的增量。
+不在 diff 行上的发现（正文里的 Blocking / Notes，或 inline 被拒时全部发现）没有 thread：它们写进 review 正文末尾的隐藏块 `<!-- pr-review-bot:v1 findings=<base64 JSON> -->`，下一轮从最近一次 review 的正文读回；未判定为 fixed / withdrawn 的会继续带到下一轮的块里。
+
+**增量 diff**：有 checkout 的 provider 在上次审的 commit 仍可达时，另写一份 `git diff <上次>..<head>` 到 `.pr-review/since-last.diff`；force-push 后不可达就只给完整 diff 并说明“历史被改写”；期间合并过 base 分支（PR 与 base 的 merge-base 变了）时增量 diff 会混入 base 的改动，也只给完整 diff 并说明；取不到时说“不可用”。worker provider 用 compare API 取同样的增量。
 
 模型输出增加：
 

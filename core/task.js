@@ -113,7 +113,7 @@ export function previousStatus(prev, answers) {
   return prev.findings.map(f => {
     const a = by.get(f.ref);
     const status = ['fixed', 'still_present', 'withdrawn'].includes(a?.status) ? a.status : 'unchecked';
-    return { ref: f.ref, path: f.path, line: f.line, title: f.title, status, note: String(a?.note || '') };
+    return { ref: f.ref, path: f.path, line: f.line, title: f.title, status, note: String(a?.note || ''), inBody: !!f.inBody, severity: f.severity };
   });
 }
 
@@ -132,6 +132,19 @@ const one = s => defang(s).replace(/\n+/g, ' ');
 const where = c => '`' + (c.path || '?') + (c.line ? ':' + c.line : '') + '`';
 const ICON = { fixed: '✅ fixed', still_present: '⚠️ still present', withdrawn: '↩️ withdrawn', unchecked: '❔ not re-checked' };
 
+// Findings with no review thread (off-diff, or all of them when inline comments were refused) go into a
+// hidden block of the review body, so the next round can still ask about them. Earlier ones of that kind
+// that are not settled yet are carried forward.
+const b64 = s => (typeof Buffer !== 'undefined' ? Buffer.from(s, 'utf8').toString('base64') : btoa(unescape(encodeURIComponent(s))));
+export function bodyFindingsBlock(r) {
+  const own = r.loose.map(c => ({ path: c.path || null, line: Number(c.line) || null, severity: c.severity, title: firstLine(c.body) }));
+  const carried = (r.previous || []).filter(p => p.inBody && !['fixed', 'withdrawn'].includes(p.status))
+    .map(p => ({ path: p.path, line: p.line, severity: p.severity || 'blocking', title: p.title }));
+  const all = [...own, ...carried];
+  return all.length ? `<!-- ${MARKER} findings=${b64(JSON.stringify(all))} -->` : '';
+}
+const firstLine = s => { const l = String(s || '').split('\n').find(x => x.trim()) || ''; return defang(l.length > 160 ? l.slice(0, 160) + '…' : l); };
+
 export function reviewBody(r, config) {
   const short = r.head.slice(0, 7);
   const previous = r.previous || [];
@@ -146,7 +159,8 @@ export function reviewBody(r, config) {
   }
   if (r.validation) parts.push('**Validation**\n' + defang(r.validation));
   const footer = `<sub>Reviewed ${short}${r.footer ? ' · ' + r.footer : ''}. Comment \`${config.command}\` to review again.</sub>`;
-  return parts.join('\n\n') + '\n\n' + footer + (r.marker ? `\n<!-- ${r.marker} -->` : '');
+  const block = bodyFindingsBlock(r);
+  return parts.join('\n\n') + '\n\n' + footer + (r.marker ? `\n<!-- ${r.marker} -->` : '') + (block ? '\n' + block : '');
 }
 
 export async function postReview(gh, repo, pr, r, config) {
@@ -156,7 +170,8 @@ export async function postReview(gh, repo, pr, r, config) {
     return await gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event: 'COMMENT', body, comments } });
   } catch (e) {
     if (e.status !== 422 || !r.comments.length) throw e;
-    const all = body + '\n\n' + r.comments.map(c => `- ${where(c)} ${one(c.body)}`).join('\n');
+    // Inline comments refused: every finding goes into the body (and its hidden block).
+    const all = reviewBody({ ...r, loose: [...r.comments, ...r.loose], comments: [] }, config);
     return gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event: 'COMMENT', body: all } });
   }
 }

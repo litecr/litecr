@@ -60,7 +60,7 @@ test('auto review posts one COMMENT review per head, inline where the diff allow
   assert.deepEqual(rev.comments.map(c => [c.path, c.line, c.side]), [['app.js', 2, 'RIGHT']]);
   assert.ok(rev.body.includes('**Notes** (not on a diff line)\n- `other.js:9` outside'));
   assert.ok(rev.body.includes('**Validation**\nRead app.js'));
-  assert.match(rev.body, /<!-- pr-review-bot:v1 task=- attempt=- head=[0-9a-f]{40} -->$/);
+  assert.match(rev.body, /<!-- pr-review-bot:v1 task=- attempt=- head=[0-9a-f]{40} -->\n<!-- pr-review-bot:v1 findings=/);
   assert.ok(!/Previous findings/.test(rev.body), "first round has no previous findings");
   assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'auto' })).reason, 'head already reviewed');
   assert.equal(gh.s.reviews['acme/app#1'].length, 1);
@@ -235,4 +235,46 @@ test('after a force-push the prompt says history was rewritten', async t => {
   gh.s.prs['acme/app#1'].head.sha = head2;
   await go();
   assert.match(fs.readFileSync(log, 'utf8').split('=====')[1], /history was rewritten/);
+});
+
+async function twoRounds(t, between) {
+  const { gh, git } = await setup(t);
+  const log = path.join(git.root, 'prompts.txt');
+  process.env.FAKE_PROMPT_LOG = log;
+  t.after(() => delete process.env.FAKE_PROMPT_LOG);
+  const config = loadConfig({ BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'work-dir'),
+    CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEWER_ENV: 'FAKE_PROMPT_LOG' });
+  const go = () => runTask({ repo: 'acme/app', pr: 1, trigger: 'auto' }, { token: 'inst-token', config });
+  await go();
+  const sh = (...a) => execFileSync('git', a, { cwd: git.work, encoding: 'utf8' }).trim();
+  between(sh, git);
+  sh('push', '-q', git.bare, 'HEAD:refs/pull/1/head', '--force');
+  gh.s.prs['acme/app#1'].head.sha = sh('rev-parse', 'HEAD');
+  await go();
+  return { gh, prompts: fs.readFileSync(log, 'utf8').split('=====') };
+}
+
+test('after a merge of the base branch the diff since the last review is not used', async t => {
+  const { prompts } = await twoRounds(t, (sh, git) => {
+    sh('checkout', '-q', 'main');
+    fs.writeFileSync(path.join(git.work, 'upstream.js'), 'export const u = 1;\n');
+    sh('add', '-A'); sh('commit', '-qm', 'upstream'); sh('push', '-q', git.bare, 'main');
+    sh('checkout', '-q', 'feature'); sh('merge', '-q', '--no-edit', 'main');
+  });
+  assert.match(prompts[1], /The base branch was merged into the PR/);
+  assert.doesNotMatch(prompts[1], /since-last\.diff/);
+});
+
+test('off-diff findings come back in the next round through the hidden block, until settled', async t => {
+  const { gh, prompts } = await twoRounds(t, (sh, git) => {
+    fs.writeFileSync(path.join(git.work, 'app.js'), 'const a = 1;\nconst b = a + 3;\nexport { b };\n');
+    sh('commit', '-qam', 'again');
+  });
+  const [r1, r2] = gh.s.reviews['acme/app#1'];
+  assert.match(r1.body, /<!-- pr-review-bot:v1 findings=[A-Za-z0-9+/=]+ -->$/);
+  assert.match(prompts[1], /- Finding #\d+ at other\.js:9 \[in the review body, no thread\]: outside/);
+  assert.match(r2.body, /✅ fixed · #\d+ `other\.js:9` outside/);
+  // r2's own block holds its new off-diff finding only: the fixed one is not carried forward
+  const { bodyFindings } = await import('../core/history.js');
+  assert.deepEqual(bodyFindings(r2.body).map(f => [f.path, f.line, f.severity]), [['other.js', 9, 'note']]);
 });

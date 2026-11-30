@@ -6,7 +6,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { github } from './github.js';
 import { buildPrompt, RESULT_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.js';
 import { runReviewTask, parseResult } from './task.js';
-import { previousSection } from './history.js';
+import { previousSection, BASE_MERGED_NOTE } from './history.js';
 
 export { diffLines, parseResult, reviewBody } from './task.js';
 
@@ -49,19 +49,24 @@ async function review(repo, pr, previous, token, config, log) {
     fs.writeFileSync(path.join(run, DIFF_FILE), diff);
     fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
     // What changed since the bot's previous review, when that commit is still in the head's history.
-    let sinceDiff = null, rewritten = false;
+    let sinceDiff = null, rewritten = false, sinceNote = null;
     if (previous?.lastSha && previous.lastSha !== head) {
       try {
         git(run, ['merge-base', '--is-ancestor', previous.lastSha, head]);
-        fs.writeFileSync(path.join(run, SINCE_FILE), git(run, ['diff', '--no-color', '-U3', previous.lastSha, head]));
-        sinceDiff = SINCE_FILE;
+        // A merge of the base branch in between would bring the base's changes into that diff.
+        const oldBase = git(run, ['merge-base', `refs/review/base-${pr.number}`, previous.lastSha]).trim();
+        if (oldBase !== base) sinceNote = BASE_MERGED_NOTE;
+        else {
+          fs.writeFileSync(path.join(run, SINCE_FILE), git(run, ['diff', '--no-color', '-U3', previous.lastSha, head]));
+          sinceDiff = SINCE_FILE;
+        }
       } catch (e) {
         // --is-ancestor exits 1 for "not an ancestor"; anything else (an unknown commit, a failed diff) is
         // just "not available", which the prompt words differently.
         rewritten = e.status === 1;
       }
     }
-    const prompt = buildPrompt({ bot: config.bot, repo, pr, base, head, previous: previousSection(previous, { head, sinceDiff, rewritten }) });
+    const prompt = buildPrompt({ bot: config.bot, repo, pr, base, head, previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }) });
     const parsed = parseResult(await runClaude(run, prompt, config));
     return { diff, ...parsed };
   } finally {

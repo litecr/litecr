@@ -8,7 +8,7 @@ import { reviewWithModel } from './llm.js';
 import { github } from '../../core/github.js';
 import { runReviewTask } from '../../core/task.js';
 import { buildDiffPrompt } from '../../core/prompt.js';
-import { previousSection } from '../../core/history.js';
+import { previousSection, BASE_MERGED_NOTE } from '../../core/history.js';
 
 const MAX_ATTEMPTS = 3;
 const LEASE_MS = 60 * 60 * 1000;        // no result this long after it started (claimed / assigned) = retried; > the 45-minute job timeout
@@ -248,16 +248,22 @@ export class Hub extends DurableObject {
           if (truncated) diff = diff.slice(0, p.maxDiffBytes);
           // What changed since the bot's previous review, only when that commit is still an ancestor of the head
           // (after a rebase, compare would diff from the old fork point instead).
-          let since = null, rewritten = false;
+          let since = null, rewritten = false, baseMerged = false;
           if (previous?.lastSha && previous.lastSha !== pr.head.sha) {
             const url = `/repos/${t.repo}/compare/${previous.lastSha}...${pr.head.sha}`;
             const cmp = await gh('GET', url).catch(() => null);
-            if (cmp?.status === 'ahead') since = await gh('GET', url, { accept: 'application/vnd.github.diff' }).then(asText, () => null);
             rewritten = cmp?.status === 'diverged' || cmp?.status === 'behind'; // a failed call is only "not available"
+            if (cmp?.status === 'ahead') {
+              // A merge of the base branch in between would bring the base's changes into that diff.
+              const mb = sha => gh('GET', `/repos/${t.repo}/compare/${pr.base.sha}...${sha}`).then(c => c?.merge_base_commit?.sha, () => undefined);
+              const [oldBase, newBase] = await Promise.all([mb(previous.lastSha), mb(pr.head.sha)]);
+              if (oldBase && newBase && oldBase !== newBase) baseMerged = true;
+              else if (oldBase && newBase) since = await gh('GET', url, { accept: 'application/vnd.github.diff' }).then(asText, () => null);
+            }
           }
           // Both diffs share one budget: the since-last diff gets what the full diff left, and the model is
           // told when it was cut (it is left out when nothing is left).
-          let sinceCut = false, sinceNote = null;
+          let sinceCut = false, sinceNote = baseMerged ? BASE_MERGED_NOTE : null;
           if (since && since.length > p.maxDiffBytes - diff.length) {
             const room = p.maxDiffBytes - diff.length;
             if (room < 2048) { since = null; sinceNote = 'The diff since then did not fit in this prompt; judge earlier findings against the full diff.'; }
