@@ -506,3 +506,9 @@ test('a Check re-run reviews the head again, only for people with write access',
   assert.equal(r.verdict, 'blocking');
   assert.equal(gh.s.reviews['acme/app#1'].length, 2);
 });
+
+test('a re-run of an older commit\'s Check is skipped once the PR moved on', async t => {
+  const { gh, run } = await setup(t);
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'rerun', requester: 'alice', headSha: 'a'.repeat(40) })).reason, 'superseded by a newer head');
+  assert.equal(gh.s.reviews['acme/app#1'].length, 0);
+});

@@ -181,8 +181,16 @@ try {
   // --- runner offline: the cascade falls back to GitHub Actions
   await runner.stop(); runner = null;
   await until('runner gone', async () => (await status()).runners.length === 0);
+  // two pushes while no runner is around: the first head's task is superseded and its Check completes as skipped
+  const head1b = newHead('1b');
+  await hook('pull_request', prEvent());
   const head2 = newHead(2);
   await hook('pull_request', prEvent());
+  {
+    const c1b = await until('superseded check', () => gh.s.checks.find(x => x.head_sha === head1b && x.status === 'completed'));
+    assert.equal(c1b.conclusion, 'skipped');
+    assert.match(c1b.output.summary, /superseded/);
+  }
   const d = await until('workflow dispatch', () => gh.s.dispatches[0], 40000);
   assert.equal(d.repo, 'acme/runner'); assert.equal(d.workflow, 'review.yml'); assert.equal(d.ref, 'main');
   const run1 = await runTaskCli(d.inputs.task_id);

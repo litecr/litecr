@@ -97,8 +97,9 @@ export class Hub extends DurableObject {
       : trigger === 'rerun' ? `rerun:${repo}:${commentId}` : `${repo}#${pr}@${headSha}`;
     if (trigger === 'auto') {
       // A newer head supersedes reviews of older ones that have not started yet.
-      this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'superseded by a newer head', updated_at = ?
-        WHERE repo = ? AND pr = ? AND trigger = 'auto' AND state = 'pending' AND key != ?`, now, repo, pr, key);
+      const gone = this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'superseded by a newer head', updated_at = ?
+        WHERE repo = ? AND pr = ? AND trigger = 'auto' AND state = 'pending' AND key != ? RETURNING id`, now, repo, pr, key).toArray();
+      for (const g of gone) this.syncCheckLater(g.id); // their Checks complete as skipped
     }
     const old = this.sql.exec('SELECT * FROM tasks WHERE key = ?', key).toArray()[0];
     if (!old) {
@@ -123,9 +124,10 @@ export class Hub extends DurableObject {
       claimed_at = NULL, orphan_at = NULL, detail = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id),
       comment_id = COALESCE(?, comment_id), again = 0, requester = COALESCE(?, requester), updated_at = ? WHERE id = ?`,
       now, source, installationId || null, commentId || null, requester || null, now, old.id);
-    // A re-run asked for again gets a Check of its own; anything else keeps the one it had (a completed
-    // Check is final, so a redelivered event cannot turn a finished verdict back into "queued").
-    if (trigger === 'rerun') this.sql.exec('UPDATE tasks SET check_id = NULL, check_state = NULL, verdict = NULL, review_url = NULL WHERE id = ?', old.id);
+    // A re-run asked for again, or a task that ended without a review (skipped, failed) and now runs
+    // again, gets a Check of its own; a reviewed task keeps its completed Check, so a redelivered event
+    // cannot turn a finished verdict back into "queued".
+    if (trigger === 'rerun' || old.state !== 'done') this.sql.exec('UPDATE tasks SET check_id = NULL, check_state = NULL, verdict = NULL, review_url = NULL WHERE id = ?', old.id);
     this.syncCheckLater(old.id);
     return old.id;
   }

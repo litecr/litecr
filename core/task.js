@@ -19,6 +19,8 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
   if (task.trigger === 'auto' && task.headSha && task.headSha !== head) return { status: 'skipped', reason: 'superseded by a newer head', head };
 
   if (task.trigger === 'rerun') {
+    // The Check that was re-run belongs to one commit; once the PR moved on, the new head has its own.
+    if (task.headSha && task.headSha !== head) return { status: 'skipped', reason: 'superseded by a newer head', head };
     // "Re-run" on the bot's Check: reviews the current head again, if the requester may.
     if (!(await canCommand(gh, task.repo, { login: task.requester, type: 'User' }))) return { status: 'skipped', reason: `re-run by ${task.requester} without write access`, head };
   } else if (task.trigger === 'command') {
