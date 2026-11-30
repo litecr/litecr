@@ -51,6 +51,7 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
   const result = {
     ...anchor(out, head),
     previous: previousStatus(previous, out.previous),
+    overflow: previous?.overflow || [],
     validation: String(out.validation || ''),
     footer: [config.via, config.model].filter(Boolean).join(' · '),
     marker: `${MARKER} task=${task.id ?? '-'} attempt=${attempt || '-'} head=${head}`,
@@ -140,7 +141,9 @@ export function bodyFindingsBlock(r) {
   const own = r.loose.map(c => ({ path: c.path || null, line: Number(c.line) || null, severity: c.severity, title: firstLine(c.body) }));
   const carried = (r.previous || []).filter(p => p.inBody && !['fixed', 'withdrawn'].includes(p.status))
     .map(p => ({ path: p.path, line: p.line, severity: p.severity || 'blocking', title: p.title }));
-  const all = [...own, ...carried];
+  // Hidden-block findings that did not fit in this round's prompt are kept as they were.
+  const kept = (r.overflow || []).map(f => ({ path: f.path ?? null, line: f.line ?? null, severity: f.severity === 'note' ? 'note' : 'blocking', title: String(f.title) }));
+  const all = [...own, ...carried, ...kept];
   return all.length ? `<!-- ${MARKER} findings=${b64(JSON.stringify(all))} -->` : '';
 }
 const firstLine = s => { const l = String(s || '').split('\n').find(x => x.trim()) || ''; return defang(l.length > 160 ? l.slice(0, 160) + '…' : l); };
@@ -149,7 +152,8 @@ export function reviewBody(r, config) {
   const short = r.head.slice(0, 7);
   const previous = r.previous || [];
   // "No issues found" (other tools look for it): no new finding and nothing from before still present.
-  const clean = !r.comments.length && !r.loose.length && !previous.some(p => p.status === 'still_present');
+  // Earlier findings that were not even shown this round (overflow) are not known to be settled either.
+  const clean = !r.comments.length && !r.loose.length && !previous.some(p => p.status === 'still_present') && !(r.overflow || []).length;
   const parts = [clean ? `No issues found for ${short}.\n\n${defang(r.summary)}`.trim() : defang(r.summary)];
   const blocking = r.loose.filter(c => c.severity !== 'note'), notes = r.loose.filter(c => c.severity === 'note');
   if (blocking.length) parts.push('**Blocking** (not on a diff line)\n' + blocking.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));

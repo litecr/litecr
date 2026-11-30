@@ -278,3 +278,23 @@ test('off-diff findings come back in the next round through the hidden block, un
   const { bodyFindings } = await import('../core/history.js');
   assert.deepEqual(bodyFindings(r2.body).map(f => [f.path, f.line, f.severity]), [['other.js', 9, 'note']]);
 });
+
+test('hidden-block findings keep their slots when the bot has many open threads, and the rest is carried', async () => {
+  const { loadPrevious } = await import('../core/history.js');
+  const { bodyFindingsBlock } = await import('../core/task.js');
+  const at = i => new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString();
+  const block = Array.from({ length: 20 }, (_, i) => ({ path: `body${i}.js`, line: i + 1, severity: 'blocking', title: `b${i}` }));
+  const body = `x\n<!-- pr-review-bot:v1 findings=${Buffer.from(JSON.stringify(block)).toString('base64')} -->`;
+  const threads = Array.from({ length: 40 }, (_, i) => ({ isResolved: false, isOutdated: false, path: `t${i}.js`, line: 1, originalLine: 1,
+    opening: { nodes: [{ databaseId: i, author: { login: BOT }, body: `t${i}`, createdAt: at(i) }] }, recent: { nodes: [] } }));
+  const gh = async () => ({ data: { repository: { pullRequest: {
+    reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(50), body }] }, reviewThreads: { nodes: threads } } } } });
+  const prev = await loadPrevious(gh, { api: 'http://x', bot: BOT }, 'acme/app', 1);
+  assert.equal(prev.findings.length, 30);
+  assert.equal(prev.findings.filter(f => f.inBody).length, 15);
+  assert.equal(prev.overflow.length, 5);
+  const shown = prev.findings.filter(f => f.inBody).map(f => ({ ...f, status: 'unchecked' }));
+  const next = bodyFindingsBlock({ loose: [], previous: shown, overflow: prev.overflow });
+  const { bodyFindings } = await import('../core/history.js');
+  assert.equal(bodyFindings(`y\n${next}`).length, 20);
+});

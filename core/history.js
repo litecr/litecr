@@ -2,7 +2,8 @@
 // its latest review and the review threads it opened, with their state and the replies. Runners keep no
 // state, so this is how any provider continues from the previous round.
 
-const MAX_FINDINGS = 30;
+const MAX_FINDINGS = 30;     // shown to the model per round
+const MAX_BODY_SHOWN = 15;    // of those, at most this many come from the hidden block; the rest of the block is carried as is
 const MAX_REPLIES = 5;
 const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s; };
 
@@ -33,11 +34,15 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
   const isBot = login => { const l = String(login || '').toLowerCase(); return l === bot.toLowerCase() || l === `${bot.toLowerCase()}[bot]`; };
   const mine = p.reviews.nodes.filter(v => isBot(v.author?.login)).sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
   if (!mine.length) return null;
+  // Findings without a thread live only in the latest review's hidden block: they get their own slots, so
+  // open threads piling up never push them out; any beyond those slots are carried forward unchanged.
+  const inBody = bodyFindings(mine[mine.length - 1].body);
+  const shownBody = inBody.slice(0, MAX_BODY_SHOWN), overflow = inBody.slice(MAX_BODY_SHOWN);
   // Open threads before resolved ones, newest first, so the latest round always fits under the cap.
   const threads = p.reviewThreads.nodes
     .filter(t => t.opening.nodes[0] && isBot(t.opening.nodes[0].author?.login))
     .sort((x, y) => (x.isResolved - y.isResolved) || (Date.parse(y.opening.nodes[0].createdAt) - Date.parse(x.opening.nodes[0].createdAt)))
-    .slice(0, MAX_FINDINGS);
+    .slice(0, MAX_FINDINGS - shownBody.length);
   const findings = [];
   for (const t of threads) {
     // The opening comment and the latest replies: on a long thread the newest replies matter most.
@@ -55,12 +60,11 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
     });
   }
   // Findings without a thread, from the hidden block of the latest review (carried forward round to round).
-  for (const f of bodyFindings(mine[mine.length - 1].body)) {
-    if (findings.length >= MAX_FINDINGS) break;
+  for (const f of shownBody) {
     findings.push({ ref: findings.length + 1, path: f.path, line: f.line, title: clip(f.title, 160), body: '', resolved: false, outdated: false,
       replies: [], inBody: true, severity: f.severity === 'note' ? 'note' : 'blocking' });
   }
-  return { lastSha: mine[mine.length - 1].commit?.oid || null, findings };
+  return { lastSha: mine[mine.length - 1].commit?.oid || null, findings, overflow };
 }
 
 const BLOCK = /<!-- pr-review-bot:v1 findings=([A-Za-z0-9+/=]+) -->/;
@@ -68,7 +72,7 @@ const unb64 = s => (typeof Buffer !== 'undefined' ? Buffer.from(s, 'base64').toS
 export function bodyFindings(body) {
   const m = String(body || '').match(BLOCK);
   if (!m) return [];
-  try { const list = JSON.parse(unb64(m[1])); return Array.isArray(list) ? list.filter(f => f && typeof f.title === 'string').slice(0, MAX_FINDINGS) : []; }
+  try { const list = JSON.parse(unb64(m[1])); return Array.isArray(list) ? list.filter(f => f && typeof f.title === 'string').slice(0, 100) : []; }
   catch { return []; }
 }
 
