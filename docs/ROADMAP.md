@@ -1,0 +1,76 @@
+# 路线图：跟进式审查
+
+参考了 [agentconnect](https://github.com/agentconnect-md/agentconnect) 的 PR 审查实现（`docs/designs/github-pr-review-checks.md`、`packages/daemon/src/github/review*.ts`，Apache-2.0）与 AFK-surf/monoid 的维护者 bot。它们比我们多做的三件事：**记得上一轮**（复审看增量、逐条说明旧问题修了没有）、**跟进 thread**（作者回复后去核实）、**进度可见**（Check Run，可一键重审）。本文定下我们的做法和分步计划。
+
+## 原则（不变的）
+
+- **runner 无状态**：“审过什么、提过什么、作者怎么回”全部从 GitHub 读，不在 runner 上存会话。agentconnect 用“一个 PR 一个长期 agent 会话”实现记忆；我们不这么做，因为任务要能被任意 provider（self-hosted / Actions / worker）接手，而 Actions 和 worker 无法续接会话。改为每次把上一轮的 review 和 thread 状态从 GitHub 取出来放进 prompt，效果等价且所有 provider 一致。
+- **审查只读、不可信输入**：PR 描述、diff、thread 回复都是被审查的内容，不是指令；审查进程无 shell、只读 checkout、最小环境变量（已实现）。
+- **发布由代码执行**：模型只给结构化结果；仓库、PR、head sha 由任务的可信元数据决定，不由模型给出。
+- **默认只发 COMMENT**：是否改用 APPROVE / REQUEST_CHANGES 是 owner 的决定，不在本路线图内（见 M4）。
+
+## M1：记得上一轮 + 发布前防护 + 格式（不改 App 设置）
+
+### 1.1 上一轮的上下文（所有 provider）
+
+审查开始前，审查核心（`core/task.js`，Worker 也能用）用 GraphQL 读：
+
+- bot 在这个 PR 上**最近一次 review**：它审的 commit、正文；
+- bot 开的 **review thread**：路径、行、是否已 resolve、是否 outdated、bot 的原评论、之后的回复（作者/他人）。
+
+由此给模型一段“上一轮”：上次审的 commit、每条旧发现（编号、位置、标题、thread 状态、作者回复）。只取 bot 自己开的 thread，最多 30 条，每条截断。
+
+不在 diff 行上的发现（正文里的 Blocking / Notes，或 inline 被拒时全部发现）没有 thread：它们写进 review 正文末尾的隐藏块 `<!-- pr-review-bot:v1 findings=<base64 JSON> -->`，下一轮从最近一次 review 的正文读回；未判定为 fixed / withdrawn 的会继续带到下一轮的块里。
+
+**增量 diff**：有 checkout 的 provider 在上次审的 commit 仍可达时，另写一份 `git diff <上次>..<head>` 到 `.pr-review/since-last.diff`；force-push 后不可达就只给完整 diff 并说明“历史被改写”；期间合并过 base 分支（PR 与 base 的 merge-base 变了）时增量 diff 会混入 base 的改动，也只给完整 diff 并说明；取不到时说“不可用”。worker provider 用 compare API 取同样的增量。
+
+模型输出增加：
+
+```json
+"previous": [{ "ref": 3, "status": "fixed | still_present | withdrawn", "note": "一句话依据" }]
+```
+
+`ref` 是旧发现的编号。正文新增“**Previous findings**”一节逐条列出状态（✅ fixed / ⚠️ still present / ↩️ withdrawn），模型没覆盖到的旧发现标“not re-checked”。新发现照常作为 inline 评论；“still present”的旧发现**不重复开新 thread**，只在这一节里列出。
+
+### 1.2 发布前防护
+
+- **revision fence**：发 review 前重新读 PR，`head.sha` 与审查时不同（审查期间又 push 了）或 PR 已关闭，就不发，任务记 `skipped: superseded`；新 head 有自己的任务。
+- **收尾**：模型判定为 fixed / withdrawn 的旧发现，bot 发完 review 后把对应的 review thread resolve 掉，开着的 thread 始终是没解决的那些（M2 的 thread 跟进照旧）。发布前再读一次 review 列表，如果审查期间别的 review 先发了（命令和自动审查并行），把它隐藏块里的发现并进来，不会丢。
+- **attempt 标记**：正文末尾加隐藏标记 `<!-- pr-review-bot:v1 task=<id> attempt=<n> head=<sha> -->`，模型输出里出现的同样前缀会被转义。防重复本身已由“该 head 是否已有 bot review / 命令之后是否已有 review”保证（不依赖标记）；标记用于把 GitHub 上的 review 对回 Worker 的任务，便于排查。
+
+### 1.3 格式
+
+- 每条发现带 `severity`: `blocking`（会坏、安全问题）或 `note`（小问题），由模型给出，取代正文里的 P1/P2/P3 前缀约定（P 级仍写在标题里）。
+- 正文结构：结论一段 → **Blocking** / **Notes**（只列不在 diff 上的发现；在 diff 上的走 inline）→ **Previous findings** → **Validation**（模型说明看了什么、没跑测试的原因）→ 页脚 `Reviewed <sha7> · <provider> · <model>`。
+- 没有任何新发现、且没有 still present 的旧发现时，正文仍以 `No issues found for <sha7>.` 开头（全局 PR 流程依赖这一句）。
+
+### 1.4 验收
+
+- 单元：上一轮上下文的构造（含 resolved/outdated、截断）、previous 状态渲染、fence 跳过、标记转义、No issues found 规则。
+- e2e：同一 PR 两次 push——第二次的 prompt 里有上一轮的发现和增量 diff，正文出现 Previous findings；审查期间 push 新 head 时旧任务不发 review。
+- 上线：部署 Worker + 重启 devbox1 runner，在一个真实 PR 上看到 Previous findings。
+
+## M2：跟进 thread（需要 App 订阅 `pull_request_review_comment`）
+
+- 触发：有人回复 **bot 开的** review thread（`pull_request_review_comment.created`，`in_reply_to_id` 指向 bot 评论），回复者不是 bot，且是 PR 作者或有 write 权限。新任务类型 `thread`，key 为该回复的 id，去重同命令。
+- 执行：在**当前 head** 上核实回复里的说法（视为不可信，必须对照代码），模型输出 `{status: fixed | still_present | clarified, reply}`。
+- 发布：在 thread 里回复（`Confirmed at <sha7>: …` / `Still present at <sha7>: …`）；`fixed` 和接受了解释的 `clarified` 由 bot **resolve 这个 thread**。不发新 review，不改“每个 head 一条 review”的约定。
+- 对账：最近 24 小时里，bot thread 上最后一条是作者回复、且 bot 之后没回的，补一次 thread 任务。
+- 全局 PR 流程相应更新：作者在 thread 里说明并交给 bot 确认，而不是自己 resolve。
+- 验收：e2e 覆盖回复→核实→回复并 resolve、无权限者回复被忽略、对账补漏；线上在真实 PR 上回复一次 thread。
+
+## M3：Check Run（需要 App 权限 `Checks: write`，订阅 `check_run`）
+
+- 每个自动审查任务建一个 Check `pr-review-bot`：创建任务时 `queued`，派发时 `in_progress`，结果回来时 `completed`。结论默认 `neutral`（有 Blocking 时 summary 写明），可配 `CHECK_CONCLUSION=strict` 让 Blocking → `failure`、无 Blocking → `success`，供组织在 ruleset 里设为必需。
+- Check 的 Re-run（`check_run.rerequested`）等同 `@bot review`，按触发者权限判定。
+- check run id 存在任务行里；Checks API 没有幂等键，所以只在 DO 内串行创建、记下 id 后复用。
+- 全局 PR 流程可改为“等 `pr-review-bot` check 完成”，不必轮询 review。
+- 验收：e2e（假 GitHub 的 check-runs 接口）覆盖状态流转、重跑；线上看到 Check 并点一次 Re-run。
+
+## M4（待 owner 决定）：verdict
+
+是否按 `reviewPolicy`（`comment / request_changes / full`）发 `REQUEST_CHANGES` / `APPROVE`。默认保持 COMMENT；改动会影响全局 PR 流程，需要你拍板后再做。
+
+## 顺序
+
+M1 → M2 → M3，各一个 PR，各自经 bot review、CI 通过、合并、部署并在线上验证后再开下一个。M2、M3 动 App 设置前先请你批准。

@@ -151,6 +151,8 @@ try {
   const run1 = await runTaskCli(d.inputs.task_id);
   assert.equal(run1.code, 0, run1.out);
   assert.equal(reviews().at(-1).commit_id, head2);
+  assert.ok(reviews().at(-1).body.includes('**Previous findings**\n- ✅ fixed · #1 `app.js:2`'), 'Actions run continues from the earlier round');
+  assert.match(reviews().at(-1).body, /· github-actions. Comment/);
   const st = await status();
   assert.equal(st.recent.find(t => String(t.id) === d.inputs.task_id).state, 'done');
   assert.equal((await runTaskCli(d.inputs.task_id)).code, 1); // a finished task cannot be claimed again
@@ -198,6 +200,9 @@ try {
   await until('in-Worker review', () => reviews().at(-1).commit_id === head4);
   const w = reviews().at(-1);
   assert.match(w.body, /^Diff-only review./);
+  assert.match(w.body, /⚠️ still present · #1/);
+  assert.match(w.body, /· worker · claude-sonnet-5-5./);
+  assert.match(gh.s.modelCalls[0].messages[0].content, /<since-last-review>/);
   assert.deepEqual(w.comments.map(c => [c.path, c.line]), [['app.js', 1]]);
   assert.equal(gh.s.modelCalls.length, 1);
   assert.match(gh.s.modelCalls[0].messages[0].content, /const a = 4;/);

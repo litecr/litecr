@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { github } from './github.js';
-import { buildPrompt, RESULT_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, LOG_FILE } from './prompt.js';
+import { buildPrompt, RESULT_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.js';
 import { runReviewTask, parseResult } from './task.js';
+import { previousSection, BASE_MERGED_NOTE } from './history.js';
 
 export { diffLines, parseResult, reviewBody } from './task.js';
 
@@ -13,9 +14,9 @@ export { diffLines, parseResult, reviewBody } from './task.js';
  * @param {{repo: string, pr: number, trigger: 'auto'|'command', commentId?: number}} task
  * @param {{token: string, config: object, log?: Function}} ctx
  */
-export function runTask(task, { token, config, log = () => {} }) {
+export function runTask(task, { token, config, log = () => {}, attempt = '' }) {
   const gh = github({ token, api: config.api, userAgent: config.bot });
-  return runReviewTask(task, { gh, config, log, produce: pr => review(task.repo, pr, token, config, log) });
+  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous) => review(task.repo, pr, previous, token, config, log) });
 }
 
 function git(cwd, args, token) {
@@ -23,7 +24,7 @@ function git(cwd, args, token) {
   return execFileSync('git', [...auth, ...args], { cwd, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-async function review(repo, pr, token, config, log) {
+async function review(repo, pr, previous, token, config, log) {
   const cache = path.join(config.workDir, 'repos', repo.replace('/', '__'));
   const runs = path.join(config.workDir, 'runs');
   fs.mkdirSync(runs, { recursive: true });
@@ -47,8 +48,27 @@ async function review(repo, pr, token, config, log) {
     fs.mkdirSync(path.join(run, path.dirname(DIFF_FILE)), { recursive: true });
     fs.writeFileSync(path.join(run, DIFF_FILE), diff);
     fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
-    const parsed = parseResult(await runClaude(run, buildPrompt({ bot: config.bot, repo, pr, base, head }), config));
-    return { diff, summary: parsed.summary, comments: parsed.comments };
+    // What changed since the bot's previous review, when that commit is still in the head's history.
+    let sinceDiff = null, rewritten = false, sinceNote = null;
+    if (previous?.lastSha && previous.lastSha !== head) {
+      try {
+        git(run, ['merge-base', '--is-ancestor', previous.lastSha, head]);
+        // A merge of the base branch in between would bring the base's changes into that diff.
+        const oldBase = git(run, ['merge-base', `refs/review/base-${pr.number}`, previous.lastSha]).trim();
+        if (oldBase !== base) sinceNote = BASE_MERGED_NOTE;
+        else {
+          fs.writeFileSync(path.join(run, SINCE_FILE), git(run, ['diff', '--no-color', '-U3', previous.lastSha, head]));
+          sinceDiff = SINCE_FILE;
+        }
+      } catch (e) {
+        // --is-ancestor exits 1 for "not an ancestor"; anything else (an unknown commit, a failed diff) is
+        // just "not available", which the prompt words differently.
+        rewritten = e.status === 1;
+      }
+    }
+    const prompt = buildPrompt({ bot: config.bot, repo, pr, base, head, previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }) });
+    const parsed = parseResult(await runClaude(run, prompt, config));
+    return { diff, ...parsed };
   } finally {
     try { git(cache, ['worktree', 'remove', '--force', run]); }
     catch { fs.rmSync(run, { recursive: true, force: true }); try { git(cache, ['worktree', 'prune']); } catch {} }

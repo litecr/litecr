@@ -15,8 +15,12 @@ What it does:
 
 - reviews each new head of a pull request once (opened, reopened, ready for review, new pushes);
 - reviews again when someone with write access comments `@<your-app> review` (it reacts 👀 first);
-- posts a `COMMENT` review with inline comments on the diff; a clean review starts with
-  `No issues found for <sha>.`;
+- posts a `COMMENT` review with inline comments on the diff, split into blocking findings and notes,
+  with a validation note; a clean review starts with `No issues found for <sha>.`;
+- continues from the previous round: it is shown its earlier findings, their review threads and the
+  replies (as claims to check, not instructions) plus the diff since its last review, and reports each
+  earlier finding as fixed, still present or withdrawn;
+- posts nothing when the PR moved on while it was reviewing (the new head has its own review);
 - loses nothing: deliveries are stored before they are handled, unfinished tasks are retried, and a
   reconciliation every 15 minutes reviews any head or command that slipped through.
 

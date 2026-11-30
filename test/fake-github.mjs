@@ -36,7 +36,7 @@ export function makeGitRemote() {
 export function startFakeGitHub({ head, author = 'alice', bare }) {
   const s = {
     prs: { 'acme/app#1': { number: 1, state: 'open', draft: false, title: 'Add app', body: 'adds app.js', user: { login: author },
-      head: { sha: head, ref: 'feature' }, base: { ref: 'main' } } },
+      head: { sha: head, ref: 'feature' }, base: { ref: 'main', sha: bare ? execFileSync('git', ['rev-parse', 'main'], { cwd: bare, encoding: 'utf8' }).trim() : undefined } } },
     reviews: { 'acme/app#1': [] },
     comments: {},           // id -> {id, body, user, created_at, pr}
     reactions: {},          // comment id -> [{content, user}]
@@ -75,7 +75,8 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         if (req.method === 'GET') return json(res, 200, list);
         if (req.headers.authorization !== 'Bearer inst-token') return json(res, 401, { message: 'bad token' });
         const r = { id: s.nextId++, user: { login: BOT_LOGIN, type: 'Bot' }, commit_id: body.commit_id, event: body.event, body: body.body,
-          comments: body.comments || [], submitted_at: new Date().toISOString(), html_url: `https://github.test/r/${s.nextId}` };
+          comments: (body.comments || []).map(c => ({ ...c, id: s.nextId++, replies: [], resolved: false })),
+          submitted_at: new Date().toISOString(), html_url: `https://github.test/r/${s.nextId}` };
         list.push(r); return json(res, 200, r);
       }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/)) && req.method === 'GET') {
@@ -96,8 +97,35 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         if (req.headers['x-api-key'] !== 'test-model-key') return json(res, 401, { error: 'bad key' });
         s.modelCalls.push(body);
         if (body.tool_choice?.name !== 'submit_review' || !body.messages[0].content.includes('<diff>')) return json(res, 400, { error: 'bad request' });
+        const refs = [...body.messages[0].content.matchAll(/^- Finding #(\d+) /gm)].map(m => Number(m[1]));
         return json(res, 200, { content: [{ type: 'tool_use', name: 'submit_review', input: { summary: 'Diff-only review.',
-          comments: [{ path: 'app.js', line: 1, body: '**[P3] magic number** x' }] } }] });
+          comments: [{ path: 'app.js', line: 1, severity: 'note', body: '**[P3] magic number** x' }],
+          previous: refs.map(ref => ({ ref, status: 'still_present', note: 'unchanged' })), validation: 'Diff only.' } }] });
+      }
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/)) && bare) {
+        if (!String(req.headers.accept).includes('diff')) {
+          let ahead = true; try { execFileSync('git', ['merge-base', '--is-ancestor', m[1], m[2]], { cwd: bare }); } catch { ahead = false; }
+          let mb = null; try { mb = execFileSync('git', ['merge-base', m[1], m[2]], { cwd: bare, encoding: 'utf8' }).trim(); } catch {}
+          return json(res, 200, { status: ahead ? 'ahead' : 'diverged', merge_base_commit: { sha: mb } });
+        }
+        try { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(execFileSync('git', ['diff', m[1], m[2]], { cwd: bare, encoding: 'utf8' })); }
+        catch { return json(res, 404, { message: 'Not Found' }); }
+      }
+      if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('resolveReviewThread')) {
+        const id = Number(String(body.variables.id).replace(/^T/, ''));
+        for (const r of Object.values(s.reviews).flat()) for (const c of r.comments) if (c.id === id) c.resolved = true;
+        s.resolvedThreads = [...(s.resolvedThreads || []), id];
+        return json(res, 200, { data: { resolveReviewThread: { thread: { isResolved: true } } } });
+      }
+      if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('reviewThreads')) {
+        const k = `${body.variables.owner}/${body.variables.name}#${body.variables.number}`;
+        const rs = s.reviews[k] || [];
+        return json(res, 200, { data: { repository: { pullRequest: {
+          reviews: { pageInfo: { hasPreviousPage: false }, nodes: rs.map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at, body: r.body })) },
+          reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: rs.flatMap(r => r.comments.map(c => ({ id: `T${c.id}`, isResolved: c.resolved, isOutdated: false, path: c.path, line: c.line, originalLine: c.line,
+            ...(all => ({ opening: { nodes: all.slice(0, 1) }, recent: { nodes: all.slice(-6) } }))([{ databaseId: c.id, author: { login: BOT }, body: c.body, createdAt: r.submitted_at },
+              ...c.replies.map(x => ({ databaseId: x.id, author: { login: x.login }, body: x.body, createdAt: x.at }))]) }))) },
+        } } } });
       }
       if (p === '/graphql' && req.method === 'POST') {
         const nodes = Object.entries(s.prs).filter(([, pr]) => pr.state === 'open' && !pr.draft).map(([k, pr]) => ({
