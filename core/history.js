@@ -12,7 +12,7 @@ const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
     pullRequest(number: $number) {
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt body } }
       reviewThreads(last: 100) { pageInfo { hasPreviousPage } nodes {
-        isResolved isOutdated path line originalLine
+        id isResolved isOutdated path line originalLine
         opening: comments(first: 1) { nodes { databaseId author { login } body createdAt } }
         recent: comments(last: ${MAX_REPLIES + 1}) { nodes { databaseId author { login } body createdAt } }
       } }
@@ -59,6 +59,7 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
       body: clip(first.body, 600),
       resolved: !!t.isResolved,
       outdated: !!t.isOutdated,
+      threadId: t.id,
       replies: rest.slice(-MAX_REPLIES).map(c => ({ author: c.author?.login || 'ghost', bot: isBot(c.author?.login), body: clip(c.body, 400) })),
     });
   }
@@ -67,7 +68,8 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
     findings.push({ ref: findings.length + 1, path: f.path, line: f.line, title: clip(f.title, 160), body: '', resolved: false, outdated: false,
       replies: [], inBody: true, severity: f.severity === 'note' ? 'note' : 'blocking' });
   }
-  return { lastSha: mine[mine.length - 1].commit?.oid || null, findings, overflow, unlistedOpen, moreThreads };
+  const latest = mine[mine.length - 1];
+  return { lastSha: latest.commit?.oid || null, latestAt: latest.submittedAt, block: inBody, findings, overflow, unlistedOpen, moreThreads };
 }
 
 const BLOCK = /<!-- pr-review-bot:v1 findings=([A-Za-z0-9+/=]+) -->/;

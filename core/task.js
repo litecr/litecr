@@ -60,8 +60,28 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
     footer: [config.via, config.model].filter(Boolean).join(' · '),
     marker: `${MARKER} task=${task.id ?? '-'} attempt=${attempt || '-'} head=${head}`,
   };
+  // Another review of this PR may have been posted while this one ran (a command next to an auto review):
+  // keep the off-diff findings its hidden block carries, so they are not lost to this newer post.
+  try {
+    const latest = await loadPrevious(gh, config, task.repo, task.pr);
+    if (latest && latest.latestAt !== previous?.latestAt) {
+      const key = f => `${f.path}|${f.line}|${f.title}`;
+      const have = new Set([...result.loose.map(c => key({ path: c.path, line: Number(c.line) || null, title: firstLine(c.body) })),
+        ...(previous?.block || []).map(key), ...result.overflow.map(key)]);
+      result.overflow = [...result.overflow, ...latest.block.filter(f => !have.has(key(f)))];
+    }
+  } catch (e) { log('could not re-read reviews before posting', e.message); }
   const posted = await postReview(gh, task.repo, pr, result, config);
   log('posted review', posted.html_url || posted.id);
+  // Threads of earlier findings now judged fixed or withdrawn are resolved, so open threads stay the
+  // unsettled ones (and keep fitting in the next round).
+  for (const p of result.previous) {
+    const f = previous?.findings.find(x => x.ref === p.ref);
+    if (!f?.threadId || f.resolved || !['fixed', 'withdrawn'].includes(p.status)) continue;
+    await gh('POST', config.api.replace(/\/$/, '') + '/graphql', { body: {
+      query: 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { isResolved } } }', variables: { id: f.threadId } } })
+      .catch(e => log('could not resolve a thread', e.message));
+  }
   return { status: 'done', reviewId: posted.id, head, findings: result.comments.length + result.loose.length };
 }
 
@@ -159,7 +179,7 @@ export function reviewBody(r, config) {
   // Earlier findings the model left unanswered, or that did not fit this round (overflow), are not known to be settled either.
   const unlisted = (r.overflow || []).length + (r.unlistedOpen || 0);
   const clean = !r.comments.length && !r.loose.length && !previous.some(p => p.status === 'still_present' || p.status === 'unchecked')
-    && !unlisted && !r.moreThreads;
+    && !unlisted;
   const parts = [clean ? `No issues found for ${short}.\n\n${defang(r.summary)}`.trim() : defang(r.summary)];
   const blocking = r.loose.filter(c => c.severity !== 'note'), notes = r.loose.filter(c => c.severity === 'note');
   if (blocking.length) parts.push('**Blocking** (not on a diff line)\n' + blocking.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));

@@ -334,5 +334,37 @@ test('open threads left out of a round block "No issues found" and are counted',
   assert.ok(!body.startsWith('No issues found'));
   assert.match(body, /❔ 2 more earlier findings not re-checked this round/);
   const more = reviewBody({ head: 'abcdef1234', summary: 'ok', comments: [], loose: [], moreThreads: true, previous: [] }, { command: '@bot review' });
-  assert.ok(!more.startsWith('No issues found'));
+  // Threads beyond the newest 100 are older than every loaded one (and settled ones get resolved): a note only.
+  assert.ok(more.startsWith('No issues found'));
+  assert.match(more, /older review threads were not loaded/);
+});
+
+test('threads of findings judged fixed are resolved; a block posted meanwhile is merged in', async t => {
+  const { gh, git, run } = await setup(t);
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  const first = gh.s.reviews['acme/app#1'][0];
+  const sh = (...a) => execFileSync('git', a, { cwd: git.work, encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(git.work, 'app.js'), 'const a = 1;\nconst b = a + 2;\nexport { b };\n');
+  sh('commit', '-qam', 'fix'); sh('push', '-q', git.bare, 'HEAD:refs/pull/1/head', '--force');
+  gh.s.prs['acme/app#1'].head.sha = sh('rev-parse', 'HEAD');
+  // while round 2 runs, another review lands with an off-diff finding of its own
+  const realFetch = globalThis.fetch;
+  let injected = false;
+  globalThis.fetch = async (url, init) => {
+    if (!injected && /\/pulls\/1$/.test(String(url)) && (!init?.method || init.method === 'GET') && globalThis.__round2 && ++globalThis.__round2 === 3) { // the fence's re-read, after the review ran
+      injected = true;
+      const block = Buffer.from(JSON.stringify([{ path: 'side.js', line: 5, severity: 'blocking', title: 'from the other review' }])).toString('base64');
+      gh.s.reviews['acme/app#1'].push({ id: 777, user: { login: `${BOT}[bot]` }, commit_id: first.commit_id, body: `x\n<!-- pr-review-bot:v1 findings=${block} -->`,
+        comments: [], submitted_at: new Date(Date.now() + 5).toISOString() });
+    }
+    return realFetch(url, init);
+  };
+  t.after(() => { globalThis.fetch = realFetch; delete globalThis.__round2; });
+  globalThis.__round2 = 1;
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  const last = gh.s.reviews['acme/app#1'].at(-1);
+  assert.equal(last.commit_id, gh.s.prs['acme/app#1'].head.sha);
+  assert.deepEqual(gh.s.resolvedThreads, [first.comments[0].id]); // round 1's inline finding, judged fixed
+  const { bodyFindings } = await import('../core/history.js');
+  assert.ok(bodyFindings(last.body).some(f => f.title === 'from the other review'));
 });

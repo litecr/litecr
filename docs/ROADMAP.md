@@ -35,6 +35,7 @@
 ### 1.2 发布前防护
 
 - **revision fence**：发 review 前重新读 PR，`head.sha` 与审查时不同（审查期间又 push 了）或 PR 已关闭，就不发，任务记 `skipped: superseded`；新 head 有自己的任务。
+- **收尾**：模型判定为 fixed / withdrawn 的旧发现，bot 发完 review 后把对应的 review thread resolve 掉，开着的 thread 始终是没解决的那些（M2 的 thread 跟进照旧）。发布前再读一次 review 列表，如果审查期间别的 review 先发了（命令和自动审查并行），把它隐藏块里的发现并进来，不会丢。
 - **attempt 标记**：正文末尾加隐藏标记 `<!-- pr-review-bot:v1 task=<id> attempt=<n> head=<sha> -->`，模型输出里出现的同样前缀会被转义。防重复本身已由“该 head 是否已有 bot review / 命令之后是否已有 review”保证（不依赖标记）；标记用于把 GitHub 上的 review 对回 Worker 的任务，便于排查。
 
 ### 1.3 格式

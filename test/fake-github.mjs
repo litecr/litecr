@@ -111,12 +111,18 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         try { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(execFileSync('git', ['diff', m[1], m[2]], { cwd: bare, encoding: 'utf8' })); }
         catch { return json(res, 404, { message: 'Not Found' }); }
       }
+      if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('resolveReviewThread')) {
+        const id = Number(String(body.variables.id).replace(/^T/, ''));
+        for (const r of Object.values(s.reviews).flat()) for (const c of r.comments) if (c.id === id) c.resolved = true;
+        s.resolvedThreads = [...(s.resolvedThreads || []), id];
+        return json(res, 200, { data: { resolveReviewThread: { thread: { isResolved: true } } } });
+      }
       if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('reviewThreads')) {
         const k = `${body.variables.owner}/${body.variables.name}#${body.variables.number}`;
         const rs = s.reviews[k] || [];
         return json(res, 200, { data: { repository: { pullRequest: {
           reviews: { nodes: rs.map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at, body: r.body })) },
-          reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: rs.flatMap(r => r.comments.map(c => ({ isResolved: c.resolved, isOutdated: false, path: c.path, line: c.line, originalLine: c.line,
+          reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: rs.flatMap(r => r.comments.map(c => ({ id: `T${c.id}`, isResolved: c.resolved, isOutdated: false, path: c.path, line: c.line, originalLine: c.line,
             ...(all => ({ opening: { nodes: all.slice(0, 1) }, recent: { nodes: all.slice(-6) } }))([{ databaseId: c.id, author: { login: BOT }, body: c.body, createdAt: r.submitted_at },
               ...c.replies.map(x => ({ databaseId: x.id, author: { login: x.login }, body: x.body, createdAt: x.at }))]) }))) },
         } } } });
