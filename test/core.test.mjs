@@ -208,3 +208,12 @@ test('loadPrevious lists open threads first, newest first, only the bot\'s, up t
   assert.ok(!prev.findings.some(f => f.path === 'f42.js'));
   assert.deepEqual(prev.findings.map(f => f.ref).slice(0, 3), [1, 2, 3]);
 });
+
+test('previousSection says when the diff since the last review is missing or cut', async () => {
+  const { previousSection } = await import('../core/history.js');
+  const prev = { lastSha: 'a'.repeat(40), findings: [] };
+  assert.match(previousSection(prev, { head: 'b'.repeat(40), sinceNote: 'did not fit' }), /did not fit/);
+  assert.doesNotMatch(previousSection(prev, { head: 'b'.repeat(40), sinceNote: 'did not fit' }), /history was rewritten/);
+  assert.match(previousSection(prev, { head: 'b'.repeat(40), sinceDiff: 'X (cut: only its start is shown)' }), /in X \(cut: only its start is shown\)\./);
+  assert.match(previousSection(prev, { head: 'b'.repeat(40) }), /history was rewritten/);
+});

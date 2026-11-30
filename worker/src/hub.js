@@ -253,9 +253,17 @@ export class Hub extends DurableObject {
             const url = `/repos/${t.repo}/compare/${previous.lastSha}...${pr.head.sha}`;
             const cmp = await gh('GET', url).catch(() => null);
             if (cmp?.status === 'ahead') since = await gh('GET', url, { accept: 'application/vnd.github.diff' }).then(asText, () => null);
-            if (since && since.length > p.maxDiffBytes / 2) since = since.slice(0, p.maxDiffBytes / 2);
           }
-          const prev = previousSection(previous, { head: pr.head.sha, sinceDiff: since ? 'the <since-last-review> block below' : null });
+          // Both diffs share one budget: the since-last diff gets what the full diff left, and the model is
+          // told when it was cut (it is left out when nothing is left).
+          let sinceCut = false, sinceNote = null;
+          if (since && since.length > p.maxDiffBytes - diff.length) {
+            const room = p.maxDiffBytes - diff.length;
+            if (room < 2048) { since = null; sinceNote = 'The diff since then did not fit in this prompt; judge earlier findings against the full diff.'; }
+            else { since = since.slice(0, room); sinceCut = true; }
+          }
+          const prev = previousSection(previous, { head: pr.head.sha, sinceNote,
+            sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null });
           const out = await reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined,
             model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated, previous: prev, since }) });
           return { diff, ...out };
