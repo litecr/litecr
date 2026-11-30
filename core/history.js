@@ -12,7 +12,8 @@ const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt } }
       reviewThreads(last: 100) { nodes {
         isResolved isOutdated path line originalLine
-        comments(first: 20) { nodes { databaseId author { login } body createdAt } }
+        opening: comments(first: 1) { nodes { databaseId author { login } body createdAt } }
+        recent: comments(last: ${MAX_REPLIES + 1}) { nodes { databaseId author { login } body createdAt } }
       } }
     }
   }
@@ -34,12 +35,14 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
   if (!mine.length) return null;
   // Open threads before resolved ones, newest first, so the latest round always fits under the cap.
   const threads = p.reviewThreads.nodes
-    .filter(t => t.comments.nodes[0] && isBot(t.comments.nodes[0].author?.login))
-    .sort((x, y) => (x.isResolved - y.isResolved) || (Date.parse(y.comments.nodes[0].createdAt) - Date.parse(x.comments.nodes[0].createdAt)))
+    .filter(t => t.opening.nodes[0] && isBot(t.opening.nodes[0].author?.login))
+    .sort((x, y) => (x.isResolved - y.isResolved) || (Date.parse(y.opening.nodes[0].createdAt) - Date.parse(x.opening.nodes[0].createdAt)))
     .slice(0, MAX_FINDINGS);
   const findings = [];
   for (const t of threads) {
-    const [first, ...rest] = t.comments.nodes;
+    // The opening comment and the latest replies: on a long thread the newest replies matter most.
+    const first = t.opening.nodes[0];
+    const rest = t.recent.nodes.filter(c => c.databaseId !== first.databaseId);
     findings.push({
       ref: findings.length + 1,
       path: t.path,

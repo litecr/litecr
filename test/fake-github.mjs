@@ -116,8 +116,8 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         return json(res, 200, { data: { repository: { pullRequest: {
           reviews: { nodes: rs.map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at })) },
           reviewThreads: { nodes: rs.flatMap(r => r.comments.map(c => ({ isResolved: c.resolved, isOutdated: false, path: c.path, line: c.line, originalLine: c.line,
-            comments: { nodes: [{ databaseId: c.id, author: { login: BOT }, body: c.body, createdAt: r.submitted_at },
-              ...c.replies.map(x => ({ databaseId: x.id, author: { login: x.login }, body: x.body, createdAt: x.at }))] } }))) },
+            ...(all => ({ opening: { nodes: all.slice(0, 1) }, recent: { nodes: all.slice(-6) } }))([{ databaseId: c.id, author: { login: BOT }, body: c.body, createdAt: r.submitted_at },
+              ...c.replies.map(x => ({ databaseId: x.id, author: { login: x.login }, body: x.body, createdAt: x.at }))]) }))) },
         } } } });
       }
       if (p === '/graphql' && req.method === 'POST') {

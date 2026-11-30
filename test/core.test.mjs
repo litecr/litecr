@@ -192,7 +192,8 @@ test('loadPrevious lists open threads first, newest first, only the bot\'s, up t
   const { loadPrevious } = await import('../core/history.js');
   const at = i => new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString();
   const thread = (i, resolved, login = BOT) => ({ isResolved: resolved, isOutdated: false, path: `f${i}.js`, line: i, originalLine: i,
-    comments: { nodes: [{ databaseId: i, author: { login }, body: `**[P2] t${i}**\n\nbody`, createdAt: at(i) }] } });
+    opening: { nodes: [{ databaseId: i, author: { login }, body: `**[P2] t${i}**\n\nbody`, createdAt: at(i) }] },
+    recent: { nodes: i === 41 ? [{ databaseId: 500, author: { login: 'alice' }, body: 'reply 24 of 24', createdAt: at(60) }] : [{ databaseId: i, author: { login }, body: 'x', createdAt: at(i) }] } });
   const nodes = [...Array.from({ length: 40 }, (_, i) => thread(i, true)), thread(41, false), thread(42, false, 'alice')];
   const gh = async () => ({ data: { repository: { pullRequest: {
     reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(1) }, { author: { login: BOT }, commit: { oid: 'b'.repeat(40) }, submittedAt: at(50) }] },
@@ -202,6 +203,8 @@ test('loadPrevious lists open threads first, newest first, only the bot\'s, up t
   assert.equal(prev.findings.length, 30);
   assert.equal(prev.findings[0].path, 'f41.js');
   assert.equal(prev.findings[1].path, 'f39.js');
+  assert.deepEqual(prev.findings[0].replies.map(r => r.body), ['reply 24 of 24']); // the latest reply, not the opening again
+  assert.deepEqual(prev.findings[1].replies, []);
   assert.ok(!prev.findings.some(f => f.path === 'f42.js'));
   assert.deepEqual(prev.findings.map(f => f.ref).slice(0, 3), [1, 2, 3]);
 });
