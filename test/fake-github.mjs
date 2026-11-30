@@ -97,6 +97,8 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         if (!root) return json(res, 404, { message: 'Not Found' });
         const x = { id: s.nextId++, login: BOT_LOGIN, body: body.body, at: new Date().toISOString() };
         root.replies.push(x); (s.threadReplies ||= []).push(x);
+        // GitHub also records the reply as a review with an empty body on the current head
+        s.reviews[`${m[1]}#${m[2]}`].push({ id: s.nextId++, user: { login: BOT_LOGIN, type: 'Bot' }, commit_id: s.prs[`${m[1]}#${m[2]}`].head.sha, body: '', comments: [], submitted_at: x.at });
         return json(res, 201, { id: x.id });
       }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/contents\/(.+)$/)) && bare) {
@@ -180,7 +182,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       if (p === '/graphql' && req.method === 'POST') {
         const nodes = Object.entries(s.prs).filter(([, pr]) => pr.state === 'open' && !pr.draft).map(([k, pr]) => ({
           number: pr.number, headRefOid: pr.head.sha, author: { login: pr.user.login }, repository: { nameWithOwner: k.split('#')[0] },
-          reviews: { nodes: (s.reviews[k] || []).map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at })) },
+          reviews: { nodes: (s.reviews[k] || []).map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at, body: r.body })) },
           comments: { nodes: Object.values(s.comments).filter(c => c.pr === k).map(c => ({ databaseId: c.id, body: c.body, createdAt: c.created_at, author: { login: c.user.login } })) },
           reviewThreads: { nodes: (s.reviews[k] || []).flatMap(r => r.comments.map(c => {
             const last = c.replies.at(-1);

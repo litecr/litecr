@@ -39,12 +39,14 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
   if (!p) return null;
   // GraphQL gives an App's login without "[bot]".
   const isBot = login => { const l = String(login || '').toLowerCase(); return l === bot.toLowerCase() || l === `${bot.toLowerCase()}[bot]`; };
-  let mine = p.reviews.nodes.filter(v => isBot(v.author?.login));
+  // Thread replies are reviews with an empty body on GitHub; only real reviews count.
+  const isReview = v => isBot(v.author?.login) && String(v.body || '').trim();
+  let mine = p.reviews.nodes.filter(isReview);
   for (let page = p.reviews.pageInfo, n = 0; !mine.length && page?.hasPreviousPage && n < 20; n++) {
     const o = await gh('POST', api.replace(/\/$/, '') + '/graphql', { body: { query: OLDER, variables: { owner, name, number, before: page.startCursor } } });
     if (o?.errors?.length) throw new Error('graphql: ' + o.errors.map(e => e.message).join('; '));
     const rv = o?.data?.repository?.pullRequest?.reviews;
-    mine = (rv?.nodes || []).filter(v => isBot(v.author?.login));
+    mine = (rv?.nodes || []).filter(isReview);
     page = rv?.pageInfo;
   }
   mine.sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));

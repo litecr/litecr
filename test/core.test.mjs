@@ -196,7 +196,7 @@ test('loadPrevious lists open threads first, newest first, only the bot\'s, up t
     recent: { nodes: i === 41 ? [{ databaseId: 500, author: { login: 'alice' }, body: 'reply 24 of 24', createdAt: at(60) }] : [{ databaseId: i, author: { login }, body: 'x', createdAt: at(i) }] } });
   const nodes = [...Array.from({ length: 40 }, (_, i) => thread(i, i < 5)), thread(41, false), thread(42, false, 'alice')];
   const gh = async () => ({ data: { repository: { pullRequest: {
-    reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(1) }, { author: { login: BOT }, commit: { oid: 'b'.repeat(40) }, submittedAt: at(50) }] },
+    reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(1), body: 'review' }, { author: { login: BOT }, commit: { oid: 'b'.repeat(40) }, submittedAt: at(50), body: 'review' }] },
     reviewThreads: { nodes } } } } });
   const prev = await loadPrevious(gh, { api: 'http://x', bot: BOT }, 'acme/app', 1);
   assert.equal(prev.lastSha, 'b'.repeat(40));
@@ -326,7 +326,7 @@ test('open threads left out of a round block "No issues found" and are counted',
   const threads = Array.from({ length: 32 }, (_, i) => ({ isResolved: false, isOutdated: false, path: `t${i}.js`, line: 1, originalLine: 1,
     opening: { nodes: [{ databaseId: i, author: { login: BOT }, body: `t${i}`, createdAt: at(i) }] }, recent: { nodes: [] } }));
   const gh = async () => ({ data: { repository: { pullRequest: {
-    reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(50), body: '' }] },
+    reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(50), body: 'review' }] },
     reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: threads } } } } });
   const prev = await loadPrevious(gh, { api: 'http://x', bot: BOT }, 'acme/app', 1);
   assert.equal(prev.unlistedOpen, 2);
@@ -380,7 +380,7 @@ test('loadPrevious pages back past other people\'s reviews to find the bot\'s', 
   const gh = async (_m, _u, { body }) => {
     calls.push(body.variables.before || 'first');
     if (!body.variables.before) return { data: { repository: { pullRequest: { reviews: others, reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: [thread] } } } } };
-    return { data: { repository: { pullRequest: { reviews: { pageInfo: { hasPreviousPage: false }, nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(2), body: '' }] } } } } };
+    return { data: { repository: { pullRequest: { reviews: { pageInfo: { hasPreviousPage: false }, nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(2), body: 'review' }] } } } } };
   };
   const prev = await loadPrevious(gh, { api: 'http://x', bot: BOT }, 'acme/app', 1);
   assert.deepEqual(calls, ['first', 'c1']);
@@ -511,4 +511,21 @@ test('a re-run of an older commit\'s Check is skipped once the PR moved on', asy
   const { gh, run } = await setup(t);
   assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'rerun', requester: 'alice', headSha: 'a'.repeat(40) })).reason, 'superseded by a newer head');
   assert.equal(gh.s.reviews['acme/app#1'].length, 0);
+});
+
+test('a thread reply (an empty review on GitHub) does not count as a review of the head', async t => {
+  const { gh, git, run } = await setup(t);
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  const sh = (...a) => execFileSync('git', a, { cwd: git.work, encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(git.work, 'app.js'), 'const a = 1;\nconst b = a + 2;\nexport { b };\n');
+  sh('commit', '-qam', 'fix'); sh('push', '-q', git.bare, 'HEAD:refs/pull/1/head', '--force');
+  const head2 = sh('rev-parse', 'HEAD');
+  gh.s.prs['acme/app#1'].head.sha = head2;
+  const root = gh.s.reviews['acme/app#1'][0].comments[0];
+  const reply = replyInThread(gh.s, { rootId: root.id, body: 'Fixed.' });
+  await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: reply }); // leaves an empty review on head2
+  assert.ok(gh.s.reviews['acme/app#1'].some(r => r.commit_id === head2 && r.body === ''));
+  const r = await run({ repo: 'acme/app', pr: 1, trigger: 'auto', headSha: head2 });
+  assert.equal(r.status, 'done');
+  assert.ok(gh.s.reviews['acme/app#1'].some(r => r.commit_id === head2 && r.body));
 });
