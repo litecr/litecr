@@ -423,3 +423,23 @@ test('still present: answered, thread stays open; replies from people without ac
   const later = replyInThread(gh.s, { rootId: root.id, body: 'ping' });
   assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: later })).reason, 'thread already resolved');
 });
+
+test('only the newest reply in a thread is answered', async t => {
+  const { gh, run } = await setup(t);
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto' });
+  const root = gh.s.reviews['acme/app#1'][0].comments[0];
+  const a = replyInThread(gh.s, { rootId: root.id, body: 'This is intended.', at: new Date(Date.now() - 2000) });
+  const b = replyInThread(gh.s, { rootId: root.id, body: 'Actually, I pushed a fix.' });
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: a })).reason, 'superseded by a later reply');
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'thread', commentId: b })).status, 'done');
+  assert.equal(root.replies.filter(x => x.login === `${BOT}[bot]`).length, 1);
+});
+
+test('gh raw: returns file text untouched, even when it is JSON', async t => {
+  const http = await import('node:http');
+  const srv = http.createServer((q, s) => { s.writeHead(200); s.end('{\n  "a": 1 // c\n}\n'); });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r)); t.after(() => srv.close());
+  const { github } = await import('../core/github.js');
+  const gh = github({ token: 't', api: `http://127.0.0.1:${srv.address().port}` });
+  assert.equal(await gh('GET', '/x', { raw: true }), '{\n  "a": 1 // c\n}\n');
+});

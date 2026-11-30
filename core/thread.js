@@ -60,6 +60,10 @@ export async function runThreadTask(task, { gh, config, log = () => {}, produce,
   if (comments.some(c => c.user?.login === config.botLogin && c.id !== rootId && Date.parse(c.created_at) > Date.parse(reply.created_at))) {
     return { status: 'skipped', reason: 'reply already answered', head };
   }
+  // Only the newest reply is answered (its own task does that), with the whole thread in view.
+  if (comments.some(c => c.user?.login !== config.botLogin && c.id !== reply.id && c.id !== rootId && Date.parse(c.created_at) > Date.parse(reply.created_at))) {
+    return { status: 'skipped', reason: 'superseded by a later reply', head };
+  }
   const thread = await threadNode(gh, config.api, task.repo, task.pr, rootId);
   if (thread?.isResolved) return { status: 'skipped', reason: 'thread already resolved', head };
   if (!(await mayDiscuss(gh, task.repo, pr, reply.user))) return { status: 'skipped', reason: `reply by ${reply.user?.login} (not the author, no write access)`, head };

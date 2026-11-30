@@ -245,8 +245,8 @@ export class Hub extends DurableObject {
         const asText = d => (typeof d === 'string' ? d : JSON.stringify(d));
         if (t.trigger === 'thread') {
           res = await runThreadTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async ctx => {
-            const diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' })).slice(0, p.maxDiffBytes / 2);
-            const file = await gh('GET', `/repos/${t.repo}/contents/${ctx.path.split('/').map(encodeURIComponent).join('/')}?ref=${ctx.pr.head.sha}`, { accept: 'application/vnd.github.raw' })
+            const diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true })).slice(0, p.maxDiffBytes / 2);
+            const file = await gh('GET', `/repos/${t.repo}/contents/${ctx.path.split('/').map(encodeURIComponent).join('/')}?ref=${ctx.pr.head.sha}`, { accept: 'application/vnd.github.raw', raw: true })
               .then(asText, () => null);
             return reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined, model: p.model, schema: THREAD_SCHEMA,
               prompt: buildThreadDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr: ctx.pr, head: ctx.pr.head.sha, path: ctx.path, line: ctx.line,
@@ -254,7 +254,7 @@ export class Hub extends DurableObject {
           } });
         } else
         res = await runReviewTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async (pr, previous) => {
-          let diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' }));
+          let diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true }));
           const truncated = diff.length > p.maxDiffBytes;
           if (truncated) diff = diff.slice(0, p.maxDiffBytes);
           // What changed since the bot's previous review, only when that commit is still an ancestor of the head
@@ -269,7 +269,7 @@ export class Hub extends DurableObject {
               const mb = sha => gh('GET', `/repos/${t.repo}/compare/${pr.base.sha}...${sha}`).then(c => c?.merge_base_commit?.sha, () => undefined);
               const [oldBase, newBase] = await Promise.all([mb(previous.lastSha), mb(pr.head.sha)]);
               if (oldBase && newBase && oldBase !== newBase) baseMerged = true;
-              else if (oldBase && newBase) since = await gh('GET', url, { accept: 'application/vnd.github.diff' }).then(asText, () => null);
+              else if (oldBase && newBase) since = await gh('GET', url, { accept: 'application/vnd.github.diff', raw: true }).then(asText, () => null);
             }
           }
           // Both diffs share one budget: the since-last diff gets what the full diff left, and the model is
