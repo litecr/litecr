@@ -67,9 +67,15 @@
 - 全局 PR 流程可改为“等 `pr-review-bot` check 完成”，不必轮询 review。
 - 验收：e2e（假 GitHub 的 check-runs 接口）覆盖状态流转、重跑；线上看到 Check 并点一次 Re-run。
 
-## M4（待 owner 决定）：verdict
+## M4：verdict — 已完成，与 M3 的 strict 合并成一个开关 `CHECK`
 
-是否按 `reviewPolicy`（`comment / request_changes / full`）发 `REQUEST_CHANGES` / `APPROVE`。默认保持 COMMENT；改动会影响全局 PR 流程，需要你拍板后再做。
+`CHECK` = `off` | `info`（默认）| `strict` | `full`：
+- `off`：不建 Check，review 只是 COMMENT；
+- `info`：Check 只有 “No issues found” 为 success，其余 neutral；
+- `strict`：有 Blocking（新发现、仍存在或没复核到的旧发现）时 Check 为 failure，可在 ruleset 里设为必需；
+- `full`：strict，并且 review 带结论：Blocking → `REQUEST_CHANGES`，干净 → `APPROVE`，只有小问题 → `COMMENT`。GitHub 不接受该结论时（如 App 自己的 PR）退回 COMMENT。
+
+结论由 Worker 随任务下发（`verdicts`），审查核心按 verdict 选 event；thread 跟进不发 review。旧的 `CHECKS=off` / `CHECK_MODE=strict` 仍兼容。
 
 ## 顺序
 

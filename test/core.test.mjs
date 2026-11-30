@@ -529,3 +529,31 @@ test('a thread reply (an empty review on GitHub) does not count as a review of t
   assert.equal(r.status, 'done');
   assert.ok(gh.s.reviews['acme/app#1'].some(r => r.commit_id === head2 && r.body));
 });
+
+test('CHECK=full: reviews carry the verdict (REQUEST_CHANGES / APPROVE / COMMENT)', async t => {
+  const { gh, run } = await setup(t);
+  await run({ repo: 'acme/app', pr: 1, trigger: 'auto', verdicts: true });
+  assert.equal(gh.s.reviews['acme/app#1'][0].event, 'REQUEST_CHANGES'); // the stand-in reports a blocking finding
+  process.env.FAKE_REVIEW = JSON.stringify({ summary: 'Fine.', comments: [], previous: [{ ref: 1, status: 'fixed', note: 'gone' }, { ref: 2, status: 'fixed', note: 'gone' }], validation: 'x' });
+  t.after(() => delete process.env.FAKE_REVIEW);
+  const c = addComment(gh.s, { body: `@${BOT} review`, at: new Date(Date.now() + 1000) });
+  await new Promise(r => setTimeout(r, 1100));
+  await run({ repo: 'acme/app', pr: 1, trigger: 'command', commentId: c, verdicts: true });
+  // both earlier findings (the inline one and the off-diff note) fixed and nothing new: clean -> APPROVE
+  assert.equal(gh.s.reviews['acme/app#1'].at(-1).event, 'APPROVE');
+  assert.match(gh.s.reviews['acme/app#1'].at(-1).body, /^No issues found/);
+  const { reviewEvent } = await import('../core/task.js');
+  assert.equal(reviewEvent({ comments: [], loose: [], previous: [] }, true), 'APPROVE');
+  assert.equal(reviewEvent({ comments: [], loose: [], previous: [] }, false), 'COMMENT');
+  assert.equal(reviewEvent({ comments: [{ severity: 'note' }], loose: [], previous: [] }, true), 'COMMENT');
+});
+
+test('checkLevel: one CHECK setting, older settings still understood', async () => {
+  const { checkLevel } = await import('../worker/src/util.js');
+  assert.equal(checkLevel({}), 'info');
+  assert.equal(checkLevel({ CHECK: 'full' }), 'full');
+  assert.equal(checkLevel({ CHECK: 'OFF' }), 'off');
+  assert.equal(checkLevel({ CHECK_MODE: 'strict' }), 'strict');
+  assert.equal(checkLevel({ CHECKS: 'off', CHECK_MODE: 'strict' }), 'off');
+  assert.throws(() => checkLevel({ CHECK: 'loud' }), /CHECK must be one of/);
+});

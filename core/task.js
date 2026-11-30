@@ -76,7 +76,7 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
       result.overflow = [...result.overflow, ...latest.block.filter(f => !have.has(key(f)))];
     }
   } catch (e) { log('could not re-read reviews before posting', e.message); }
-  const posted = await postReview(gh, task.repo, pr, result, config);
+  const posted = await postReview(gh, task.repo, pr, result, config, { verdicts: !!task.verdicts });
   log('posted review', posted.html_url || posted.id);
   // Threads of earlier findings now judged fixed or withdrawn get resolved, so open threads stay the
   // unsettled ones (and keep fitting in the next round).
@@ -209,15 +209,26 @@ export function reviewBody(r, config) {
   return parts.join('\n\n') + '\n\n' + footer + (r.marker ? `\n<!-- ${r.marker} -->` : '') + (block ? '\n' + block : '');
 }
 
-export async function postReview(gh, repo, pr, r, config) {
+/** COMMENT unless the task asks for verdicts (CHECK=full): blocking -> REQUEST_CHANGES, clean -> APPROVE. */
+export function reviewEvent(r, verdicts) {
+  if (!verdicts) return 'COMMENT';
+  const v = verdictOf(r);
+  return v === 'blocking' ? 'REQUEST_CHANGES' : v === 'clean' ? 'APPROVE' : 'COMMENT';
+}
+
+export async function postReview(gh, repo, pr, r, config, { verdicts = false } = {}) {
   const body = reviewBody(r, config);
+  const post = (event, b, comments) => gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event, body: b, ...(comments ? { comments } : {}) } });
+  const event = reviewEvent(r, verdicts);
   try {
     const comments = r.comments.map(c => ({ path: c.path, line: c.line, side: c.side, body: defang(c.body) }));
-    return await gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event: 'COMMENT', body, comments } });
+    return await post(event, body, comments);
   } catch (e) {
-    if (e.status !== 422 || !r.comments.length) throw e;
-    // Inline comments refused: every finding goes into the body (and its hidden block).
-    const all = reviewBody({ ...r, loose: [...r.comments, ...r.loose], comments: [] }, config);
-    return gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event: 'COMMENT', body: all } });
+    if (e.status !== 422) throw e;
+    // Refused. Inline comments that do not fit: every finding goes into the body (and its hidden block).
+    // A verdict GitHub will not take (e.g. on the App's own pull request): the same review as a COMMENT.
+    const all = r.comments.length ? reviewBody({ ...r, loose: [...r.comments, ...r.loose], comments: [] }, config) : body;
+    try { return await post(event, all); }
+    catch (e2) { if (e2.status !== 422 || event === 'COMMENT') throw e2; return post('COMMENT', all); }
   }
 }
