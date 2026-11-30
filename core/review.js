@@ -49,15 +49,19 @@ async function review(repo, pr, previous, token, config, log) {
     fs.writeFileSync(path.join(run, DIFF_FILE), diff);
     fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
     // What changed since the bot's previous review, when that commit is still in the head's history.
-    let sinceDiff = null;
+    let sinceDiff = null, rewritten = false;
     if (previous?.lastSha && previous.lastSha !== head) {
       try {
         git(run, ['merge-base', '--is-ancestor', previous.lastSha, head]);
         fs.writeFileSync(path.join(run, SINCE_FILE), git(run, ['diff', '--no-color', '-U3', previous.lastSha, head]));
         sinceDiff = SINCE_FILE;
-      } catch { /* rewritten history or not fetched: the prompt says to use the full diff */ }
+      } catch (e) {
+        // --is-ancestor exits 1 for "not an ancestor"; anything else (an unknown commit, a failed diff) is
+        // just "not available", which the prompt words differently.
+        rewritten = e.status === 1;
+      }
     }
-    const prompt = buildPrompt({ bot: config.bot, repo, pr, base, head, previous: previousSection(previous, { head, sinceDiff }) });
+    const prompt = buildPrompt({ bot: config.bot, repo, pr, base, head, previous: previousSection(previous, { head, sinceDiff, rewritten }) });
     const parsed = parseResult(await runClaude(run, prompt, config));
     return { diff, ...parsed };
   } finally {

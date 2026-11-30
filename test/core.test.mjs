@@ -215,5 +215,24 @@ test('previousSection says when the diff since the last review is missing or cut
   assert.match(previousSection(prev, { head: 'b'.repeat(40), sinceNote: 'did not fit' }), /did not fit/);
   assert.doesNotMatch(previousSection(prev, { head: 'b'.repeat(40), sinceNote: 'did not fit' }), /history was rewritten/);
   assert.match(previousSection(prev, { head: 'b'.repeat(40), sinceDiff: 'X (cut: only its start is shown)' }), /in X \(cut: only its start is shown\)\./);
-  assert.match(previousSection(prev, { head: 'b'.repeat(40) }), /history was rewritten/);
+  assert.match(previousSection(prev, { head: 'b'.repeat(40), rewritten: true }), /history was rewritten/);
+  assert.match(previousSection(prev, { head: 'b'.repeat(40) }), /not available; judge earlier findings against the full diff/);
+  assert.doesNotMatch(previousSection(prev, { head: 'b'.repeat(40) }), /rewritten/);
+});
+
+test('after a force-push the prompt says history was rewritten', async t => {
+  const { gh, git } = await setup(t);
+  const log = path.join(git.root, 'prompts.txt');
+  process.env.FAKE_PROMPT_LOG = log;
+  t.after(() => delete process.env.FAKE_PROMPT_LOG);
+  const config = loadConfig({ BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'work-dir'),
+    CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEWER_ENV: 'FAKE_PROMPT_LOG' });
+  const go = () => runTask({ repo: 'acme/app', pr: 1, trigger: 'auto' }, { token: 'inst-token', config });
+  await go();
+  const sh = (...a) => execFileSync('git', a, { cwd: git.work, encoding: 'utf8' }).trim();
+  sh('commit', '-q', '--amend', '-m', 'feature, rewritten'); const head2 = sh('rev-parse', 'HEAD');
+  sh('push', '-q', git.bare, 'HEAD:refs/pull/1/head', '--force');
+  gh.s.prs['acme/app#1'].head.sha = head2;
+  await go();
+  assert.match(fs.readFileSync(log, 'utf8').split('=====')[1], /history was rewritten/);
 });

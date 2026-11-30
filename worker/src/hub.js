@@ -248,11 +248,12 @@ export class Hub extends DurableObject {
           if (truncated) diff = diff.slice(0, p.maxDiffBytes);
           // What changed since the bot's previous review, only when that commit is still an ancestor of the head
           // (after a rebase, compare would diff from the old fork point instead).
-          let since = null;
+          let since = null, rewritten = false;
           if (previous?.lastSha && previous.lastSha !== pr.head.sha) {
             const url = `/repos/${t.repo}/compare/${previous.lastSha}...${pr.head.sha}`;
             const cmp = await gh('GET', url).catch(() => null);
             if (cmp?.status === 'ahead') since = await gh('GET', url, { accept: 'application/vnd.github.diff' }).then(asText, () => null);
+            rewritten = cmp?.status === 'diverged' || cmp?.status === 'behind'; // a failed call is only "not available"
           }
           // Both diffs share one budget: the since-last diff gets what the full diff left, and the model is
           // told when it was cut (it is left out when nothing is left).
@@ -262,7 +263,7 @@ export class Hub extends DurableObject {
             if (room < 2048) { since = null; sinceNote = 'The diff since then did not fit in this prompt; judge earlier findings against the full diff.'; }
             else { since = since.slice(0, room); sinceCut = true; }
           }
-          const prev = previousSection(previous, { head: pr.head.sha, sinceNote,
+          const prev = previousSection(previous, { head: pr.head.sha, sinceNote, rewritten,
             sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null });
           const out = await reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined,
             model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated, previous: prev, since }) });
