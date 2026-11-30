@@ -128,7 +128,12 @@ try {
   const c1 = addComment(gh.s, { body: `@${BOT} review`, at: new Date(Date.now() + 500) });
   await sleep(600);
   await hook('issue_comment', { action: 'created', issue: { number: 1, pull_request: {} }, comment: { id: c1, body: `@${BOT} review`, user: { login: 'alice', type: 'User' } } });
-  await until('command review', () => reviews().length === 2);
+  // a second task while the one runner (capacity 1) is busy has to wait for it
+  const headB = newHead('b');
+  await hook('pull_request', prEvent());
+  await until('command review', () => reviews().length >= 2);
+  await until('queued review after the busy runner', () => reviews().some(r => r.commit_id === headB));
+  assert.ok(!/syntax error/.test(wlog), 'hub saved a waiting task');
   assert.deepEqual(gh.s.reactions[c1].map(x => x.content), ['eyes']);
   log('ok  review command');
 
@@ -152,13 +157,14 @@ try {
   addComment(gh.s, { pr: 'acme/app#2', body: `@${BOT} review`, login: 'mallory', at: new Date(Date.now() + 500) }); // recovered, then refused (no write access)
   const c2 = addComment(gh.s, { body: `hey @${BOT} review please`, at: new Date(Date.now() + 500) });
   await sleep(600);
+  const before = reviews().length;
   const rec = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
   assert.equal(rec.created, 2); // the command on #1, and the command (not an auto review) on Copilot's #2
   assert.equal((await status()).recent.filter(t => t.pr === 2).map(t => t.trigger).join(), 'command');
   const ds = await until('two dispatches', () => gh.s.dispatches.length >= 3 && gh.s.dispatches.slice(1, 3), 40000);
   for (const d2 of ds) assert.equal((await runTaskCli(d2.inputs.task_id)).code, 0);
   delete gh.s.prs['acme/app#2'];
-  assert.equal(reviews().length, 4);
+  assert.equal(reviews().length, before + 1);
   assert.deepEqual(gh.s.reactions[c2].map(x => x.content), ['eyes']);
   const rec2 = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
   assert.equal(rec2.created, 0);
