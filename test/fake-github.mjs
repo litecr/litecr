@@ -121,7 +121,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         const k = `${body.variables.owner}/${body.variables.name}#${body.variables.number}`;
         const rs = s.reviews[k] || [];
         return json(res, 200, { data: { repository: { pullRequest: {
-          reviews: { nodes: rs.map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at, body: r.body })) },
+          reviews: { pageInfo: { hasPreviousPage: false }, nodes: rs.map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at, body: r.body })) },
           reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: rs.flatMap(r => r.comments.map(c => ({ id: `T${c.id}`, isResolved: c.resolved, isOutdated: false, path: c.path, line: c.line, originalLine: c.line,
             ...(all => ({ opening: { nodes: all.slice(0, 1) }, recent: { nodes: all.slice(-6) } }))([{ databaseId: c.id, author: { login: BOT }, body: c.body, createdAt: r.submitted_at },
               ...c.replies.map(x => ({ databaseId: x.id, author: { login: x.login }, body: x.body, createdAt: x.at }))]) }))) },

@@ -369,3 +369,25 @@ test('threads of findings judged fixed are resolved; a block posted meanwhile is
   const { bodyFindings } = await import('../core/history.js');
   assert.ok(bodyFindings(last.body).some(f => f.title === 'from the other review'));
 });
+
+test('loadPrevious pages back past other people\'s reviews to find the bot\'s', async () => {
+  const { loadPrevious } = await import('../core/history.js');
+  const at = i => new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString();
+  const thread = { id: 'T1', isResolved: false, isOutdated: false, path: 'a.js', line: 1, originalLine: 1,
+    opening: { nodes: [{ databaseId: 1, author: { login: BOT }, body: 'x', createdAt: at(1) }] }, recent: { nodes: [] } };
+  const calls = [];
+  const others = { pageInfo: { hasPreviousPage: true, startCursor: 'c1' }, nodes: Array.from({ length: 50 }, (_, i) => ({ author: { login: 'alice' }, commit: { oid: 'c'.repeat(40) }, submittedAt: at(10 + i), body: '' })) };
+  const gh = async (_m, _u, { body }) => {
+    calls.push(body.variables.before || 'first');
+    if (!body.variables.before) return { data: { repository: { pullRequest: { reviews: others, reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: [thread] } } } } };
+    return { data: { repository: { pullRequest: { reviews: { pageInfo: { hasPreviousPage: false }, nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(2), body: '' }] } } } } };
+  };
+  const prev = await loadPrevious(gh, { api: 'http://x', bot: BOT }, 'acme/app', 1);
+  assert.deepEqual(calls, ['first', 'c1']);
+  assert.equal(prev.lastSha, 'a'.repeat(40));
+  assert.equal(prev.findings.length, 1);
+  // bot threads but no bot review anywhere: an error, not a first round
+  const none = async (_m, _u, { body }) => ({ data: { repository: { pullRequest: {
+    reviews: { pageInfo: { hasPreviousPage: false }, nodes: [] }, reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: [thread] } } } } });
+  await assert.rejects(loadPrevious(none, { api: 'http://x', bot: BOT }, 'acme/app', 1), /threads by the bot but not its review/);
+});

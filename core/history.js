@@ -10,7 +10,7 @@ const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n
 const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviews(last: 50) { nodes { author { login } commit { oid } submittedAt body } }
+      reviews(last: 50) { pageInfo { hasPreviousPage startCursor } nodes { author { login } commit { oid } submittedAt body } }
       reviewThreads(last: 100) { pageInfo { hasPreviousPage } nodes {
         id isResolved isOutdated path line originalLine
         opening: comments(first: 1) { nodes { databaseId author { login } body createdAt } }
@@ -18,6 +18,13 @@ const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
       } }
     }
   }
+}`;
+
+// Older reviews, page by page, when the newest ones are all by others (thread replies are reviews too).
+const OLDER = `query($owner: String!, $name: String!, $number: Int!, $before: String!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviews(last: 100, before: $before) { pageInfo { hasPreviousPage startCursor } nodes { author { login } commit { oid } submittedAt body } }
+  } }
 }`;
 
 /**
@@ -32,8 +39,21 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
   if (!p) return null;
   // GraphQL gives an App's login without "[bot]".
   const isBot = login => { const l = String(login || '').toLowerCase(); return l === bot.toLowerCase() || l === `${bot.toLowerCase()}[bot]`; };
-  const mine = p.reviews.nodes.filter(v => isBot(v.author?.login)).sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
-  if (!mine.length) return null;
+  let mine = p.reviews.nodes.filter(v => isBot(v.author?.login));
+  for (let page = p.reviews.pageInfo, n = 0; !mine.length && page?.hasPreviousPage && n < 20; n++) {
+    const o = await gh('POST', api.replace(/\/$/, '') + '/graphql', { body: { query: OLDER, variables: { owner, name, number, before: page.startCursor } } });
+    if (o?.errors?.length) throw new Error('graphql: ' + o.errors.map(e => e.message).join('; '));
+    const rv = o?.data?.repository?.pullRequest?.reviews;
+    mine = (rv?.nodes || []).filter(v => isBot(v.author?.login));
+    page = rv?.pageInfo;
+  }
+  mine.sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
+  if (!mine.length) {
+    // No review of ours found, yet threads of ours exist: we could not find our history, so do not act as
+    // if this were the first round.
+    if (p.reviewThreads.nodes.some(t => isBot(t.opening.nodes[0]?.author?.login))) throw new Error('found review threads by the bot but not its review');
+    return null;
+  }
   // Findings without a thread live only in the latest review's hidden block: they get their own slots, so
   // open threads piling up never push them out; any beyond those slots are carried forward unchanged.
   const inBody = bodyFindings(mine[mine.length - 1].body);
