@@ -29,6 +29,7 @@ export class Hub extends DurableObject {
       claimed_at INTEGER, orphan_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, sched TEXT NOT NULL DEFAULT '{}',
       detail TEXT, source TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
     this.sql.exec('CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state)');
+    try { this.sql.exec('ALTER TABLE tasks ADD COLUMN pending_since INTEGER'); } catch {} // since it last became pending
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
@@ -68,6 +69,7 @@ export class Hub extends DurableObject {
   load(r) { return r && { ...r, sched: JSON.parse(r.sched || '{}') }; }
   save(t, fields) {
     const now = Date.now();
+    if (fields.state === 'pending') fields = { ...fields, pending_since: now };
     const cols = Object.keys(fields);
     this.sql.exec(`UPDATE tasks SET ${cols.map(c => `${c} = ?`).join(', ')}, sched = ?, updated_at = ? WHERE id = ?`,
       ...cols.map(c => fields[c]), JSON.stringify(t.sched || {}), now, t.id);
@@ -85,17 +87,17 @@ export class Hub extends DurableObject {
     }
     const old = this.sql.exec('SELECT * FROM tasks WHERE key = ?', key).toArray()[0];
     if (!old) {
-      return this.sql.exec(`INSERT INTO tasks (key, repo, pr, head_sha, trigger, comment_id, installation_id, state, source, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) RETURNING id`, key, repo, pr, headSha || null, trigger, commentId || null,
-        installationId || null, source, now, now).one().id;
+      return this.sql.exec(`INSERT INTO tasks (key, repo, pr, head_sha, trigger, comment_id, installation_id, state, source, created_at, updated_at, pending_since)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) RETURNING id`, key, repo, pr, headSha || null, trigger, commentId || null,
+        installationId || null, source, now, now, now).one().id;
     }
     if (!TERMINAL.includes(old.state)) return old.id;
     // Finished before. A webhook (reopened, redelivered) re-opens it; the reviewer checks GitHub and skips
     // what is already reviewed. The reconciliation leaves recently finished tasks alone.
     if (!force && now - old.updated_at < 6 * 3600 * 1000) return null;
     this.sql.exec(`UPDATE tasks SET state = 'pending', attempts = 0, sched = '{}', provider = NULL, runner = NULL, assigned_at = NULL,
-      claimed_at = NULL, orphan_at = NULL, detail = NULL, source = ?, installation_id = COALESCE(?, installation_id), updated_at = ? WHERE id = ?`,
-      source, installationId || null, now, old.id);
+      claimed_at = NULL, orphan_at = NULL, detail = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id), updated_at = ? WHERE id = ?`,
+      now, source, installationId || null, now, old.id);
     return old.id;
   }
 
@@ -321,6 +323,19 @@ export class Hub extends DurableObject {
     let created = 0;
     const installs = await this.app.request('GET', '/app/installations?per_page=100');
     for (const inst of installs) {
+      if (inst.suspended_at) continue;
+      try { created += await this.reconcileInstallation(inst, { since, isBot, cmd }); }
+      catch (e) { this.notify(`reconciliation of ${inst.account?.login} failed: ${e.message}`, 'reconcile:' + inst.id); }
+    }
+    const stuck = this.sql.exec(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'pending' AND pending_since < ?`, Date.now() - 2 * 3600 * 1000).one().n;
+    if (stuck) this.notify(`${stuck} review tasks have been waiting for over 2 hours`, 'stuck');
+    await this.dispatch();
+    return created;
+  }
+
+  async reconcileInstallation(inst, { since, isBot, cmd }) {
+    let created = 0;
+    {
       const { token } = await this.app.installationToken(inst.id);
       const owner = inst.account.login;
       const scope = inst.account.type === 'Organization' ? `org:${owner}` : `user:${owner}`;
@@ -348,9 +363,6 @@ export class Hub extends DurableObject {
         }
       }
     }
-    const stuck = this.sql.exec(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'pending' AND created_at < ?`, Date.now() - 2 * 3600 * 1000).one().n;
-    if (stuck) this.notify(`${stuck} review tasks have been waiting for over 2 hours`);
-    await this.dispatch();
     return created;
   }
 

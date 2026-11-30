@@ -56,7 +56,9 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       const body = raw ? JSON.parse(raw) : null;
       s.calls.push(`${req.method} ${p}`);
       let m;
-      if (req.method === 'GET' && p === '/app/installations') return json(res, 200, [{ id: 1, account: { login: 'acme', type: 'User' } }]);
+      if (req.method === 'GET' && p === '/app/installations') return json(res, 200, [{ id: 2, account: { login: 'broken', type: 'Organization' } },
+        { id: 3, account: { login: 'paused', type: 'User' }, suspended_at: '2026-01-01T00:00:00Z' }, { id: 1, account: { login: 'acme', type: 'User' } }]);
+      if (req.method === 'POST' && /^\/app\/installations\/[23]\/access_tokens$/.test(p)) { s.calls.push('denied ' + p); return json(res, 403, { message: 'This installation has been suspended' }); }
       if (req.method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
       if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/installation$/.test(p)) return json(res, 200, { id: 1 });
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/)) && req.method === 'GET') {

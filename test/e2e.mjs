@@ -158,6 +158,7 @@ try {
   assert.deepEqual(gh.s.reactions[c2].map(x => x.content), ['eyes']);
   const rec2 = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
   assert.equal(rec2.created, 0);
+  assert.ok(gh.s.calls.includes('denied /app/installations/2/access_tokens') && !gh.s.calls.includes('denied /app/installations/3/access_tokens'), 'broken installation tried, suspended one skipped');
   log('ok  reconciliation');
 
   // --- a failed run is retried on the next provider; a runner coming back takes new work
