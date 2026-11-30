@@ -1,0 +1,402 @@
+// The Hub Durable Object: keeps review tasks in SQLite, hands them to providers, holds the
+// self-hosted runners' WebSockets, and reconciles against GitHub so no head goes unreviewed.
+import { DurableObject } from 'cloudflare:workers';
+import { GitHubApp } from './github.js';
+import { buildProvider } from './providers.js';
+import { safeEqual, settings } from './util.js';
+import { reviewWithModel } from './llm.js';
+import { github } from '../../core/github.js';
+import { runReviewTask } from '../../core/task.js';
+import { buildDiffPrompt } from '../../core/prompt.js';
+
+const MAX_ATTEMPTS = 3;
+const LEASE_MS = 60 * 60 * 1000;        // no result this long after it started (claimed / assigned) = retried; > the 45-minute job timeout
+const CLAIM_MS = 10 * 60 * 1000;        // a dispatched workflow that never claimed its task by then is retried
+const ORPHAN_MS = 2 * 60 * 1000;        // a task whose runner dropped and did not come back is re-offered
+const TICK_MS = 15 * 1000;              // alarm cadence while tasks are pending or assigned
+const KEEP_MS = 14 * 24 * 3600 * 1000;  // finished tasks are kept this long
+const TERMINAL = ['done', 'skipped', 'failed'];
+
+export class Hub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.cfg = settings(env);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL,
+      repo TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT, trigger TEXT NOT NULL, comment_id INTEGER,
+      installation_id INTEGER, state TEXT NOT NULL, provider TEXT, runner TEXT, assigned_at INTEGER,
+      claimed_at INTEGER, orphan_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, sched TEXT NOT NULL DEFAULT '{}',
+      detail TEXT, source TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+    this.sql.exec('CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state)');
+    try { this.sql.exec('ALTER TABLE tasks ADD COLUMN pending_since INTEGER'); } catch {} // since it last became pending
+    this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
+    this.app = new GitHubApp({ appId: env.GITHUB_APP_ID, privateKey: env.GITHUB_APP_PRIVATE_KEY, api: this.cfg.api, userAgent: this.cfg.bot });
+    this.provider = buildProvider(this.cfg.provider, this);
+  }
+
+  // ---------- HTTP from the Worker ----------
+  async fetch(req) {
+    const url = new URL(req.url);
+    const p = url.pathname;
+    if (p === '/connect') return this.accept();
+    if (p === '/event') {
+      const ev = await req.json();
+      if (ev.delivery) {
+        const fresh = this.sql.exec('INSERT OR IGNORE INTO deliveries (delivery, at) VALUES (?, ?) RETURNING delivery', ev.delivery, Date.now()).toArray().length;
+        if (!fresh) return new Response('duplicate delivery', { status: 202 });
+      }
+      const t = this.upsertTask({ ...ev, source: 'webhook', force: true });
+      await this.dispatch();
+      return new Response(t ? `task ${t}` : 'nothing to do', { status: 202 });
+    }
+    if (p === '/reconcile') { const n = await this.reconcile(); return Response.json({ created: n }); }
+    let m;
+    if ((m = p.match(/^\/tasks\/(\d+)\/claim$/))) return this.claim(Number(m[1]));
+    if ((m = p.match(/^\/tasks\/(\d+)\/result$/))) {
+      const body = await req.json();
+      const ok = await this.result(Number(m[1]), body, row => row.provider && this.kindOf(row.provider) === 'github-actions');
+      return new Response(ok ? 'ok' : 'unknown task', { status: ok ? 200 : 404 });
+    }
+    if (p === '/status') return Response.json(this.status());
+    return new Response('not found', { status: 404 });
+  }
+
+  // ---------- tasks ----------
+  row(id) { return this.sql.exec('SELECT * FROM tasks WHERE id = ?', id).toArray()[0]; }
+  load(r) { return r && { ...r, sched: JSON.parse(r.sched || '{}') }; }
+  save(t, fields) {
+    const now = Date.now();
+    if (fields.state === 'pending') fields = { ...fields, pending_since: now };
+    const cols = Object.keys(fields);
+    this.sql.exec(`UPDATE tasks SET ${cols.map(c => `${c} = ?`).join(', ')}, sched = ?, updated_at = ? WHERE id = ?`,
+      ...cols.map(c => fields[c]), JSON.stringify(t.sched || {}), now, t.id);
+    Object.assign(t, fields, { updated_at: now });
+  }
+
+  /** Creates or re-opens the task for an event; returns its id, or null when nothing is to be done. */
+  upsertTask({ repo, pr, headSha, trigger, commentId, installationId, source, force }) {
+    const now = Date.now();
+    const key = trigger === 'command' ? `cmd:${repo}:${commentId}` : `${repo}#${pr}@${headSha}`;
+    if (trigger === 'auto') {
+      // A newer head supersedes reviews of older ones that have not started yet.
+      this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'superseded by a newer head', updated_at = ?
+        WHERE repo = ? AND pr = ? AND trigger = 'auto' AND state = 'pending' AND key != ?`, now, repo, pr, key);
+    }
+    const old = this.sql.exec('SELECT * FROM tasks WHERE key = ?', key).toArray()[0];
+    if (!old) {
+      return this.sql.exec(`INSERT INTO tasks (key, repo, pr, head_sha, trigger, comment_id, installation_id, state, source, created_at, updated_at, pending_since)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) RETURNING id`, key, repo, pr, headSha || null, trigger, commentId || null,
+        installationId || null, source, now, now, now).one().id;
+    }
+    if (!TERMINAL.includes(old.state)) return old.id;
+    // Finished before. A webhook (reopened, redelivered) re-opens it; the reviewer checks GitHub and skips
+    // what is already reviewed. The reconciliation leaves recently finished tasks alone.
+    if (!force && now - old.updated_at < 6 * 3600 * 1000) return null;
+    this.sql.exec(`UPDATE tasks SET state = 'pending', attempts = 0, sched = '{}', provider = NULL, runner = NULL, assigned_at = NULL,
+      claimed_at = NULL, orphan_at = NULL, detail = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id), updated_at = ? WHERE id = ?`,
+      now, source, installationId || null, now, old.id);
+    return old.id;
+  }
+
+  /** The provider at a stored path, or null when the configured tree no longer has it (PROVIDER changed). */
+  nodeAt(path) {
+    let node = this.provider;
+    for (const i of String(path || '').split('.').slice(1)) { node = node?.children?.[Number(i)]; if (!node) return null; }
+    return path ? node : null;
+  }
+  kindOf(path) { return this.nodeAt(path)?.kind || null; }
+
+  inflight(path) { return this.sql.exec(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'assigned' AND provider = ?`, path).one().n; }
+
+  async tokenFor(t) {
+    let id = t.installation_id;
+    if (!id) { id = await this.app.repoInstallation(t.repo); this.save(t, { installation_id: id }); }
+    // Reviews may run 40 minutes: hand out a token with most of its hour left.
+    return (await this.app.installationToken(id, t.repo, 50 * 60 * 1000)).token;
+  }
+
+  taskBody(t) {
+    return { repo: t.repo, pr: t.pr, trigger: t.trigger, ...(t.head_sha ? { headSha: t.head_sha } : {}), ...(t.comment_id ? { commentId: t.comment_id } : {}) };
+  }
+
+  /** Offers every pending task to the provider tree, oldest first. */
+  async dispatch() {
+    if (this.dispatching) { this.redispatch = true; return; }
+    this.dispatching = true;
+    try {
+      do {
+        this.redispatch = false;
+        const pending = this.sql.exec(`SELECT * FROM tasks WHERE state = 'pending' ORDER BY id LIMIT 50`).toArray().map(r => this.load(r));
+        for (const t of pending) {
+          try {
+            const r = await this.provider.offer(t);
+            if (r !== 'assigned') this.save(t, {}); // keep the cascade's stage
+          } catch (e) { this.notify(`dispatching ${t.repo}#${t.pr} failed: ${e.message}`, 'dispatch-error'); }
+        }
+      } while (this.redispatch);
+    } finally { this.dispatching = false; }
+    await this.schedule();
+  }
+
+  // ---------- self-hosted runners ----------
+  runners() {
+    return this.ctx.getWebSockets().map(ws => ({ ws, st: ws.deserializeAttachment() })).filter(r => r.st?.authed);
+  }
+  runnerCount() { return this.runners().length; }
+  lastRunnerSeen() {
+    if (this.runnerCount()) return Date.now();
+    return Number(this.sql.exec(`SELECT v FROM kv WHERE k = 'runner_seen'`).toArray()[0]?.v || 0);
+  }
+  freeRunner() {
+    let best = null;
+    for (const r of this.runners()) {
+      const busy = this.sql.exec(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'assigned' AND runner = ?`, r.st.id).one().n;
+      const free = r.st.capacity - busy;
+      if (free > 0 && (!best || free > best.free)) best = { ...r, free };
+    }
+    return best;
+  }
+  async assignToRunner(t, path, runner) {
+    const token = await this.tokenFor(t);
+    this.save(t, { state: 'assigned', provider: path, runner: runner.st.id, assigned_at: Date.now(), orphan_at: null });
+    runner.ws.send(JSON.stringify({ type: 'task', id: t.id, attempt: t.attempts, task: this.taskBody(t), token }));
+  }
+
+  accept() {
+    for (const ws of this.ctx.getWebSockets()) {
+      const st = ws.deserializeAttachment();
+      if (!st?.authed && Date.now() - (st?.at || 0) > 10000) { try { ws.close(4001, 'unauthorized'); } catch {} }
+    }
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ authed: false, at: Date.now() });
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws, raw) {
+    let m; try { m = JSON.parse(raw); } catch { return ws.close(1003, 'bad message'); }
+    const st = ws.deserializeAttachment() || {};
+    if (!st.authed) {
+      if (m.type !== 'hello' || typeof m.token !== 'string' || !safeEqual(m.token, this.env.RUNNER_TOKEN || '')) return ws.close(4001, 'unauthorized');
+      const id = crypto.randomUUID();
+      ws.serializeAttachment({ authed: true, id, name: String(m.name || '').slice(0, 64), capacity: Math.max(1, Math.min(16, Number(m.capacity) || 1)), at: Date.now() });
+      ws.send(JSON.stringify({ type: 'ready', runnerId: id }));
+      // Tasks this runner was already working on before a reconnect stay with it.
+      for (const tid of Array.isArray(m.running) ? m.running : []) {
+        this.sql.exec(`UPDATE tasks SET runner = ?, orphan_at = NULL WHERE id = ? AND state = 'assigned'`, id, Number(tid));
+      }
+      this.touchRunner();
+      await this.dispatch();
+      return;
+    }
+    if (m.type === 'result' && Number.isInteger(m.id)) {
+      await this.result(m.id, m, row => row.runner === st.id || row.orphan_at != null);
+    }
+  }
+
+  touchRunner() { this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('runner_seen', ?)`, String(Date.now())); }
+
+  async webSocketClose(ws) {
+    const st = ws.deserializeAttachment();
+    try { ws.close(1000, 'closing'); } catch {}
+    if (!st?.authed) return;
+    this.touchRunner();
+    // Its tasks wait a little for it to come back (it reports them as running), then are re-offered.
+    this.sql.exec(`UPDATE tasks SET orphan_at = ? WHERE runner = ? AND state = 'assigned'`, Date.now(), st.id);
+    await this.schedule();
+  }
+  async webSocketError(ws) { return this.webSocketClose(ws); }
+
+  // ---------- GitHub Actions ----------
+  async dispatchWorkflow(t, path, p) {
+    const inst = await this.app.repoInstallation(p.repo);
+    const { token } = await this.app.installationToken(inst, p.repo);
+    await this.app.request('POST', `/repos/${p.repo}/actions/workflows/${encodeURIComponent(p.workflow)}/dispatches`,
+      { token, body: { ref: p.ref, inputs: { task_id: String(t.id) } } });
+    this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: Date.now(), claimed_at: null, orphan_at: null });
+  }
+
+  async claim(id) {
+    const t = this.load(this.row(id));
+    if (!t || t.state !== 'assigned' || this.kindOf(t.provider) !== 'github-actions') return new Response('no such task', { status: 404 });
+    if (t.claimed_at) return new Response('already claimed', { status: 409 }); // one run per dispatch
+    const token = await this.tokenFor(t);
+    this.save(t, { claimed_at: Date.now() });
+    return Response.json({ task: this.taskBody(t), attempt: t.attempts, token });
+  }
+
+  // ---------- in-Worker reviews ----------
+  async reviewInWorker(t, path, p) {
+    this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: Date.now(), claimed_at: null, orphan_at: null });
+    const attempt = t.attempts;
+    const run = (async () => {
+      let res;
+      try {
+        const token = await this.tokenFor(t);
+        const gh = github({ token, api: this.cfg.api, userAgent: this.cfg.bot });
+        const config = { bot: this.cfg.bot, botLogin: `${this.cfg.bot}[bot]`, command: this.cfg.command, authors: this.cfg.authors };
+        res = await runReviewTask(this.taskBody(t), { gh, config, produce: async pr => {
+          let diff = await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' });
+          diff = typeof diff === 'string' ? diff : JSON.stringify(diff);
+          const truncated = diff.length > p.maxDiffBytes;
+          if (truncated) diff = diff.slice(0, p.maxDiffBytes);
+          const out = await reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined,
+            model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated }) });
+          return { diff, summary: out.summary, comments: out.comments };
+        } });
+      } catch (e) { res = { status: 'failed', reason: e.message }; }
+      await this.result(t.id, { ...res, attempt }, row => row.provider === path);
+    })();
+    this.ctx.waitUntil(run);
+  }
+
+  // ---------- results ----------
+  async result(id, m, mayReport) {
+    const t = this.load(this.row(id));
+    // Results carry the attempt they belong to: a late result from an attempt already given up on is ignored.
+    if (!t || t.state !== 'assigned' || !mayReport(t) || Number(m.attempt) !== t.attempts) return false;
+    if (m.status === 'done' || m.status === 'skipped') {
+      this.save(t, { state: m.status, detail: String(m.reason || m.reviewId || '').slice(0, 300) });
+    } else {
+      this.failed(t, String(m.reason || 'failed'));
+    }
+    await this.dispatch();
+    return true;
+  }
+
+  failed(t, reason) {
+    const attempts = t.attempts + 1;
+    if (attempts >= MAX_ATTEMPTS) {
+      this.save(t, { state: 'failed', attempts, detail: reason.slice(0, 300) });
+      this.notify(`review of ${t.repo}#${t.pr} failed ${attempts} times, giving up: ${reason}`);
+      return;
+    }
+    this.provider.fail(t, t.provider || '');
+    this.save(t, { state: 'pending', attempts, provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null, detail: reason.slice(0, 300) });
+  }
+
+  // ---------- timers ----------
+  async schedule() {
+    const busy = this.sql.exec(`SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'assigned')`).one().n;
+    const want = Date.now() + (busy ? TICK_MS : 24 * 3600 * 1000);
+    const cur = await this.ctx.storage.getAlarm();
+    if (!cur || cur > want) await this.ctx.storage.setAlarm(want);
+  }
+
+  async alarm() {
+    const now = Date.now();
+    for (const r of this.sql.exec(`SELECT * FROM tasks WHERE state = 'assigned'`).toArray()) {
+      const t = this.load(r);
+      const kind = this.kindOf(t.provider);
+      if (!kind) { // its provider is gone from PROVIDER: start over with the current tree
+        this.save(t, { state: 'pending', provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });
+        t.sched = {}; this.save(t, {});
+        continue;
+      }
+      if (now - (t.claimed_at || t.assigned_at) > (this.nodeAt(t.provider).leaseMs || LEASE_MS)) this.failed(t, 'no result before the lease ran out');
+      else if (kind === 'github-actions' && !t.claimed_at && now - t.assigned_at > CLAIM_MS) this.failed(t, 'the workflow never claimed the task');
+      else if (kind === 'self-hosted' && t.orphan_at && now - t.orphan_at > ORPHAN_MS) {
+        // Not a failure of the review: offer it again (a cascade moves on if the runner stays away).
+        this.save(t, { state: 'pending', provider: null, runner: null, assigned_at: null, orphan_at: null });
+      }
+    }
+    const last = Number(this.sql.exec(`SELECT v FROM kv WHERE k = 'cleaned'`).toArray()[0]?.v || 0);
+    if (now - last > 24 * 3600 * 1000) {
+      this.sql.exec(`DELETE FROM tasks WHERE state IN ('done', 'skipped', 'failed') AND updated_at < ?`, now - KEEP_MS);
+      this.sql.exec('DELETE FROM deliveries WHERE at < ?', now - 3 * 24 * 3600 * 1000);
+      this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('cleaned', ?)`, String(now));
+    }
+    await this.dispatch();
+  }
+
+  // ---------- reconciliation ----------
+  // Open, non-draft PRs (by REVIEW_AUTHORS when set) whose head has no review by the bot, and review
+  // commands of the last day the bot has not answered with a review since.
+  async reconcile() {
+    const since = Date.now() - 24 * 3600 * 1000;
+    const bot = this.cfg.bot.toLowerCase();
+    const isBot = login => { const l = String(login || '').toLowerCase(); return l === bot || l === `${bot}[bot]`; };
+    const cmd = this.cfg.command.toLowerCase();
+    let created = 0;
+    const installs = await this.app.request('GET', '/app/installations?per_page=100');
+    for (const inst of installs) {
+      if (inst.suspended_at) continue;
+      try { created += await this.reconcileInstallation(inst, { since, isBot, cmd }); }
+      catch (e) { this.notify(`reconciliation of ${inst.account?.login} failed: ${e.message}`, 'reconcile:' + inst.id); }
+    }
+    const stuck = this.sql.exec(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'pending' AND pending_since < ?`, Date.now() - 2 * 3600 * 1000).one().n;
+    if (stuck) this.notify(`${stuck} review tasks have been waiting for over 2 hours`, 'stuck');
+    await this.dispatch();
+    return created;
+  }
+
+  async reconcileInstallation(inst, { since, isBot, cmd }) {
+    let created = 0;
+    {
+      const { token } = await this.app.installationToken(inst.id);
+      const owner = inst.account.login;
+      const scope = inst.account.type === 'Organization' ? `org:${owner}` : `user:${owner}`;
+      const queries = this.cfg.authors.length ? this.cfg.authors.map(a => `author:${a}`) : [''];
+      for (const q of queries) {
+        const prs = [];
+        for (let page = 0, after = null; page < 10; page++) { // most recently updated first, up to 500
+          const data = await this.app.graphql(token, RECONCILE_QUERY, { q: `is:pr is:open draft:false archived:false sort:updated-desc ${scope} ${q}`.trim(), after });
+          prs.push(...data.search.nodes);
+          if (!data.search.pageInfo?.hasNextPage) break;
+          after = data.search.pageInfo.endCursor;
+        }
+        for (const pr of prs) {
+          if (!pr?.repository) continue;
+          const repo = pr.repository.nameWithOwner;
+          const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login));
+          if (!reviews.some(r => r.commit?.oid === pr.headRefOid)) {
+            if (this.upsertTask({ repo, pr: pr.number, headSha: pr.headRefOid, trigger: 'auto', installationId: inst.id, source: 'reconcile' })) created++;
+          }
+          for (const c of pr.comments.nodes) {
+            if (!c || isBot(c.author?.login) || Date.parse(c.createdAt) < since || !String(c.body || '').toLowerCase().includes(cmd)) continue;
+            if (reviews.some(r => Date.parse(r.submittedAt) > Date.parse(c.createdAt))) continue;
+            if (this.upsertTask({ repo, pr: pr.number, trigger: 'command', commentId: c.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
+          }
+        }
+      }
+    }
+    return created;
+  }
+
+  status() {
+    const counts = Object.fromEntries(this.sql.exec('SELECT state, COUNT(*) AS n FROM tasks GROUP BY state').toArray().map(r => [r.state, r.n]));
+    const recent = this.sql.exec('SELECT id, repo, pr, head_sha, trigger, state, provider, attempts, detail, updated_at FROM tasks ORDER BY updated_at DESC LIMIT 20').toArray();
+    return { counts, runners: this.runners().map(r => ({ id: r.st.id, name: r.st.name, capacity: r.st.capacity, since: r.st.at })), recent };
+  }
+
+  // ---------- notifications ----------
+  /** With a key, the same problem is reported at most once an hour. */
+  notify(text, key) {
+    if (key) {
+      const k = 'notified:' + key;
+      const last = Number(this.sql.exec('SELECT v FROM kv WHERE k = ?', k).toArray()[0]?.v || 0);
+      if (Date.now() - last < 3600 * 1000) return;
+      this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', k, String(Date.now()));
+    }
+    const msg = `${this.cfg.bot}: ${text}`;
+    console.log('NOTIFY', msg);
+    for (const r of this.runners()) { try { r.ws.send(JSON.stringify({ type: 'notify', text: msg })); } catch {} }
+    if (this.env.NOTIFY_WEBHOOK) {
+      this.ctx.waitUntil(fetch(this.env.NOTIFY_WEBHOOK, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: msg }) }).catch(() => {}));
+    }
+  }
+}
+
+const RECONCILE_QUERY = `query($q: String!, $after: String) {
+  search(query: $q, type: ISSUE, first: 50, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest {
+      number headRefOid repository { nameWithOwner }
+      reviews(last: 50) { nodes { author { login } commit { oid } submittedAt } }
+      comments(last: 30) { nodes { databaseId body createdAt author { login } } }
+    } }
+  }
+}`;

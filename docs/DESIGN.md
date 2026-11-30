@@ -37,52 +37,76 @@ GitHub App webhook
 
 ```
 pr-review-bot/            （公开，MIT）
-  worker/                 Worker + DO：入口、调度、对账、token 签发
-  core/                   审查核心：review(task, token, config) → 发 review
-  runner/                 self-hosted provider：WebSocket 客户端 + 并发控制
-  action/                 GitHub Actions provider：可复用 workflow（workflow_call）
+  worker/                 Worker + DO：入口、调度（providers.js）、对账、token 签发
+  core/                   审查核心：runTask(task, {token, config}) → 发 review
+  runner/                 self-hosted provider：WebSocket 客户端 + 并发控制 + 通知
+  cli.js                  `runner`（self-hosted 常驻）/ `run-task <id>`（Actions 里跑一个任务）
+  .github/workflows/review.yml   GitHub Actions provider：可复用 workflow（workflow_call）
+  examples/runner-repo/   runner 仓库的 workflow 示例
   Dockerfile              core + runner + git + claude CLI
-  docs/
+  test/                   单元测试 + 端到端（wrangler dev + 假 GitHub）
 pr-review-runner/         （你自己的私有仓库）
-  .github/workflows/review.yml   on: workflow_dispatch → uses: stkevintan/pr-review-bot/action@v1
+  .github/workflows/review.yml   on: workflow_dispatch → uses: stkevintan/pr-review-bot/.github/workflows/review.yml@main
 ```
 
 ## 3. 任务模型（DO 的 SQLite）
 
 | 字段 | 说明 |
 |---|---|
-| `key` | 唯一键。自动审查：`repo#pr@headSha`；命令：`cmd:<commentId>` |
+| `key` | 唯一键。自动审查：`repo#pr@headSha`；命令：`cmd:<repo>:<commentId>` |
 | `repo, pr, head_sha, trigger, comment_id` | 任务内容（命令任务的 head 在执行时取） |
 | `state` | `pending` → `assigned` → `done` / `skipped` / `failed` |
-| `provider, assigned_at, attempts` | 派给谁、何时、第几次 |
-| `delivery` | GitHub delivery id（重投去重） |
+| `provider, runner, assigned_at, attempts, sched` | 派给哪个 provider（树中路径）/ 哪个 runner、何时、第几次；`sched` 存各 cascade 的当前级 |
+
+GitHub delivery id 另存一张表，同一投递重发直接忽略。
 
 - 同一 PR 有新 push：旧 head 的 `pending` 任务直接标 `skipped`（被取代），只审最新 head。
-- `assigned` 超过租约（默认 45 分钟）未回报：回到 `pending` 重派，最多 3 次，之后 `failed` 并通知。
+- `assigned` 超过租约（45 分钟）未回报、或 Actions 运行 10 分钟内没来领取任务：算一次失败。失败回到 `pending` 重派，最多 3 次，之后 `failed` 并通知。
+- self-hosted runner 断线：它手上的任务等 2 分钟，runner 重连时报告“还在跑”就继续归它，否则重新派发（不算失败）。
 
-## 4. 调度策略
+## 4. 调度：可组合的 provider
 
-配置项 `PROVIDERS`（有序）和 `FALLBACK_AFTER`：
+配置项 `PROVIDER` 是一段 JSON，描述一棵 provider 树。每个 provider 对一个待派任务回答三种结果之一：
 
-- 默认 `self-hosted,github-actions`，`FALLBACK_AFTER=180s`：有 self-hosted runner 在线就推给它；任务在 `pending` 停留超过 180 秒（runner 离线或忙满）就 dispatch 给 Actions。
-- 只配一个 provider 就只用它。
-- self-hosted 连接时声明容量（默认 1），DO 不会给它超过容量的在途任务；同一时刻只允许一个连接认领同一任务。
-- Actions 并发上限 `ACTIONS_MAX_CONCURRENCY`（默认 2）。
+- `assigned`：接下了；
+- `wait`：以后可能接（忙满、刚断线）；
+- `unavailable`：现在接不了。
+
+内置三种：
+
+| type | 说明 | 参数 |
+|---|---|---|
+| `self-hosted` | 推给在线且有空位的 runner（WebSocket）。没有 runner 连着超过 `offlineAfter` 秒就是 unavailable，否则 wait | `offlineAfter`（默认 60） |
+| `github-actions` | 在 runner 仓库 dispatch workflow；在途数达到上限就 wait，dispatch 出错就 unavailable | `repo`（必填）、`workflow`（默认 review.yml）、`ref`（默认 main）、`maxConcurrency`（默认 2） |
+| `worker` | **默认**。在 Worker 里用 GitHub API 取 diff、直接调模型 API（强制 tool 输出结构化结果）后发 review；只看得到 diff。没配 `ANTHROPIC_API_KEY` 时 unavailable | `model`（默认 claude-sonnet-5-5）、`maxConcurrency`（默认 2）、`maxDiffKB`（默认 300，超出截断并在 summary 里说明） |
+| `cascade` | 按顺序尝试子 provider：当前级 unavailable，或 wait 超过 `after` 秒，就降到下一级；某级接下后执行失败，重试从下一级开始。本身也是 provider，可嵌套 | `providers`（列表）、`after`（默认 180） |
+
+例：self-hosted 优先、3 分钟没接就交给 Actions：
+
+```json
+{ "type": "cascade", "after": 180,
+  "providers": [ { "type": "self-hosted" },
+                 { "type": "github-actions", "repo": "stkevintan/pr-review-runner" } ] }
+```
+
+只用一种就直接写它，比如 `{ "type": "self-hosted" }`；不配置 `PROVIDER` 就是 `{ "type": "worker" }`。改了 `PROVIDER` 之后，挂在已不存在的 provider 上的任务会回到 pending，按新配置重新派发。
+
+每次派发带一个尝试序号（attempt），结果必须带回同一个序号，过期尝试的迟到结果会被忽略；Actions 的一次 dispatch 只能被领取一次。租约：self-hosted 60 分钟（从派发算）、Actions 60 分钟（从领取算）、worker 15 分钟。有待派或在途任务时，DO 每 15 秒醒一次重新派发、检查租约。
 
 ## 5. 对账（Worker Cron，每 15 分钟）
 
 1. 列出所有 installation，搜出允许名单作者的非 draft open PR。
 2. 当前 head 上没有 bot 的 review、也没有在途任务 → 建任务。
-3. 最近 24 小时含 `@<bot> review` 的评论，bot 没点 👀、也没有在途任务 → 建命令任务。
+3. 最近 24 小时含 `@<bot> review` 的评论，之后 bot 没再发过 review、也没有在途任务 → 建命令任务。
 4. 长时间 `failed` / 积压的任务发通知。
 
-GitHub 本身就是“是否审过”的真相来源（review 的 `commit_id`、评论上的 👀），所以 runner 无状态，换机器不需要迁数据。
+GitHub 本身就是“是否审过”的真相来源（review 的 `commit_id`、命令之后有没有 bot 的 review），所以 runner 无状态，换机器不需要迁数据。
 
 ## 6. 审查核心
 
-1. 用任务附带的 installation token 取 PR；已关闭、draft、作者不在名单、该 head 已有 bot review（自动任务）→ `skipped`。命令任务：校验评论者权限，点 👀。
+1. 用任务附带的 installation token 取 PR；已关闭、draft、作者不在名单、该 head 已有 bot review（自动任务）→ `skipped`。命令任务：命令之后 bot 已发过 review → `skipped`；否则校验评论者权限、点 👀。
 2. 浅 clone PR head 和 base，算 merge-base，取 diff。
-3. 调 LLM：默认 `claude -p`，结构化输出（`--json-schema`），只允许读文件、grep、只读 git 命令；不能改文件、不能联网。提示词与现在相同（读仓库的 AGENTS.md / CLAUDE.md 等规则，只报经过验证的 P1/P2/P3 真问题）。仓库里可放 `.github/review-bot.md` 追加审查规则。
+3. 调 LLM：默认 `claude -p`，结构化输出（`--json-schema`），只允许读 checkout 内的文件（Read/Grep/Glob），不给任何 Bash（git 的 `--output` 之类参数也能写文件），diff 和提交列表以文件形式放进 checkout；不能改文件、不能联网，环境变量只留最小集合。提示词与现在相同（读仓库的 AGENTS.md / CLAUDE.md 等规则，只报经过验证的 P1/P2/P3 真问题）。仓库里可放 `.github/review-bot.md` 追加审查规则。
 4. inline comment 只落在 diff 内的行；落不上的写进正文的 “Findings outside the diff”；422 时退化为全部写正文。
 5. 回报 `done`（带 review id）或 `failed`（带原因）。
 

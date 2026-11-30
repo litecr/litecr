@@ -1,0 +1,14 @@
+{
+  "name": "pr-review-bot",
+  "version": "0.1.0",
+  "description": "LLM pull request reviewer as a GitHub App, with a Cloudflare Worker entry and pluggable review providers",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "bin": { "pr-review-bot": "cli.js" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "runner": "node cli.js runner"
+  }
+}

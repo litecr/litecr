@@ -1,10 +1,122 @@
 # pr-review-bot
 
-An LLM-powered pull request reviewer that posts as a GitHub App. Webhooks land on a Cloudflare Worker,
-which schedules each review on a pluggable provider: a self-hosted runner (Docker or Node, outbound
-connections only) or GitHub Actions.
+An LLM pull request reviewer that posts as your own GitHub App. GitHub's webhooks land on a Cloudflare
+Worker, which keeps every review as a task in a Durable Object and hands it to a **provider**:
 
-Status: under construction. See [docs/DESIGN.md](docs/DESIGN.md).
+- **self-hosted**: a long-running runner (Docker or plain Node) on any machine with outbound HTTPS. It
+  holds a WebSocket to the Worker, so it needs no public address.
+- **github-actions**: a workflow in a private runner repository, started per task.
+- **worker** (the default): reviews inside the Worker from the diff alone, calling the model API directly.
+  Nothing else to run, but the model sees only the diff.
+- **cascade**: tries a list of providers in order, e.g. your own machine first, GitHub Actions when it is
+  offline or busy, and the in-Worker review last.
+
+What it does:
+
+- reviews each new head of a pull request once (opened, reopened, ready for review, new pushes);
+- reviews again when someone with write access comments `@<your-app> review` (it reacts 👀 first);
+- posts a `COMMENT` review with inline comments on the diff; a clean review starts with
+  `No issues found for <sha>.`;
+- loses nothing: deliveries are stored before they are handled, unfinished tasks are retried, and a
+  reconciliation every 15 minutes reviews any head or command that slipped through.
+
+The reviewer is [Claude Code](https://docs.claude.com/en/docs/claude-code) in non-interactive mode, run in a
+checkout of the PR with read-only tools: it reads code and git history, and it never changes or runs it.
+Repositories can add rules in `AGENTS.md`, `CLAUDE.md` or `.github/review-bot.md`.
+
+Design notes (Chinese): [docs/DESIGN.md](docs/DESIGN.md).
+
+## Set up
+
+### 1. GitHub App
+
+Create a GitHub App (Settings → Developer settings → GitHub Apps):
+
+- Webhook URL: `https://<your worker domain>/webhook`, with a random webhook secret.
+- Repository permissions: Pull requests **read & write**, Issues **read & write**, Contents **read**,
+  Metadata **read**; add Actions **read & write** if you use the github-actions provider.
+- Events: **Pull request**, **Issue comment**.
+- Generate a private key, then install the App on the repositories to review (and on the runner repository).
+
+### 2. Worker
+
+```sh
+cd worker
+cp wrangler.example.jsonc wrangler.jsonc   # set the route, BOT_SLUG, GITHUB_APP_ID, PROVIDER
+npx wrangler deploy
+npx wrangler secret put GITHUB_WEBHOOK_SECRET
+npx wrangler secret put GITHUB_APP_PRIVATE_KEY < path/to/app.private-key.pem
+npx wrangler secret put RUNNER_TOKEN        # any long random string; runners use it too
+npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider
+```
+
+| Variable | Meaning |
+|---|---|
+| `BOT_SLUG` | the App's slug (`@<slug> review` is the command, `<slug>[bot]` its login) |
+| `GITHUB_APP_ID` | the App's id |
+| `REVIEW_AUTHORS` | comma-separated logins whose PRs are reviewed automatically; empty = everyone |
+| `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
+| `ANTHROPIC_BASE_URL` | optional: an Anthropic-compatible endpoint for the in-Worker provider |
+| `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
+
+`PROVIDER` examples:
+
+```json
+{ "type": "worker", "model": "claude-sonnet-5-5", "maxConcurrency": 2, "maxDiffKB": 300 }
+{ "type": "self-hosted" }
+{ "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2 }
+{ "type": "cascade", "after": 180,
+  "providers": [ { "type": "self-hosted", "offlineAfter": 60 },
+                 { "type": "github-actions", "repo": "me/pr-review-runner" },
+                 { "type": "worker" } ] }
+```
+
+A cascade moves to its next provider when the current one is unavailable, has kept a task waiting
+for `after` seconds, or failed it. Cascades nest.
+
+### 3a. Self-hosted runner
+
+```sh
+docker build -t pr-review-bot .
+docker run -d --restart unless-stopped \
+  -e WORKER_URL=https://review-bot.example.com -e RUNNER_TOKEN=... \
+  -e BOT_SLUG=my-review-bot -e ANTHROPIC_API_KEY=... pr-review-bot
+```
+
+or, with Node 22+, git and Claude Code installed: `node cli.js runner` with the same environment.
+
+| Variable | Meaning |
+|---|---|
+| `WORKER_URL`, `RUNNER_TOKEN`, `BOT_SLUG` | required |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | the model (any Anthropic-compatible endpoint works) |
+| `REVIEW_MODEL` | model name passed to Claude Code |
+| `REVIEW_AUTHORS` | as for the Worker |
+| `RUNNER_CAPACITY` | reviews run at once (default 1) |
+| `WORK_DIR` | where repositories are cached and checked out |
+| `CLAUDE_BIN` | path to the `claude` executable |
+| `NOTIFY_WEBHOOK`, `NOTIFY_COMMAND` | where to report problems (the command gets the message as its argument) |
+
+### 3b. GitHub Actions runner
+
+Create a private repository, copy [examples/runner-repo/.github/workflows/review.yml](examples/runner-repo/.github/workflows/review.yml)
+into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and `REVIEW_AUTHORS`) and the secrets
+`RUNNER_TOKEN` and `ANTHROPIC_API_KEY`. Keep it private: run logs can show code from the reviewed repositories.
+
+## Security
+
+- The App's private key stays in the Worker. Runners receive, per task, an installation token that is
+  limited to the repository under review and lasts an hour.
+- Webhooks are verified with `X-Hub-Signature-256`; runners authenticate with `RUNNER_TOKEN`.
+- The reviewer has no shell (the diff and commit list are given to it as files), cannot edit files, run
+  project code or use the network beyond the model; it reads only the
+  checkout and runs with a minimal environment (no `RUNNER_TOKEN` or notification settings).
+
+## Development
+
+```sh
+npm test              # unit tests: the review core against a fake GitHub and a local git remote
+node test/e2e.mjs     # the Worker under wrangler dev, a runner, and the Actions path, end to end
+```
 
 ## License
 

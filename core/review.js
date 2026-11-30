@@ -1,0 +1,98 @@
+// The checkout reviewer used by the self-hosted and GitHub Actions providers: clones the PR, runs
+// Claude Code on it with read-only tools, and posts the result through the shared task logic.
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { github } from './github.js';
+import { buildPrompt, RESULT_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, LOG_FILE } from './prompt.js';
+import { runReviewTask, parseResult } from './task.js';
+
+export { diffLines, parseResult, reviewBody } from './task.js';
+
+/**
+ * @param {{repo: string, pr: number, trigger: 'auto'|'command', commentId?: number}} task
+ * @param {{token: string, config: object, log?: Function}} ctx
+ */
+export function runTask(task, { token, config, log = () => {} }) {
+  const gh = github({ token, api: config.api, userAgent: config.bot });
+  return runReviewTask(task, { gh, config, log, produce: pr => review(task.repo, pr, token, config, log) });
+}
+
+function git(cwd, args, token) {
+  const auth = token ? ['-c', 'http.extraHeader=Authorization: Basic ' + Buffer.from('x-access-token:' + token).toString('base64')] : [];
+  return execFileSync('git', [...auth, ...args], { cwd, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+async function review(repo, pr, token, config, log) {
+  const cache = path.join(config.workDir, 'repos', repo.replace('/', '__'));
+  const runs = path.join(config.workDir, 'runs');
+  fs.mkdirSync(runs, { recursive: true });
+  if (!fs.existsSync(path.join(cache, 'HEAD')) && !fs.existsSync(path.join(cache, '.git'))) {
+    fs.mkdirSync(path.dirname(cache), { recursive: true });
+    // A full (not partial) clone: later git commands, the reviewer's included, run without the token,
+    // so nothing may need fetching from the remote after this.
+    git(config.workDir, ['clone', '--bare', `${config.gitBase}/${repo}.git`, cache], token);
+  }
+  git(cache, ['fetch', '--no-tags', '--force', 'origin',
+    `+refs/pull/${pr.number}/head:refs/review/pr-${pr.number}`,
+    `+refs/heads/${pr.base.ref}:refs/review/base-${pr.number}`], token);
+  const head = pr.head.sha;
+  const base = git(cache, ['merge-base', `refs/review/base-${pr.number}`, head]).trim();
+  const run = path.join(runs, `${repo.replace('/', '__')}-${pr.number}-${head.slice(0, 7)}-${Date.now()}`);
+  git(cache, ['worktree', 'add', '--detach', run, head]);
+  try {
+    const diff = git(run, ['diff', '--no-color', '-U3', `${base}...${head}`]);
+    if (Buffer.byteLength(diff) > config.maxDiffBytes) log('large diff', Buffer.byteLength(diff), 'bytes');
+    // The reviewer has no git: it gets the diff and the commit list as files in the (throwaway) checkout.
+    fs.mkdirSync(path.join(run, path.dirname(DIFF_FILE)), { recursive: true });
+    fs.writeFileSync(path.join(run, DIFF_FILE), diff);
+    fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
+    const parsed = parseResult(await runClaude(run, buildPrompt({ bot: config.bot, repo, pr, base, head }), config));
+    return { diff, summary: parsed.summary, comments: parsed.comments };
+  } finally {
+    try { git(cache, ['worktree', 'remove', '--force', run]); }
+    catch { fs.rmSync(run, { recursive: true, force: true }); try { git(cache, ['worktree', 'prune']); } catch {} }
+  }
+}
+
+function runClaude(cwd, prompt, config) {
+  return new Promise((resolve, reject) => {
+    const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(RESULT_SCHEMA),
+      '--allowedTools', ALLOWED_TOOLS, '--disallowedTools', DISALLOWED_TOOLS];
+    if (config.model) args.push('--model', config.model);
+    const env = reviewerEnv(process.env, config.reviewerEnv);
+    // A .js/.mjs reviewer (a stand-in, in tests) runs under this Node; a .cmd shim needs a shell.
+    const js = /\.m?js$/i.test(config.claudeBin);
+    const p = spawn(js ? process.execPath : config.claudeBin, js ? [config.claudeBin, ...args] : args,
+      { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: /\.(cmd|bat)$/i.test(config.claudeBin) });
+    let out = '', err = '';
+    const t = setTimeout(() => { p.kill(); reject(new Error('reviewer timed out')); }, config.timeoutMs);
+    p.stdout.on('data', d => out += d); p.stderr.on('data', d => err += d);
+    p.on('error', e => { clearTimeout(t); reject(e); });
+    p.on('exit', code => {
+      clearTimeout(t);
+      if (code !== 0) return reject(new Error(`reviewer exited ${code}: ${(err || out).slice(-500)}`));
+      try {
+        const j = JSON.parse(out);
+        if (j.is_error) return reject(new Error('reviewer error: ' + String(j.result).slice(0, 300)));
+        resolve(j.structured_output || j.result || '');
+      } catch { resolve(out); }
+    });
+    p.stdin.end(prompt);
+  });
+}
+
+// The reviewer reads untrusted text (the PR), so it gets only what it needs to run and reach the model:
+// never RUNNER_TOKEN, notification targets or anything else from the runner's environment.
+const KEEP_ENV = /^(PATH|PATHEXT|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|LANG|LC_[A-Z]+|TZ|TERM|HTTPS?_PROXY|NO_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR|ANTHROPIC_[A-Z_]+|CLAUDE_CONFIG_DIR|CLAUDE_CODE_[A-Z_]+|AWS_[A-Z_]+|GOOGLE_[A-Z_]+|CLOUD_ML_REGION)$/i;
+export function reviewerEnv(src, extra = []) {
+  const env = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (!KEEP_ENV.test(k) && !extra.includes(k)) continue;
+    // A reviewer started from inside another Claude Code session must not attach to it.
+    if (/^CLAUDE_CODE_(SESSION|CHILD|MESSAGING|ENTRYPOINT)/i.test(k)) continue;
+    env[k] = v;
+  }
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+  return env;
+}

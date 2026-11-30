@@ -1,0 +1,26 @@
+const enc = new TextEncoder();
+
+export function safeEqual(a, b) {
+  const x = enc.encode(String(a)), y = enc.encode(String(b));
+  if (x.length !== y.length || !x.length) return false;
+  return crypto.subtle.timingSafeEqual(x, y);
+}
+
+export async function hmacHex(secret, body) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, body);
+  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+const list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
+
+export function settings(env) {
+  if (!env.BOT_SLUG) throw new Error('BOT_SLUG is not set');
+  return {
+    bot: env.BOT_SLUG,
+    command: `@${env.BOT_SLUG} review`,
+    authors: list(env.REVIEW_AUTHORS),
+    api: env.GITHUB_API || 'https://api.github.com',
+    provider: env.PROVIDER || '{"type":"worker"}',
+  };
+}
