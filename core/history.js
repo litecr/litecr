@@ -38,13 +38,14 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
   // open threads piling up never push them out; any beyond those slots are carried forward unchanged.
   const inBody = bodyFindings(mine[mine.length - 1].body);
   const shownBody = inBody.slice(0, MAX_BODY_SHOWN), overflow = inBody.slice(MAX_BODY_SHOWN);
-  // Open threads before resolved ones, newest first, so the latest round always fits under the cap.
+  // Open bot threads only, newest first: a resolved thread is settled (the bot resolves those it judged fixed
+  // or withdrawn; a person may resolve one too).
   const sorted = p.reviewThreads.nodes
-    .filter(t => t.opening.nodes[0] && isBot(t.opening.nodes[0].author?.login))
-    .sort((x, y) => (x.isResolved - y.isResolved) || (Date.parse(y.opening.nodes[0].createdAt) - Date.parse(x.opening.nodes[0].createdAt)));
+    .filter(t => !t.isResolved && t.opening.nodes[0] && isBot(t.opening.nodes[0].author?.login))
+    .sort((x, y) => Date.parse(y.opening.nodes[0].createdAt) - Date.parse(x.opening.nodes[0].createdAt));
   const threads = sorted.slice(0, MAX_FINDINGS - shownBody.length);
   // Open threads that were left out (and older threads GitHub did not return) are not re-checked this round.
-  const unlistedOpen = sorted.slice(threads.length).filter(t => !t.isResolved).length;
+  const unlistedOpen = sorted.length - threads.length;
   const moreThreads = !!p.reviewThreads.pageInfo?.hasPreviousPage;
   const findings = [];
   for (const t of threads) {

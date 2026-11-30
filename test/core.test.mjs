@@ -194,7 +194,7 @@ test('loadPrevious lists open threads first, newest first, only the bot\'s, up t
   const thread = (i, resolved, login = BOT) => ({ isResolved: resolved, isOutdated: false, path: `f${i}.js`, line: i, originalLine: i,
     opening: { nodes: [{ databaseId: i, author: { login }, body: `**[P2] t${i}**\n\nbody`, createdAt: at(i) }] },
     recent: { nodes: i === 41 ? [{ databaseId: 500, author: { login: 'alice' }, body: 'reply 24 of 24', createdAt: at(60) }] : [{ databaseId: i, author: { login }, body: 'x', createdAt: at(i) }] } });
-  const nodes = [...Array.from({ length: 40 }, (_, i) => thread(i, true)), thread(41, false), thread(42, false, 'alice')];
+  const nodes = [...Array.from({ length: 40 }, (_, i) => thread(i, i < 5)), thread(41, false), thread(42, false, 'alice')];
   const gh = async () => ({ data: { repository: { pullRequest: {
     reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(1) }, { author: { login: BOT }, commit: { oid: 'b'.repeat(40) }, submittedAt: at(50) }] },
     reviewThreads: { nodes } } } } });
@@ -207,6 +207,7 @@ test('loadPrevious lists open threads first, newest first, only the bot\'s, up t
   assert.deepEqual(prev.findings[1].replies, []);
   assert.ok(!prev.findings.some(f => f.path === 'f42.js'));
   assert.deepEqual(prev.findings.map(f => f.ref).slice(0, 3), [1, 2, 3]);
+  assert.ok(!prev.findings.some(f => ['f0.js', 'f1.js', 'f4.js'].includes(f.path)), 'resolved threads are settled and not listed');
 });
 
 test('previousSection says when the diff since the last review is missing or cut', async () => {
