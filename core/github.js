@@ -4,7 +4,8 @@ export class GitHubError extends Error {
 }
 
 export function github({ token, api = 'https://api.github.com', userAgent = 'pr-review-bot' }) {
-  return async function gh(method, url, { body, accept } = {}) {
+  // raw: return the body as text (file contents and diffs must not be parsed as JSON).
+  return async function gh(method, url, { body, accept, raw = false } = {}) {
     const r = await fetch(url.startsWith('http') ? url : api + url, {
       method,
       headers: {
@@ -17,6 +18,7 @@ export function github({ token, api = 'https://api.github.com', userAgent = 'pr-
       body: body ? JSON.stringify(body) : undefined,
     });
     const text = await r.text();
+    if (raw && r.ok) return text;
     let json; try { json = text ? JSON.parse(text) : null; } catch { json = text; }
     if (!r.ok) throw new GitHubError(`${method} ${url} -> ${r.status}: ${text.slice(0, 300)}`, r.status, json);
     return json;

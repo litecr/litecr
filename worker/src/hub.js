@@ -7,7 +7,8 @@ import { safeEqual, settings, graphqlAuthorAllowed } from './util.js';
 import { reviewWithModel } from './llm.js';
 import { github } from '../../core/github.js';
 import { runReviewTask } from '../../core/task.js';
-import { buildDiffPrompt } from '../../core/prompt.js';
+import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.js';
+import { runThreadTask, threadText } from '../../core/thread.js';
 import { previousSection, BASE_MERGED_NOTE } from '../../core/history.js';
 
 const MAX_ATTEMPTS = 3;
@@ -17,6 +18,9 @@ const ORPHAN_MS = 2 * 60 * 1000;        // a task whose runner dropped and did n
 const TICK_MS = 15 * 1000;              // alarm cadence while tasks are pending or assigned
 const KEEP_MS = 14 * 24 * 3600 * 1000;  // finished tasks are kept this long
 const TERMINAL = ['done', 'skipped', 'failed'];
+// What runners may do with a task's token (never push code), and what reconciliation needs.
+const RUNNER_PERMISSIONS = { contents: 'read', pull_requests: 'write', issues: 'write', metadata: 'read' };
+const READ_ONLY = { contents: 'read', pull_requests: 'read', issues: 'read', metadata: 'read' };
 
 export class Hub extends DurableObject {
   constructor(ctx, env) {
@@ -31,6 +35,7 @@ export class Hub extends DurableObject {
       detail TEXT, source TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
     this.sql.exec('CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state)');
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN pending_since INTEGER'); } catch {} // since it last became pending
+    try { this.sql.exec('ALTER TABLE tasks ADD COLUMN again INTEGER NOT NULL DEFAULT 0'); } catch {} // run once more when it ends
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
@@ -79,9 +84,10 @@ export class Hub extends DurableObject {
   }
 
   /** Creates or re-opens the task for an event; returns its id, or null when nothing is to be done. */
-  upsertTask({ repo, pr, headSha, trigger, commentId, installationId, source, force }) {
+  upsertTask({ repo, pr, headSha, trigger, commentId, rootId, installationId, source, force }) {
     const now = Date.now();
-    const key = trigger === 'command' ? `cmd:${repo}:${commentId}` : `${repo}#${pr}@${headSha}`;
+    // One task per review thread: follow-ups of one thread never run side by side.
+    const key = trigger === 'command' ? `cmd:${repo}:${commentId}` : trigger === 'thread' ? `thread:${repo}:${rootId || commentId}` : `${repo}#${pr}@${headSha}`;
     if (trigger === 'auto') {
       // A newer head supersedes reviews of older ones that have not started yet.
       this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'superseded by a newer head', updated_at = ?
@@ -93,13 +99,21 @@ export class Hub extends DurableObject {
         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) RETURNING id`, key, repo, pr, headSha || null, trigger, commentId || null,
         installationId || null, source, now, now, now).one().id;
     }
-    if (!TERMINAL.includes(old.state)) return old.id;
+    if (!TERMINAL.includes(old.state)) {
+      if (trigger === 'thread' && commentId && commentId !== old.comment_id) {
+        // A new reply in a thread being followed up: a pending task picks it up anyway; a running one runs again.
+        this.sql.exec('UPDATE tasks SET comment_id = ?, again = CASE WHEN state = ? THEN 1 ELSE again END WHERE id = ?', commentId, 'assigned', old.id);
+      }
+      return old.id;
+    }
+    if (trigger === 'thread' && commentId && commentId !== old.comment_id) force = true; // a new reply, not a repeat
     // Finished before. A webhook (reopened, redelivered) re-opens it; the reviewer checks GitHub and skips
     // what is already reviewed. The reconciliation leaves recently finished tasks alone.
     if (!force && now - old.updated_at < 6 * 3600 * 1000) return null;
     this.sql.exec(`UPDATE tasks SET state = 'pending', attempts = 0, sched = '{}', provider = NULL, runner = NULL, assigned_at = NULL,
-      claimed_at = NULL, orphan_at = NULL, detail = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id), updated_at = ? WHERE id = ?`,
-      now, source, installationId || null, now, old.id);
+      claimed_at = NULL, orphan_at = NULL, detail = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id),
+      comment_id = COALESCE(?, comment_id), again = 0, updated_at = ? WHERE id = ?`,
+      now, source, installationId || null, commentId || null, now, old.id);
     return old.id;
   }
 
@@ -117,7 +131,7 @@ export class Hub extends DurableObject {
     let id = t.installation_id;
     if (!id) { id = await this.app.repoInstallation(t.repo); this.save(t, { installation_id: id }); }
     // Reviews may run 40 minutes: hand out a token with most of its hour left.
-    return (await this.app.installationToken(id, t.repo, 50 * 60 * 1000)).token;
+    return (await this.app.installationToken(id, t.repo, 50 * 60 * 1000, RUNNER_PERMISSIONS)).token;
   }
 
   taskBody(t) {
@@ -215,7 +229,7 @@ export class Hub extends DurableObject {
   // ---------- GitHub Actions ----------
   async dispatchWorkflow(t, path, p) {
     const inst = await this.app.repoInstallation(p.repo);
-    const { token } = await this.app.installationToken(inst, p.repo);
+    const { token } = await this.app.installationToken(inst, p.repo, undefined, { actions: 'write', metadata: 'read' });
     await this.app.request('POST', `/repos/${p.repo}/actions/workflows/${encodeURIComponent(p.workflow)}/dispatches`,
       { token, body: { ref: p.ref, inputs: { task_id: String(t.id) } } });
     this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: Date.now(), claimed_at: null, orphan_at: null });
@@ -242,8 +256,18 @@ export class Hub extends DurableObject {
         const config = { bot: this.cfg.bot, botLogin: `${this.cfg.bot}[bot]`, command: this.cfg.command, authors: this.cfg.authors,
           api: this.cfg.api, via: 'worker', model: p.model };
         const asText = d => (typeof d === 'string' ? d : JSON.stringify(d));
+        if (t.trigger === 'thread') {
+          res = await runThreadTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async ctx => {
+            const diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true })).slice(0, p.maxDiffBytes / 2);
+            const file = await gh('GET', `/repos/${t.repo}/contents/${ctx.path.split('/').map(encodeURIComponent).join('/')}?ref=${ctx.pr.head.sha}`, { accept: 'application/vnd.github.raw', raw: true })
+              .then(asText, () => null);
+            return reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined, model: p.model, schema: THREAD_SCHEMA,
+              prompt: buildThreadDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr: ctx.pr, head: ctx.pr.head.sha, path: ctx.path, line: ctx.line,
+                thread: threadText(ctx), file: file == null ? null : file.slice(0, p.maxDiffBytes / 2), diff }) });
+          } });
+        } else
         res = await runReviewTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async (pr, previous) => {
-          let diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff' }));
+          let diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true }));
           const truncated = diff.length > p.maxDiffBytes;
           if (truncated) diff = diff.slice(0, p.maxDiffBytes);
           // What changed since the bot's previous review, only when that commit is still an ancestor of the head
@@ -258,7 +282,7 @@ export class Hub extends DurableObject {
               const mb = sha => gh('GET', `/repos/${t.repo}/compare/${pr.base.sha}...${sha}`).then(c => c?.merge_base_commit?.sha, () => undefined);
               const [oldBase, newBase] = await Promise.all([mb(previous.lastSha), mb(pr.head.sha)]);
               if (oldBase && newBase && oldBase !== newBase) baseMerged = true;
-              else if (oldBase && newBase) since = await gh('GET', url, { accept: 'application/vnd.github.diff' }).then(asText, () => null);
+              else if (oldBase && newBase) since = await gh('GET', url, { accept: 'application/vnd.github.diff', raw: true }).then(asText, () => null);
             }
           }
           // Both diffs share one budget: the since-last diff gets what the full diff left, and the model is
@@ -287,12 +311,37 @@ export class Hub extends DurableObject {
     // Results carry the attempt they belong to: a late result from an attempt already given up on is ignored.
     if (!t || t.state !== 'assigned' || !mayReport(t) || Number(m.attempt) !== t.attempts) return false;
     if (m.status === 'done' || m.status === 'skipped') {
-      this.save(t, { state: m.status, detail: String(m.reason || m.reviewId || '').slice(0, 300) });
+      if (m.status === 'done' && Array.isArray(m.resolve) && m.resolve.length) await this.resolveThreads(t, m.resolve.slice(0, 50));
+      if (t.again) { t.sched = {}; this.save(t, { state: 'pending', again: 0, provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null }); }
+      else this.save(t, { state: m.status, detail: String(m.reason || m.reviewId || '').slice(0, 300) });
     } else {
       this.failed(t, String(m.reason || 'failed'));
     }
     await this.dispatch();
     return true;
+  }
+
+  /**
+   * Resolves review threads a runner judged settled. Resolving needs Contents: write, so only the Worker
+   * holds such a token, briefly and for this repository; each thread is checked to be one the bot opened
+   * on this very pull request first.
+   */
+  async resolveThreads(t, ids) {
+    try {
+      const inst = t.installation_id || await this.app.repoInstallation(t.repo);
+      const read = await this.app.installationToken(inst, t.repo, undefined, READ_ONLY);
+      const data = await this.app.graphql(read.token, `query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequestReviewThread {
+        id isResolved pullRequest { number repository { nameWithOwner } } comments(first: 1) { nodes { author { login } } } } } }`, { ids: ids.map(String) });
+      const bot = this.cfg.bot.toLowerCase();
+      const ok = (data.nodes || []).filter(n => n && !n.isResolved && n.pullRequest?.number === t.pr
+        && n.pullRequest.repository?.nameWithOwner?.toLowerCase() === t.repo.toLowerCase()
+        && [bot, bot + '[bot]'].includes(String(n.comments?.nodes?.[0]?.author?.login).toLowerCase()));
+      if (!ok.length) return;
+      const write = await this.app.installationToken(inst, t.repo, undefined, { contents: 'write', pull_requests: 'write', metadata: 'read' });
+      for (const n of ok) {
+        await this.app.graphql(write.token, 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { isResolved } } }', { id: n.id });
+      }
+    } catch (e) { this.notify(`could not resolve review threads on ${t.repo}#${t.pr}: ${e.message}`, 'resolve'); }
   }
 
   failed(t, reason) {
@@ -364,7 +413,7 @@ export class Hub extends DurableObject {
   async reconcileInstallation(inst, { since, isBot, cmd }) {
     let created = 0;
     {
-      const { token } = await this.app.installationToken(inst.id);
+      const { token } = await this.app.installationToken(inst.id, undefined, undefined, READ_ONLY);
       const owner = inst.account.login;
       const scope = inst.account.type === 'Organization' ? `org:${owner}` : `user:${owner}`;
       const queries = this.cfg.authors.length ? this.cfg.authors.map(a => `author:${a}`) : [''];
@@ -385,6 +434,12 @@ export class Hub extends DurableObject {
           const authorOk = !this.cfg.authors.length || graphqlAuthorAllowed(this.cfg.authors, pr.author?.login);
           if (authorOk && !reviews.some(r => r.commit?.oid === pr.headRefOid)) {
             if (this.upsertTask({ repo, pr: pr.number, headSha: pr.headRefOid, trigger: 'auto', installationId: inst.id, source: 'reconcile' })) created++;
+          }
+          // Replies in the bot's open threads that the bot has not answered (the reply is the thread's last word).
+          for (const th of pr.reviewThreads?.nodes || []) {
+            const last = th.latest.nodes[0];
+            if (th.isResolved || !isBot(th.opening.nodes[0]?.author?.login) || !last || isBot(last.author?.login) || Date.parse(last.createdAt) < since) continue;
+            if (this.upsertTask({ repo, pr: pr.number, trigger: 'thread', commentId: last.databaseId, rootId: th.opening.nodes[0].databaseId, installationId: inst.id, source: 'reconcile' })) created++;
           }
           for (const c of pr.comments.nodes) {
             if (!c || isBot(c.author?.login) || Date.parse(c.createdAt) < since || !String(c.body || '').toLowerCase().includes(cmd)) continue;
@@ -428,6 +483,7 @@ const RECONCILE_QUERY = `query($q: String!, $after: String) {
       number headRefOid author { login } repository { nameWithOwner }
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt } }
       comments(last: 30) { nodes { databaseId body createdAt author { login } } }
+      reviewThreads(last: 50) { nodes { isResolved opening: comments(first: 1) { nodes { databaseId author { login } } } latest: comments(last: 1) { nodes { databaseId createdAt author { login } } } } }
     } }
   }
 }`;

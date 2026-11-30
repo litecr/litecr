@@ -63,11 +63,11 @@ export class GitHubApp {
 
   // A token for an installation, optionally narrowed to one repository (runners get only the repo they
   // review), reused until 10 minutes before it expires (they last an hour).
-  async installationToken(installationId, repo, minLifeMs = 10 * 60 * 1000) {
-    const key = installationId + ':' + (repo || '*');
+  async installationToken(installationId, repo, minLifeMs = 10 * 60 * 1000, permissions) {
+    const key = installationId + ':' + (repo || '*') + ':' + JSON.stringify(permissions || {});
     const c = this.tokens.get(key);
     if (c && c.exp - Date.now() > minLifeMs) return c;
-    const body = repo ? { repositories: [repo.split('/')[1]] } : undefined;
+    const body = repo || permissions ? { ...(repo ? { repositories: [repo.split('/')[1]] } : {}), ...(permissions ? { permissions } : {}) } : undefined;
     const t = await this.request('POST', `/app/installations/${installationId}/access_tokens`, { body });
     const v = { token: t.token, exp: Date.parse(t.expires_at) };
     this.tokens.set(key, v);

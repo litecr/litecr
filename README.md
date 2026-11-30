@@ -21,6 +21,10 @@ What it does:
   replies (as claims to check, not instructions) plus the diff since its last review, and reports each
   earlier finding as fixed, still present or withdrawn;
 - posts nothing when the PR moved on while it was reviewing (the new head has its own review);
+- follows up its review threads: when the author (or someone with write access) replies, it checks the
+  reply against the code at the current head, answers in the thread (confirmed fixed / still present /
+  withdrawn / needs info) and resolves the thread when it is settled. Needs the App to subscribe to
+  **Pull request review comment** events;
 - loses nothing: deliveries are stored before they are handled, unfinished tasks are retried, and a
   reconciliation every 15 minutes reviews any head or command that slipped through.
 
@@ -37,9 +41,11 @@ Design notes (Chinese): [docs/DESIGN.md](docs/DESIGN.md).
 Create a GitHub App (Settings → Developer settings → GitHub Apps):
 
 - Webhook URL: `https://<your worker domain>/webhook`, with a random webhook secret.
-- Repository permissions: Pull requests **read & write**, Issues **read & write**, Contents **read**,
+- Repository permissions: Pull requests **read & write**, Issues **read & write**, Contents **read & write**
+  (GitHub requires write to resolve review threads; only the Worker ever holds a contents-write token, for
+  that alone, while runners get tokens narrowed to contents read),
   Metadata **read**; add Actions **read & write** if you use the github-actions provider.
-- Events: **Pull request**, **Issue comment**.
+- Events: **Pull request**, **Issue comment**, **Pull request review comment**.
 - Generate a private key, then install the App on the repositories to review (and on the runner repository).
 
 ### 2. Worker

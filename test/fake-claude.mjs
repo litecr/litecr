@@ -13,6 +13,12 @@ process.stdin.on('end', () => {
   if (!/^Bash,/.test(args[args.indexOf('--disallowedTools') + 1]) || !fs.readFileSync('.pr-review/changes.diff', 'utf8').includes('+++ b/app.js')) { console.error('no diff file or Bash allowed'); process.exit(7); }
   if (process.env.RUNNER_TOKEN || process.env.NOTIFY_WEBHOOK) { console.error('runner secrets leaked into the reviewer'); process.exit(6); }
   if (prompt.includes('.pr-review/since-last.diff') && !fs.existsSync('.pr-review/since-last.diff')) { console.error('since-last diff promised but missing'); process.exit(8); }
+  if (prompt.includes('following up one of your review threads')) {
+    if (!/LATEST REPLY by/.test(prompt)) { console.error('no latest reply in the thread prompt'); process.exit(9); }
+    const status = process.env.FAKE_THREAD_STATUS || 'fixed';
+    process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: { status, reply: `Checked app.js:2 (${status}).` } }));
+    return;
+  }
   const refs = [...prompt.matchAll(/^- Finding #(\d+) /gm)].map(m => Number(m[1]));
   const review = process.env.FAKE_REVIEW ? JSON.parse(process.env.FAKE_REVIEW) : {
     summary: 'Adds app.js.',

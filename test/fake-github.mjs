@@ -59,7 +59,10 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       if (req.method === 'GET' && p === '/app/installations') return json(res, 200, [{ id: 2, account: { login: 'broken', type: 'Organization' } },
         { id: 3, account: { login: 'paused', type: 'User' }, suspended_at: '2026-01-01T00:00:00Z' }, { id: 1, account: { login: 'acme', type: 'User' } }]);
       if (req.method === 'POST' && /^\/app\/installations\/[23]\/access_tokens$/.test(p)) { s.calls.push('denied ' + p); return json(res, 403, { message: 'This installation has been suspended' }); }
-      if (req.method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
+      if (req.method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) {
+        (s.tokenPermissions ||= []).push(body?.permissions || {});
+        return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
+      }
       if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/installation$/.test(p)) return json(res, 200, { id: 1 });
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/)) && req.method === 'GET') {
         const pr = s.prs[`${m[1]}#${m[2]}`];
@@ -79,6 +82,27 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
           submitted_at: new Date().toISOString(), html_url: `https://github.test/r/${s.nextId}` };
         list.push(r); return json(res, 200, r);
       }
+      const reviewComments = k => (s.reviews[k] || []).flatMap(r => r.comments.flatMap(c => [
+        { id: c.id, user: { login: BOT_LOGIN, type: 'Bot' }, body: c.body, path: c.path, line: c.line, created_at: r.submitted_at, in_reply_to_id: undefined, _pr: k },
+        ...c.replies.map(x => ({ id: x.id, user: { login: x.login, type: x.login.endsWith('[bot]') ? 'Bot' : 'User' }, body: x.body, path: c.path, line: c.line, created_at: x.at, in_reply_to_id: c.id, _pr: k }))]));
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/comments\/(\d+)$/)) && req.method === 'GET') {
+        const c = Object.keys(s.reviews).flatMap(reviewComments).find(x => x.id === Number(m[2]));
+        return c ? json(res, 200, c) : json(res, 404, { message: 'Not Found' });
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/comments$/)) && req.method === 'GET') {
+        return json(res, 200, Number(u.searchParams.get('page') || 1) > 1 ? [] : reviewComments(`${m[1]}#${m[2]}`));
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/comments\/(\d+)\/replies$/)) && req.method === 'POST') {
+        const root = (s.reviews[`${m[1]}#${m[2]}`] || []).flatMap(r => r.comments).find(c => c.id === Number(m[3]));
+        if (!root) return json(res, 404, { message: 'Not Found' });
+        const x = { id: s.nextId++, login: BOT_LOGIN, body: body.body, at: new Date().toISOString() };
+        root.replies.push(x); (s.threadReplies ||= []).push(x);
+        return json(res, 201, { id: x.id });
+      }
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/contents\/(.+)$/)) && bare) {
+        try { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(execFileSync('git', ['show', `${u.searchParams.get('ref')}:${decodeURIComponent(m[1])}`], { cwd: bare, encoding: 'utf8' })); }
+        catch { return json(res, 404, { message: 'Not Found' }); }
+      }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/)) && req.method === 'GET') {
         const c = s.comments[m[1]]; return c ? json(res, 200, c) : json(res, 404, { message: 'Not Found' });
       }
@@ -97,6 +121,10 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         if (req.headers['x-api-key'] !== 'test-model-key') return json(res, 401, { error: 'bad key' });
         s.modelCalls.push(body);
         if (body.tool_choice?.name !== 'submit_review' || !body.messages[0].content.includes('<diff>')) return json(res, 400, { error: 'bad request' });
+        if (body.messages[0].content.includes('following up one of your review threads')) {
+          s.threadModelCalls = [...(s.threadModelCalls || []), body];
+          return json(res, 200, { content: [{ type: 'tool_use', name: 'submit_review', input: { status: 'still_present', reply: 'app.js:2 still adds 1.' } }] });
+        }
         const refs = [...body.messages[0].content.matchAll(/^- Finding #(\d+) /gm)].map(m => Number(m[1]));
         return json(res, 200, { content: [{ type: 'tool_use', name: 'submit_review', input: { summary: 'Diff-only review.',
           comments: [{ path: 'app.js', line: 1, severity: 'note', body: '**[P3] magic number** x' }],
@@ -111,20 +139,31 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         try { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(execFileSync('git', ['diff', m[1], m[2]], { cwd: bare, encoding: 'utf8' })); }
         catch { return json(res, 404, { message: 'Not Found' }); }
       }
+      if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('nodes(ids')) {
+        const nodes = body.variables.ids.map(gid => {
+          for (const [k, rs] of Object.entries(s.reviews)) for (const r of rs) for (const c of r.comments) {
+            if (`T${c.id}` === gid) return { id: gid, isResolved: c.resolved, pullRequest: { number: Number(k.split('#')[1]), repository: { nameWithOwner: k.split('#')[0] } },
+              comments: { nodes: [{ author: { login: BOT } }] } };
+          }
+          return null;
+        });
+        return json(res, 200, { data: { nodes } });
+      }
       if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('resolveReviewThread')) {
+        if (!s.tokenPermissions?.some(pm => pm.contents === 'write')) return json(res, 200, { data: { resolveReviewThread: null }, errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }] });
         const id = Number(String(body.variables.id).replace(/^T/, ''));
         for (const r of Object.values(s.reviews).flat()) for (const c of r.comments) if (c.id === id) c.resolved = true;
         s.resolvedThreads = [...(s.resolvedThreads || []), id];
         return json(res, 200, { data: { resolveReviewThread: { thread: { isResolved: true } } } });
       }
-      if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('reviewThreads')) {
+      if (p === '/graphql' && req.method === 'POST' && String(body.query).includes('pullRequest(number')) {
         const k = `${body.variables.owner}/${body.variables.name}#${body.variables.number}`;
         const rs = s.reviews[k] || [];
         return json(res, 200, { data: { repository: { pullRequest: {
           reviews: { pageInfo: { hasPreviousPage: false }, nodes: rs.map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at, body: r.body })) },
           reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: rs.flatMap(r => r.comments.map(c => ({ id: `T${c.id}`, isResolved: c.resolved, isOutdated: false, path: c.path, line: c.line, originalLine: c.line,
             ...(all => ({ opening: { nodes: all.slice(0, 1) }, recent: { nodes: all.slice(-6) } }))([{ databaseId: c.id, author: { login: BOT }, body: c.body, createdAt: r.submitted_at },
-              ...c.replies.map(x => ({ databaseId: x.id, author: { login: x.login }, body: x.body, createdAt: x.at }))]) }))) },
+              ...c.replies.map(x => ({ databaseId: x.id, author: { login: x.login.replace(/\[bot\]$/, '') }, body: x.body, createdAt: x.at }))]) }))) },
         } } } });
       }
       if (p === '/graphql' && req.method === 'POST') {
@@ -132,6 +171,11 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
           number: pr.number, headRefOid: pr.head.sha, author: { login: pr.user.login }, repository: { nameWithOwner: k.split('#')[0] },
           reviews: { nodes: (s.reviews[k] || []).map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at })) },
           comments: { nodes: Object.values(s.comments).filter(c => c.pr === k).map(c => ({ databaseId: c.id, body: c.body, createdAt: c.created_at, author: { login: c.user.login } })) },
+          reviewThreads: { nodes: (s.reviews[k] || []).flatMap(r => r.comments.map(c => {
+            const last = c.replies.at(-1);
+            return { isResolved: c.resolved, opening: { nodes: [{ author: { login: BOT } }] },
+              latest: { nodes: [last ? { databaseId: last.id, createdAt: last.at, author: { login: last.login.replace(/\[bot\]$/, '') } } : { databaseId: c.id, createdAt: r.submitted_at, author: { login: BOT } }] } };
+          })) },
         }));
         return json(res, 200, { data: { search: { nodes } } });
       }
@@ -139,6 +183,13 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
     });
   });
   return new Promise(r => server.listen(0, '127.0.0.1', () => r({ s, server, api: `http://127.0.0.1:${server.address().port}` })));
+}
+
+export function replyInThread(s, { pr = 'acme/app#1', rootId, body, login = 'alice', at = new Date() }) {
+  const root = (s.reviews[pr] || []).flatMap(r => r.comments).find(c => c.id === rootId);
+  const x = { id: s.nextId++, login, body, at: at.toISOString() };
+  root.replies.push(x);
+  return x.id;
 }
 
 export function addComment(s, { pr = 'acme/app#1', body, login = 'alice', at = new Date() }) {
