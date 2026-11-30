@@ -11,7 +11,7 @@ const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt body } }
-      reviewThreads(last: 100) { nodes {
+      reviewThreads(last: 100) { pageInfo { hasPreviousPage } nodes {
         isResolved isOutdated path line originalLine
         opening: comments(first: 1) { nodes { databaseId author { login } body createdAt } }
         recent: comments(last: ${MAX_REPLIES + 1}) { nodes { databaseId author { login } body createdAt } }
@@ -39,10 +39,13 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
   const inBody = bodyFindings(mine[mine.length - 1].body);
   const shownBody = inBody.slice(0, MAX_BODY_SHOWN), overflow = inBody.slice(MAX_BODY_SHOWN);
   // Open threads before resolved ones, newest first, so the latest round always fits under the cap.
-  const threads = p.reviewThreads.nodes
+  const sorted = p.reviewThreads.nodes
     .filter(t => t.opening.nodes[0] && isBot(t.opening.nodes[0].author?.login))
-    .sort((x, y) => (x.isResolved - y.isResolved) || (Date.parse(y.opening.nodes[0].createdAt) - Date.parse(x.opening.nodes[0].createdAt)))
-    .slice(0, MAX_FINDINGS - shownBody.length);
+    .sort((x, y) => (x.isResolved - y.isResolved) || (Date.parse(y.opening.nodes[0].createdAt) - Date.parse(x.opening.nodes[0].createdAt)));
+  const threads = sorted.slice(0, MAX_FINDINGS - shownBody.length);
+  // Open threads that were left out (and older threads GitHub did not return) are not re-checked this round.
+  const unlistedOpen = sorted.slice(threads.length).filter(t => !t.isResolved).length;
+  const moreThreads = !!p.reviewThreads.pageInfo?.hasPreviousPage;
   const findings = [];
   for (const t of threads) {
     // The opening comment and the latest replies: on a long thread the newest replies matter most.
@@ -64,7 +67,7 @@ export async function loadPrevious(gh, { api, bot }, repo, number) {
     findings.push({ ref: findings.length + 1, path: f.path, line: f.line, title: clip(f.title, 160), body: '', resolved: false, outdated: false,
       replies: [], inBody: true, severity: f.severity === 'note' ? 'note' : 'blocking' });
   }
-  return { lastSha: mine[mine.length - 1].commit?.oid || null, findings, overflow };
+  return { lastSha: mine[mine.length - 1].commit?.oid || null, findings, overflow, unlistedOpen, moreThreads };
 }
 
 const BLOCK = /<!-- pr-review-bot:v1 findings=([A-Za-z0-9+/=]+) -->/;

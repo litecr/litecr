@@ -318,3 +318,21 @@ test('a failed read of the previous round fails the task instead of posting', as
   await assert.rejects(run({ repo: 'acme/app', pr: 1, trigger: 'auto' }), /could not read the previous round/);
   assert.equal(gh.s.reviews['acme/app#1'].length, 0);
 });
+
+test('open threads left out of a round block "No issues found" and are counted', async () => {
+  const { loadPrevious } = await import('../core/history.js');
+  const at = i => new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString();
+  const threads = Array.from({ length: 32 }, (_, i) => ({ isResolved: false, isOutdated: false, path: `t${i}.js`, line: 1, originalLine: 1,
+    opening: { nodes: [{ databaseId: i, author: { login: BOT }, body: `t${i}`, createdAt: at(i) }] }, recent: { nodes: [] } }));
+  const gh = async () => ({ data: { repository: { pullRequest: {
+    reviews: { nodes: [{ author: { login: BOT }, commit: { oid: 'a'.repeat(40) }, submittedAt: at(50), body: '' }] },
+    reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: threads } } } } });
+  const prev = await loadPrevious(gh, { api: 'http://x', bot: BOT }, 'acme/app', 1);
+  assert.equal(prev.unlistedOpen, 2);
+  const body = reviewBody({ head: 'abcdef1234', summary: 'ok', comments: [], loose: [], unlistedOpen: 2,
+    previous: prev.findings.map(f => ({ ...f, status: 'fixed', note: '' })) }, { command: '@bot review' });
+  assert.ok(!body.startsWith('No issues found'));
+  assert.match(body, /❔ 2 more earlier findings not re-checked this round/);
+  const more = reviewBody({ head: 'abcdef1234', summary: 'ok', comments: [], loose: [], moreThreads: true, previous: [] }, { command: '@bot review' });
+  assert.ok(!more.startsWith('No issues found'));
+});

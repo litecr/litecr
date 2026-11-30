@@ -54,6 +54,8 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
     ...anchor(out, head),
     previous: previousStatus(previous, out.previous),
     overflow: previous?.overflow || [],
+    unlistedOpen: previous?.unlistedOpen || 0,
+    moreThreads: !!previous?.moreThreads,
     validation: String(out.validation || ''),
     footer: [config.via, config.model].filter(Boolean).join(' · '),
     marker: `${MARKER} task=${task.id ?? '-'} attempt=${attempt || '-'} head=${head}`,
@@ -155,13 +157,18 @@ export function reviewBody(r, config) {
   const previous = r.previous || [];
   // "No issues found" (other tools look for it): no new finding and nothing from before still present.
   // Earlier findings the model left unanswered, or that did not fit this round (overflow), are not known to be settled either.
-  const clean = !r.comments.length && !r.loose.length && !previous.some(p => p.status === 'still_present' || p.status === 'unchecked') && !(r.overflow || []).length;
+  const unlisted = (r.overflow || []).length + (r.unlistedOpen || 0);
+  const clean = !r.comments.length && !r.loose.length && !previous.some(p => p.status === 'still_present' || p.status === 'unchecked')
+    && !unlisted && !r.moreThreads;
   const parts = [clean ? `No issues found for ${short}.\n\n${defang(r.summary)}`.trim() : defang(r.summary)];
   const blocking = r.loose.filter(c => c.severity !== 'note'), notes = r.loose.filter(c => c.severity === 'note');
   if (blocking.length) parts.push('**Blocking** (not on a diff line)\n' + blocking.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));
   if (notes.length) parts.push('**Notes** (not on a diff line)\n' + notes.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));
-  if (previous.length) {
-    parts.push('**Previous findings**\n' + previous.map(p => `- ${ICON[p.status]} · #${p.ref} ${where(p)} ${one(p.title)}${p.note ? ' — ' + one(p.note) : ''}`).join('\n'));
+  if (previous.length || unlisted || r.moreThreads) {
+    const lines = previous.map(p => `- ${ICON[p.status]} · #${p.ref} ${where(p)} ${one(p.title)}${p.note ? ' — ' + one(p.note) : ''}`);
+    if (unlisted) lines.push(`- ❔ ${unlisted} more earlier finding${unlisted === 1 ? '' : 's'} not re-checked this round (too many to list)`);
+    else if (r.moreThreads) lines.push('- ❔ older review threads were not loaded and not re-checked this round');
+    parts.push('**Previous findings**\n' + lines.join('\n'));
   }
   if (r.validation) parts.push('**Validation**\n' + defang(r.validation));
   const footer = `<sub>Reviewed ${short}${r.footer ? ' · ' + r.footer : ''}. Comment \`${config.command}\` to review again.</sub>`;
