@@ -14,7 +14,9 @@ Worker, which keeps every review as a task in a Durable Object and hands it to a
 What it does:
 
 - reviews each new head of a pull request once (opened, reopened, ready for review, new pushes);
-- reviews again when someone with write access comments `@<your-app> review` (it reacts 👀 first);
+- reviews again when someone with write access comments `@<your-app> review` (it reacts 👀 first) or
+  presses **Re-run** on its `pr-review-bot` Check;
+- shows each auto review as a Check on the head: queued, in progress, then its verdict;
 - posts a `COMMENT` review with inline comments on the diff, split into blocking findings and notes,
   with a validation note; a clean review starts with `No issues found for <sha>.`;
 - continues from the previous round: it is shown its earlier findings, their review threads and the
@@ -45,7 +47,8 @@ Create a GitHub App (Settings → Developer settings → GitHub Apps):
   (GitHub requires write to resolve review threads; only the Worker ever holds a contents-write token, for
   that alone, while runners get tokens narrowed to contents read),
   Metadata **read**; add Actions **read & write** if you use the github-actions provider.
-- Events: **Pull request**, **Issue comment**, **Pull request review comment**.
+- Events: **Pull request**, **Issue comment**, **Pull request review comment**, **Check run**; add Checks
+  **read & write** to the permissions for the `pr-review-bot` Check.
 - Generate a private key, then install the App on the repositories to review (and on the runner repository).
 
 ### 2. Worker
@@ -68,6 +71,8 @@ npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider
 | `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
 | `ANTHROPIC_BASE_URL` | optional: an Anthropic-compatible endpoint for the in-Worker provider |
 | `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
+| `CHECKS` | `off` disables the `pr-review-bot` Check (default on) |
+| `CHECK_MODE` | `informational` (default: success only for "No issues found", otherwise neutral) or `strict` (failure when there are blocking findings, for a required check) |
 
 `PROVIDER` examples:
 

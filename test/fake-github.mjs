@@ -117,6 +117,17 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/actions\/workflows\/([^/]+)\/dispatches$/)) && req.method === 'POST') {
         s.dispatches.push({ repo: m[1], workflow: decodeURIComponent(m[2]), ...body }); res.writeHead(204); return res.end();
       }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/check-runs$/)) && req.method === 'POST') {
+        const c = { id: s.nextId++, repo: m[1], ...body, history: [body.status] };
+        (s.checks ||= []).push(c);
+        return json(res, 201, { id: c.id });
+      }
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/check-runs\/(\d+)$/)) && req.method === 'PATCH') {
+        const c = (s.checks || []).find(x => x.id === Number(m[1]));
+        if (!c) return json(res, 404, {});
+        Object.assign(c, body); c.history.push(body.status);
+        return json(res, 200, { id: c.id });
+      }
       if (p === '/v1/messages' && req.method === 'POST') { // the model API, for the in-Worker reviewer
         if (req.headers['x-api-key'] !== 'test-model-key') return json(res, 401, { error: 'bad key' });
         s.modelCalls.push(body);

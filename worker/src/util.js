@@ -23,6 +23,9 @@ export function settings(env) {
     authors: logins(env.REVIEW_AUTHORS),
     api: env.GITHUB_API || 'https://api.github.com',
     provider: env.PROVIDER || '{"type":"worker"}',
+    appId: String(env.GITHUB_APP_ID || ''),
+    checks: env.CHECKS === 'off' ? 'off' : 'on',          // Check Runs for auto reviews and re-runs
+    checkMode: env.CHECK_MODE === 'strict' ? 'strict' : 'informational',
   };
 }
 

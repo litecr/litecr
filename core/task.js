@@ -18,7 +18,12 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
   // An auto task is for one head; once the PR moved on, the newer head's own task reviews it.
   if (task.trigger === 'auto' && task.headSha && task.headSha !== head) return { status: 'skipped', reason: 'superseded by a newer head', head };
 
-  if (task.trigger === 'command') {
+  if (task.trigger === 'rerun') {
+    // The Check that was re-run belongs to one commit; once the PR moved on, the new head has its own.
+    if (task.headSha && task.headSha !== head) return { status: 'skipped', reason: 'superseded by a newer head', head };
+    // "Re-run" on the bot's Check: reviews the current head again, if the requester may.
+    if (!(await canCommand(gh, task.repo, { login: task.requester, type: 'User' }))) return { status: 'skipped', reason: `re-run by ${task.requester} without write access`, head };
+  } else if (task.trigger === 'command') {
     const c = await gh('GET', `/repos/${task.repo}/issues/comments/${task.commentId}`);
     if (!String(c.body || '').toLowerCase().includes(config.command.toLowerCase())) return { status: 'skipped', reason: 'not a review command', head };
     // A command is answered once the bot has posted any review after it.
@@ -80,7 +85,7 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
     .filter(p => ['fixed', 'withdrawn'].includes(p.status))
     .map(p => previous?.findings.find(x => x.ref === p.ref))
     .filter(f => f?.threadId && !f.resolved).map(f => f.threadId);
-  return { status: 'done', reviewId: posted.id, head, findings: result.comments.length + result.loose.length, resolve };
+  return { status: 'done', reviewId: posted.id, reviewUrl: posted.html_url, head, findings: result.comments.length + result.loose.length, resolve, verdict: verdictOf(result) };
 }
 
 async function canCommand(gh, repo, user) {
@@ -127,6 +132,15 @@ export function anchor({ diff, summary, comments }, head) {
     else loose.push({ ...c, severity });
   }
   return { summary: String(summary || ''), comments: inline, loose, head };
+}
+
+/** blocking: something must be fixed (new or still present, or not re-checked); notes: only minor; clean. */
+export function verdictOf(r) {
+  const all = [...r.comments, ...r.loose];
+  const open = (r.previous || []).filter(p => p.status === 'still_present' || p.status === 'unchecked');
+  if (all.some(c => c.severity !== 'note') || open.some(p => p.severity !== 'note') || (r.overflow || []).length || r.unlistedOpen) return 'blocking';
+  if (all.length || open.length) return 'notes';
+  return 'clean';
 }
 
 /** Earlier findings with the status the model gave them; those it did not cover are "unchecked". */

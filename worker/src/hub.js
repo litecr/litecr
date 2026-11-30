@@ -18,6 +18,7 @@ const ORPHAN_MS = 2 * 60 * 1000;        // a task whose runner dropped and did n
 const TICK_MS = 15 * 1000;              // alarm cadence while tasks are pending or assigned
 const KEEP_MS = 14 * 24 * 3600 * 1000;  // finished tasks are kept this long
 const TERMINAL = ['done', 'skipped', 'failed'];
+const CHECK_NAME = 'pr-review-bot';
 // What runners may do with a task's token (never push code), and what reconciliation needs.
 const RUNNER_PERMISSIONS = { contents: 'read', pull_requests: 'write', issues: 'write', metadata: 'read' };
 const READ_ONLY = { contents: 'read', pull_requests: 'read', issues: 'read', metadata: 'read' };
@@ -36,6 +37,10 @@ export class Hub extends DurableObject {
     this.sql.exec('CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state)');
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN pending_since INTEGER'); } catch {} // since it last became pending
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN again INTEGER NOT NULL DEFAULT 0'); } catch {} // run once more when it ends
+    for (const col of ['check_id INTEGER', 'check_state TEXT', 'verdict TEXT', 'review_url TEXT', 'requester TEXT']) {
+      try { this.sql.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch {} // the task's Check Run, and what it reports
+    }
+    this.checkChains = new Map();
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
@@ -81,23 +86,28 @@ export class Hub extends DurableObject {
     this.sql.exec(`UPDATE tasks SET ${cols.map(c => `${c} = ?, `).join('')}sched = ?, updated_at = ? WHERE id = ?`,
       ...cols.map(c => fields[c]), JSON.stringify(t.sched || {}), now, t.id);
     Object.assign(t, fields, { updated_at: now });
+    if (fields.state) this.syncCheckLater(t.id);
   }
 
   /** Creates or re-opens the task for an event; returns its id, or null when nothing is to be done. */
-  upsertTask({ repo, pr, headSha, trigger, commentId, rootId, installationId, source, force }) {
+  upsertTask({ repo, pr, headSha, trigger, commentId, rootId, requester, installationId, source, force }) {
     const now = Date.now();
     // One task per review thread: follow-ups of one thread never run side by side.
-    const key = trigger === 'command' ? `cmd:${repo}:${commentId}` : trigger === 'thread' ? `thread:${repo}:${rootId || commentId}` : `${repo}#${pr}@${headSha}`;
+    const key = trigger === 'command' ? `cmd:${repo}:${commentId}` : trigger === 'thread' ? `thread:${repo}:${rootId || commentId}`
+      : trigger === 'rerun' ? `rerun:${repo}:${commentId}` : `${repo}#${pr}@${headSha}`;
     if (trigger === 'auto') {
       // A newer head supersedes reviews of older ones that have not started yet.
-      this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'superseded by a newer head', updated_at = ?
-        WHERE repo = ? AND pr = ? AND trigger = 'auto' AND state = 'pending' AND key != ?`, now, repo, pr, key);
+      const gone = this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'superseded by a newer head', updated_at = ?
+        WHERE repo = ? AND pr = ? AND trigger = 'auto' AND state = 'pending' AND key != ? RETURNING id`, now, repo, pr, key).toArray();
+      for (const g of gone) this.syncCheckLater(g.id); // their Checks complete as skipped
     }
     const old = this.sql.exec('SELECT * FROM tasks WHERE key = ?', key).toArray()[0];
     if (!old) {
-      return this.sql.exec(`INSERT INTO tasks (key, repo, pr, head_sha, trigger, comment_id, installation_id, state, source, created_at, updated_at, pending_since)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) RETURNING id`, key, repo, pr, headSha || null, trigger, commentId || null,
+      const id = this.sql.exec(`INSERT INTO tasks (key, repo, pr, head_sha, trigger, comment_id, requester, installation_id, state, source, created_at, updated_at, pending_since)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) RETURNING id`, key, repo, pr, headSha || null, trigger, commentId || null, requester || null,
         installationId || null, source, now, now, now).one().id;
+      this.syncCheckLater(id);
+      return id;
     }
     if (!TERMINAL.includes(old.state)) {
       if (trigger === 'thread' && commentId && commentId !== old.comment_id) {
@@ -112,8 +122,13 @@ export class Hub extends DurableObject {
     if (!force && now - old.updated_at < 6 * 3600 * 1000) return null;
     this.sql.exec(`UPDATE tasks SET state = 'pending', attempts = 0, sched = '{}', provider = NULL, runner = NULL, assigned_at = NULL,
       claimed_at = NULL, orphan_at = NULL, detail = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id),
-      comment_id = COALESCE(?, comment_id), again = 0, updated_at = ? WHERE id = ?`,
-      now, source, installationId || null, commentId || null, now, old.id);
+      comment_id = COALESCE(?, comment_id), again = 0, requester = COALESCE(?, requester), updated_at = ? WHERE id = ?`,
+      now, source, installationId || null, commentId || null, requester || null, now, old.id);
+    // A re-run asked for again, or a task that ended without a review (skipped, failed) and now runs
+    // again, gets a Check of its own; a reviewed task keeps its completed Check, so a redelivered event
+    // cannot turn a finished verdict back into "queued".
+    if (trigger === 'rerun' || old.state !== 'done') this.sql.exec('UPDATE tasks SET check_id = NULL, check_state = NULL, verdict = NULL, review_url = NULL WHERE id = ?', old.id);
+    this.syncCheckLater(old.id);
     return old.id;
   }
 
@@ -135,7 +150,8 @@ export class Hub extends DurableObject {
   }
 
   taskBody(t) {
-    return { repo: t.repo, pr: t.pr, trigger: t.trigger, ...(t.head_sha ? { headSha: t.head_sha } : {}), ...(t.comment_id ? { commentId: t.comment_id } : {}) };
+    return { repo: t.repo, pr: t.pr, trigger: t.trigger, ...(t.head_sha ? { headSha: t.head_sha } : {}), ...(t.comment_id ? { commentId: t.comment_id } : {}),
+      ...(t.requester ? { requester: t.requester } : {}) };
   }
 
   /** Offers every pending task to the provider tree, oldest first. */
@@ -313,12 +329,59 @@ export class Hub extends DurableObject {
     if (m.status === 'done' || m.status === 'skipped') {
       if (m.status === 'done' && Array.isArray(m.resolve) && m.resolve.length) await this.resolveThreads(t, m.resolve.slice(0, 50));
       if (t.again) { t.sched = {}; this.save(t, { state: 'pending', again: 0, provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null }); }
-      else this.save(t, { state: m.status, detail: String(m.reason || m.reviewId || '').slice(0, 300) });
+      else this.save(t, { state: m.status, detail: String(m.reason || m.reviewId || '').slice(0, 300),
+        verdict: m.status === 'done' ? String(m.verdict || '') || null : null, review_url: m.reviewUrl ? String(m.reviewUrl).slice(0, 300) : null });
     } else {
       this.failed(t, String(m.reason || 'failed'));
     }
     await this.dispatch();
     return true;
+  }
+
+  // ---------- Check Runs ----------
+  // Auto reviews and re-runs have a Check "pr-review-bot" on their head: queued -> in_progress -> completed.
+  // syncCheck brings the Check in line with the task row; calls for one task run one after another.
+  syncCheckLater(id) {
+    if (this.cfg.checks === 'off') return;
+    const prev = this.checkChains.get(id) || Promise.resolve();
+    const next = prev.then(() => this.syncCheck(id)).catch(e => this.notify(`could not update the Check of task ${id}: ${e.message}`, 'checks'));
+    this.checkChains.set(id, next);
+    next.finally(() => { if (this.checkChains.get(id) === next) this.checkChains.delete(id); });
+    this.ctx.waitUntil(next);
+  }
+
+  async syncCheck(id) {
+    const t = this.row(id);
+    if (!t || !['auto', 'rerun'].includes(t.trigger) || !t.head_sha || t.check_state === 'completed') return;
+    const want = { pending: 'queued', assigned: 'in_progress', done: 'completed', skipped: 'completed', failed: 'completed' }[t.state];
+    if (!want || want === t.check_state) return;
+    // A task skipped before any Check existed (e.g. its head was already reviewed) needs none.
+    if (t.state === 'skipped' && !t.check_id) return;
+    const inst = t.installation_id || await this.app.repoInstallation(t.repo);
+    const { token } = await this.app.installationToken(inst, t.repo, undefined, { checks: 'write', metadata: 'read' });
+    const now = new Date().toISOString();
+    const body = { status: want };
+    if (want === 'in_progress') body.started_at = now;
+    if (want === 'completed') Object.assign(body, { completed_at: now, ...this.checkOutcome(t) });
+    if (!t.check_id) {
+      const c = await this.app.request('POST', `/repos/${t.repo}/check-runs`, { token, body: { name: CHECK_NAME, head_sha: t.head_sha, external_id: String(t.id), ...body } });
+      this.sql.exec('UPDATE tasks SET check_id = ?, check_state = ? WHERE id = ?', c.id, want, t.id);
+    } else {
+      await this.app.request('PATCH', `/repos/${t.repo}/check-runs/${t.check_id}`, { token, body });
+      this.sql.exec('UPDATE tasks SET check_state = ? WHERE id = ?', want, t.id);
+    }
+  }
+
+  /** The completed Check: informational by default (only "No issues found" is a success); strict fails on blocking findings. */
+  checkOutcome(t) {
+    const link = t.review_url ? `\n\n[The review](${t.review_url})` : '';
+    if (t.state === 'failed') return { conclusion: 'neutral', output: { title: 'Review failed', summary: `The review could not be completed: ${t.detail || 'unknown error'}` } };
+    if (t.state === 'skipped') return { conclusion: 'skipped', output: { title: 'Skipped', summary: String(t.detail || '') } };
+    const strict = this.cfg.checkMode === 'strict';
+    const v = t.verdict || 'blocking';
+    const titles = { clean: 'No issues found', notes: 'Minor notes', blocking: 'Issues found' };
+    const conclusion = v === 'clean' ? 'success' : strict ? (v === 'blocking' ? 'failure' : 'success') : 'neutral';
+    return { conclusion, output: { title: titles[v] || titles.blocking, summary: `${titles[v] || titles.blocking} at ${t.head_sha.slice(0, 7)}.${link}` } };
   }
 
   /**
