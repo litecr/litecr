@@ -1,12 +1,12 @@
 export const RESULT_SCHEMA = {
-  type: 'object', required: ['summary', 'comments', 'previous', 'validation'],
+  type: 'object', additionalProperties: false, required: ['summary', 'comments', 'previous', 'validation'],
   properties: {
     summary: { type: 'string' },
-    comments: { type: 'array', items: { type: 'object', required: ['path', 'line', 'severity', 'body'], properties: {
+    comments: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'line', 'severity', 'body'], properties: {
       path: { type: 'string' }, line: { type: 'integer' },
       severity: { type: 'string', enum: ['blocking', 'note'] },
       body: { type: 'string' } } } },
-    previous: { type: 'array', items: { type: 'object', required: ['ref', 'status', 'note'], properties: {
+    previous: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['ref', 'status', 'note'], properties: {
       ref: { type: 'integer' },
       status: { type: 'string', enum: ['fixed', 'still_present', 'withdrawn'] },
       note: { type: 'string' } } } },
@@ -62,7 +62,7 @@ ${(pr.body || '(none)').slice(0, 6000)}
 ${previous ? '\n' + previous + '\n' : ''}
 ${STANDARDS}
 
-Submit the review with the submit_review tool.${truncated ? ' The diff was too large and was cut; say so in the summary.' : ''}
+Answer in the required JSON shape.${truncated ? ' The diff was too large and was cut; say so in the summary.' : ''}
 ${OUTPUT}
 
 <diff>
@@ -71,7 +71,7 @@ ${diff}
 }
 
 export const THREAD_SCHEMA = {
-  type: 'object', required: ['status', 'reply'],
+  type: 'object', additionalProperties: false, required: ['status', 'reply'],
   properties: {
     status: { type: 'string', enum: ['fixed', 'still_present', 'withdrawn', 'needs_info'] },
     reply: { type: 'string' },
@@ -103,7 +103,7 @@ You cannot open files: below are ${path} at the head (${head})${file == null ? '
 ${thread}
 
 ${THREAD_TASK}
-Submit with the submit_review tool.
+Answer in the required JSON shape.
 
 <file path="${path}">
 ${file ?? ''}

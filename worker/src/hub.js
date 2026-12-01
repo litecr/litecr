@@ -277,7 +277,7 @@ export class Hub extends DurableObject {
             const diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true })).slice(0, p.maxDiffBytes / 2);
             const file = await gh('GET', `/repos/${t.repo}/contents/${ctx.path.split('/').map(encodeURIComponent).join('/')}?ref=${ctx.pr.head.sha}`, { accept: 'application/vnd.github.raw', raw: true })
               .then(asText, () => null);
-            return reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined, model: p.model, schema: THREAD_SCHEMA,
+            return reviewWithModel({ env: this.env, model: p.model, schema: THREAD_SCHEMA,
               prompt: buildThreadDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr: ctx.pr, head: ctx.pr.head.sha, path: ctx.path, line: ctx.line,
                 thread: threadText(ctx), file: file == null ? null : file.slice(0, p.maxDiffBytes / 2), diff }) });
           } });
@@ -311,7 +311,7 @@ export class Hub extends DurableObject {
           }
           const prev = previousSection(previous, { head: pr.head.sha, sinceNote, rewritten,
             sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null });
-          const out = await reviewWithModel({ apiKey: this.env.ANTHROPIC_API_KEY, baseUrl: this.env.ANTHROPIC_BASE_URL || undefined,
+          const out = await reviewWithModel({ env: this.env,
             model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated, previous: prev, since }) });
           return { diff, ...out };
         } });

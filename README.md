@@ -54,13 +54,14 @@ Create a GitHub App (Settings → Developer settings → GitHub Apps):
 ### 2. Worker
 
 ```sh
+npm ci
 cd worker
 cp wrangler.example.jsonc wrangler.jsonc   # set the route, BOT_SLUG, GITHUB_APP_ID, PROVIDER
 npx wrangler deploy
 npx wrangler secret put GITHUB_WEBHOOK_SECRET
 npx wrangler secret put GITHUB_APP_PRIVATE_KEY < path/to/app.private-key.pem
 npx wrangler secret put RUNNER_TOKEN        # any long random string; runners use it too
-npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider
+npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider (or the key of the model you use)
 ```
 
 | Variable | Meaning |
@@ -69,6 +70,7 @@ npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider
 | `GITHUB_APP_ID` | the App's id |
 | `REVIEW_AUTHORS` | comma-separated logins whose PRs are reviewed automatically; empty = everyone |
 | `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
+| model keys | for the in-Worker provider, whose `model` is `<provider>:<model id>` (through the [Vercel AI SDK](https://ai-sdk.dev)): `anthropic:…` uses `ANTHROPIC_API_KEY`, `google:…` (Gemini) `GOOGLE_GENERATIVE_AI_API_KEY`, `openai:…` `OPENAI_API_KEY`, `compatible:…` any OpenAI-compatible endpoint (OpenRouter, Cloudflare AI Gateway, Ollama, …) with `MODEL_BASE_URL` and `MODEL_API_KEY` |
 | `ANTHROPIC_BASE_URL` | optional: an Anthropic-compatible endpoint for the in-Worker provider |
 | `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
 | `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, otherwise `APPROVE`, with any minor notes kept in the review; an approval also lifts an earlier request for changes). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
@@ -76,7 +78,7 @@ npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider
 `PROVIDER` examples:
 
 ```json
-{ "type": "worker", "model": "claude-sonnet-5-5", "maxConcurrency": 2, "maxDiffKB": 300 }
+{ "type": "worker", "model": "google:gemini-2.5-flash", "maxConcurrency": 2, "maxDiffKB": 300 }
 { "type": "self-hosted" }
 { "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2 }
 { "type": "cascade", "after": 180,

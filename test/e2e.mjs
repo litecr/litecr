@@ -239,7 +239,9 @@ try {
   await runner.stop(); runner = null;
   stopWorker();
   await until('port free', async () => { try { await fetch(BASE + '/'); return false; } catch { return true; } });
-  await startWorker(['ANTHROPIC_API_KEY=test-model-key', `ANTHROPIC_BASE_URL=${gh.api}`, 'CHECK=full']);
+  // the in-Worker provider with Gemini (through the AI SDK), CHECK=full
+  await startWorker(['GOOGLE_GENERATIVE_AI_API_KEY=test-model-key', `GOOGLE_BASE_URL=${gh.api}/v1beta`, 'CHECK=full',
+    `PROVIDER='{"type":"worker","model":"google:gemini-2.5-flash"}'`]);
   const head4 = newHead(4);
   await hook('pull_request', prEvent());
   await until('in-Worker review', () => reviews().at(-1).commit_id === head4);
@@ -248,11 +250,12 @@ try {
   assert.match(w.body, /⚠️ still present · #1/);
   assert.equal(w.event, 'REQUEST_CHANGES'); // CHECK=full: a still-present finding blocks
   { const c = await until('strict check', () => gh.s.checks.find(x => x.head_sha === head4 && x.status === 'completed')); assert.equal(c.conclusion, 'failure'); }
-  assert.match(w.body, /· worker · claude-sonnet-5-5./);
-  assert.match(gh.s.modelCalls[0].messages[0].content, /<since-last-review>/);
+  assert.match(w.body, /· worker · google:gemini-2.5-flash./);
+  assert.equal(gh.s.modelCalls.at(-1).api, 'google');
+  assert.match(gh.s.modelCalls[0].prompt, /<since-last-review>/);
   assert.deepEqual(w.comments.map(c => [c.path, c.line]), [['app.js', 1]]);
   assert.equal(gh.s.modelCalls.length, 1);
-  assert.match(gh.s.modelCalls[0].messages[0].content, /const a = 4;/);
+  assert.match(gh.s.modelCalls[0].prompt, /const a = 4;/);
   await until('task done', async () => (await status()).recent.find(t => t.head_sha === head4)?.state === 'done');
   log('ok  in-Worker (diff-only) review after a PROVIDER change');
 
@@ -264,7 +267,7 @@ try {
     assert.ok(rec.created >= 1);
     await until('thread answered in the Worker', () => root.replies.at(-1).login === `${BOT}[bot]`);
     assert.match(root.replies.at(-1).body, /Still present/);
-    assert.match(gh.s.threadModelCalls[0].messages[0].content, /<file path="app\.js">/);
+    assert.match(gh.s.threadModelCalls[0].prompt, /<file path="app\.js">/);
     assert.ok(!root.resolved);
     log('ok  thread follow-up by reconciliation, in the Worker');
   }
