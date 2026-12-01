@@ -80,3 +80,7 @@
 ## 顺序
 
 M1 → M2 → M3，各一个 PR，各自经 bot review、CI 通过、合并、部署并在线上验证后再开下一个。M2、M3 动 App 设置前先请你批准。
+
+## 后续：多模型（已完成，#11）
+
+in-Worker provider 通过 Vercel AI SDK 接任意模型：`anthropic:` / `google:`（含 Gemini 免费层）/ `openai:` / `compatible:`（任意 OpenAI 兼容接口，如 OpenRouter、Cloudflare AI Gateway）。没有对应 key 时该 provider 视为不可用，cascade 跳到下一级。线上实测：`google:gemini-flash-latest` 作为 self-hosted 之后的兜底。
