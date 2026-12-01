@@ -140,6 +140,22 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         const prompt = modelApi === 'google' ? body.contents.map(c => c.parts.map(x => x.text || '').join('')).join('')
           : body.messages.map(m => textOf(m.content)).join('\n');
         s.modelCalls.push({ api: modelApi, prompt, body });
+        // like OpenAI's strict structured outputs: every object closed and fully required
+        const rf = body.response_format?.json_schema;
+        if (rf?.strict) {
+          const bad = [];
+          const walk = (sc, at) => {
+            if (!sc || typeof sc !== 'object') return;
+            if (sc.type === 'object') {
+              if (sc.additionalProperties !== false) bad.push(at);
+              if (Object.keys(sc.properties || {}).some(k => !(sc.required || []).includes(k))) bad.push(at + ' required');
+            }
+            for (const [k, v] of Object.entries(sc.properties || {})) walk(v, at + '.' + k);
+            if (sc.items) walk(sc.items, at + '[]');
+          };
+          walk(rf.schema, 'root');
+          if (bad.length) return json(res, 400, { error: { message: 'Invalid schema for response_format: ' + bad.join(', ') } });
+        }
         if (!prompt.includes('<diff>')) return json(res, 400, { error: 'bad request' });
         let answer;
         if (prompt.includes('following up one of your review threads')) {

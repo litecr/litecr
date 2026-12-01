@@ -1,5 +1,5 @@
 // The in-Worker reviewer's model call, through the Vercel AI SDK: any supported provider, and the answer
-// always in the review's JSON shape (generateObject with the schema).
+// always in the review's JSON shape (generateText with an object output of the schema).
 //
 // A model is "<provider>:<model id>":
 //   anthropic:claude-sonnet-5-5      key ANTHROPIC_API_KEY         (ANTHROPIC_BASE_URL optional)
@@ -8,7 +8,7 @@
 //   compatible:<model id>            key MODEL_API_KEY, base URL MODEL_BASE_URL (any OpenAI-compatible
 //                                    endpoint: OpenRouter, Cloudflare AI Gateway, Ollama, vLLM, …)
 // A bare model id means anthropic (the earlier setting).
-import { generateObject, jsonSchema } from 'ai';
+import { generateText, Output, jsonSchema } from 'ai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
@@ -36,19 +36,20 @@ function languageModel(spec, env) {
   switch (provider) {
     case 'anthropic': return createAnthropic({ apiKey: env.ANTHROPIC_API_KEY, ...(env.ANTHROPIC_BASE_URL ? { baseURL: env.ANTHROPIC_BASE_URL.replace(/\/$/, '') + '/v1' } : {}) })(id);
     case 'google': return createGoogleGenerativeAI({ apiKey: env.GOOGLE_GENERATIVE_AI_API_KEY, ...(env.GOOGLE_BASE_URL ? { baseURL: env.GOOGLE_BASE_URL } : {}) })(id);
-    case 'openai': return createOpenAI({ apiKey: env.OPENAI_API_KEY, ...(env.OPENAI_BASE_URL ? { baseURL: env.OPENAI_BASE_URL } : {}) })(id);
+    // chat completions: the widest-supported OpenAI API (also what OPENAI_BASE_URL proxies speak)
+    case 'openai': return createOpenAI({ apiKey: env.OPENAI_API_KEY, ...(env.OPENAI_BASE_URL ? { baseURL: env.OPENAI_BASE_URL } : {}) }).chat(id);
     case 'compatible': return createOpenAICompatible({ name: 'compatible', apiKey: env.MODEL_API_KEY, baseURL: env.MODEL_BASE_URL, supportsStructuredOutputs: true })(id);
     default: throw new Error(`unknown model provider "${provider}" (use anthropic:, google:, openai: or compatible:)`);
   }
 }
 
 export async function reviewWithModel({ env, model, prompt, maxTokens = 8000, schema = RESULT_SCHEMA }) {
-  const { object } = await generateObject({
+  const { output } = await generateText({
     model: languageModel(model, env),
-    schema: jsonSchema(schema),
+    output: Output.object({ schema: jsonSchema(schema) }),
     prompt,
     maxOutputTokens: maxTokens,
     maxRetries: 2,
   });
-  return object;
+  return output;
 }

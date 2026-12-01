@@ -19,6 +19,7 @@ for (const [name, model, env] of [
   ['anthropic', 'anthropic:claude-sonnet-5-5', api => ({ ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: api })],
   ['google (Gemini)', 'google:gemini-2.5-flash', api => ({ GOOGLE_GENERATIVE_AI_API_KEY: 'test-model-key', GOOGLE_BASE_URL: api + '/v1beta' })],
   ['OpenAI-compatible', 'compatible:some/model', api => ({ MODEL_API_KEY: 'test-model-key', MODEL_BASE_URL: api })],
+  ['OpenAI (strict structured outputs)', 'openai:gpt-5', api => ({ OPENAI_API_KEY: 'test-model-key', OPENAI_BASE_URL: api })],
 ]) {
   test(`reviewWithModel through the AI SDK: ${name}`, async t => {
     const gh = await startFakeGitHub({ head: 'a'.repeat(40) });
