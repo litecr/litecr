@@ -62,7 +62,7 @@ ${(pr.body || '(none)').slice(0, 6000)}
 ${previous ? '\n' + previous + '\n' : ''}
 ${STANDARDS}
 
-Submit the review with the submit_review tool.${truncated ? ' The diff was too large and was cut; say so in the summary.' : ''}
+Answer in the required JSON shape.${truncated ? ' The diff was too large and was cut; say so in the summary.' : ''}
 ${OUTPUT}
 
 <diff>
@@ -103,7 +103,7 @@ You cannot open files: below are ${path} at the head (${head})${file == null ? '
 ${thread}
 
 ${THREAD_TASK}
-Submit with the submit_review tool.
+Answer in the required JSON shape.
 
 <file path="${path}">
 ${file ?? ''}

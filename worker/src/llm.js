@@ -1,22 +1,54 @@
-// The in-Worker reviewer's model call: Anthropic Messages API (or a compatible endpoint) with a forced
-// tool call, so the answer is always the review's JSON shape.
+// The in-Worker reviewer's model call, through the Vercel AI SDK: any supported provider, and the answer
+// always in the review's JSON shape (generateObject with the schema).
+//
+// A model is "<provider>:<model id>":
+//   anthropic:claude-sonnet-5-5      key ANTHROPIC_API_KEY         (ANTHROPIC_BASE_URL optional)
+//   google:gemini-2.5-flash          key GOOGLE_GENERATIVE_AI_API_KEY
+//   openai:gpt-5                     key OPENAI_API_KEY            (OPENAI_BASE_URL optional)
+//   compatible:<model id>            key MODEL_API_KEY, base URL MODEL_BASE_URL (any OpenAI-compatible
+//                                    endpoint: OpenRouter, Cloudflare AI Gateway, Ollama, vLLM, …)
+// A bare model id means anthropic (the earlier setting).
+import { generateObject, jsonSchema } from 'ai';
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { createOpenAI } from '@ai-sdk/openai';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { RESULT_SCHEMA } from '../../core/prompt.js';
 
-export async function reviewWithModel({ apiKey, baseUrl = 'https://api.anthropic.com', model, prompt, maxTokens = 8000, schema = RESULT_SCHEMA }) {
-  const r = await fetch(baseUrl.replace(/\/$/, '') + '/v1/messages', {
-    method: 'POST',
-    headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model, max_tokens: maxTokens,
-      tools: [{ name: 'submit_review', description: 'Submit the code review.', input_schema: schema }],
-      tool_choice: { type: 'tool', name: 'submit_review' },
-      messages: [{ role: 'user', content: prompt }],
-    }),
+export function parseModel(spec) {
+  const s = String(spec || '');
+  const i = s.indexOf(':');
+  return i > 0 ? { provider: s.slice(0, i).toLowerCase(), id: s.slice(i + 1) } : { provider: 'anthropic', id: s };
+}
+
+/** The env keys a model needs; the provider is unavailable without them. */
+export function modelKeys(spec, env) {
+  const { provider } = parseModel(spec);
+  if (provider === 'anthropic') return env.ANTHROPIC_API_KEY ? {} : null;
+  if (provider === 'google') return env.GOOGLE_GENERATIVE_AI_API_KEY ? {} : null;
+  if (provider === 'openai') return env.OPENAI_API_KEY ? {} : null;
+  if (provider === 'compatible') return env.MODEL_API_KEY && env.MODEL_BASE_URL ? {} : null;
+  return null;
+}
+
+function languageModel(spec, env) {
+  const { provider, id } = parseModel(spec);
+  switch (provider) {
+    case 'anthropic': return createAnthropic({ apiKey: env.ANTHROPIC_API_KEY, ...(env.ANTHROPIC_BASE_URL ? { baseURL: env.ANTHROPIC_BASE_URL.replace(/\/$/, '') + '/v1' } : {}) })(id);
+    case 'google': return createGoogleGenerativeAI({ apiKey: env.GOOGLE_GENERATIVE_AI_API_KEY, ...(env.GOOGLE_BASE_URL ? { baseURL: env.GOOGLE_BASE_URL } : {}) })(id);
+    case 'openai': return createOpenAI({ apiKey: env.OPENAI_API_KEY, ...(env.OPENAI_BASE_URL ? { baseURL: env.OPENAI_BASE_URL } : {}) })(id);
+    case 'compatible': return createOpenAICompatible({ name: 'compatible', apiKey: env.MODEL_API_KEY, baseURL: env.MODEL_BASE_URL, supportsStructuredOutputs: true })(id);
+    default: throw new Error(`unknown model provider "${provider}" (use anthropic:, google:, openai: or compatible:)`);
+  }
+}
+
+export async function reviewWithModel({ env, model, prompt, maxTokens = 8000, schema = RESULT_SCHEMA }) {
+  const { object } = await generateObject({
+    model: languageModel(model, env),
+    schema: jsonSchema(schema),
+    prompt,
+    maxOutputTokens: maxTokens,
+    maxRetries: 2,
   });
-  const text = await r.text();
-  if (!r.ok) throw new Error(`model API ${r.status}: ${text.slice(0, 300)}`);
-  const j = JSON.parse(text);
-  const call = (j.content || []).find(c => c.type === 'tool_use' && c.name === 'submit_review');
-  if (!call) throw new Error('model did not submit a review');
-  return call.input;
+  return object;
 }

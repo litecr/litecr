@@ -131,18 +131,39 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         Object.assign(c, body); c.history.push(body.status);
         return json(res, 200, { id: c.id });
       }
-      if (p === '/v1/messages' && req.method === 'POST') { // the model API, for the in-Worker reviewer
-        if (req.headers['x-api-key'] !== 'test-model-key') return json(res, 401, { error: 'bad key' });
-        s.modelCalls.push(body);
-        if (body.tool_choice?.name !== 'submit_review' || !body.messages[0].content.includes('<diff>')) return json(res, 400, { error: 'bad request' });
-        if (body.messages[0].content.includes('following up one of your review threads')) {
-          s.threadModelCalls = [...(s.threadModelCalls || []), body];
-          return json(res, 200, { content: [{ type: 'tool_use', name: 'submit_review', input: { status: 'still_present', reply: 'app.js:2 still adds 1.' } }] });
+      // Model APIs for the in-Worker reviewer (through the AI SDK): Anthropic, Gemini and OpenAI-compatible.
+      const modelApi = p === '/v1/messages' ? 'anthropic' : /^\/v1beta\/models\/[^/]+:generateContent$/.test(p) ? 'google' : p === '/chat/completions' ? 'compatible' : null;
+      if (modelApi && req.method === 'POST') {
+        const key = req.headers['x-api-key'] || req.headers['x-goog-api-key'] || String(req.headers.authorization || '').replace(/^Bearer /, '');
+        if (key !== 'test-model-key') return json(res, 401, { error: 'bad key' });
+        const textOf = c => (typeof c === 'string' ? c : Array.isArray(c) ? c.map(x => x.text || '').join('') : '');
+        const prompt = modelApi === 'google' ? body.contents.map(c => c.parts.map(x => x.text || '').join('')).join('')
+          : body.messages.map(m => textOf(m.content)).join('\n');
+        s.modelCalls.push({ api: modelApi, prompt, body });
+        if (!prompt.includes('<diff>')) return json(res, 400, { error: 'bad request' });
+        let answer;
+        if (prompt.includes('following up one of your review threads')) {
+          s.threadModelCalls = [...(s.threadModelCalls || []), { api: modelApi, prompt }];
+          answer = { status: 'still_present', reply: 'app.js:2 still adds 1.' };
+        } else {
+          const refs = [...prompt.matchAll(/^- Finding #(\d+) /gm)].map(m => Number(m[1]));
+          answer = { summary: 'Diff-only review.', comments: [{ path: 'app.js', line: 1, severity: 'note', body: '**[P3] magic number** x' }],
+            previous: refs.map(ref => ({ ref, status: 'still_present', note: 'unchanged' })), validation: 'Diff only.' };
         }
-        const refs = [...body.messages[0].content.matchAll(/^- Finding #(\d+) /gm)].map(m => Number(m[1]));
-        return json(res, 200, { content: [{ type: 'tool_use', name: 'submit_review', input: { summary: 'Diff-only review.',
-          comments: [{ path: 'app.js', line: 1, severity: 'note', body: '**[P3] magic number** x' }],
-          previous: refs.map(ref => ({ ref, status: 'still_present', note: 'unchanged' })), validation: 'Diff only.' } }] });
+        const usage = { input_tokens: 10, output_tokens: 10 };
+        if (modelApi === 'anthropic') {
+          // structured output through a forced tool (whatever its name), or plain JSON text
+          const tool = body.tools?.[0]?.name;
+          const content = tool ? [{ type: 'tool_use', id: 'toolu_1', name: tool, input: answer }] : [{ type: 'text', text: JSON.stringify(answer) }];
+          return json(res, 200, { id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content, stop_reason: tool ? 'tool_use' : 'end_turn', usage });
+        }
+        if (modelApi === 'google') {
+          return json(res, 200, { candidates: [{ content: { role: 'model', parts: [{ text: JSON.stringify(answer) }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 } });
+        }
+        return json(res, 200, { id: 'c1', object: 'chat.completion', created: 1, model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(answer) }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } });
       }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/)) && bare) {
         if (!String(req.headers.accept).includes('diff')) {

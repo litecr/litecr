@@ -1,3 +1,4 @@
+import { modelKeys } from './llm.js';
 // Review providers. Each one answers an offer of a pending task with
 //   'assigned'     it took the task (the hub has marked it assigned to this provider)
 //   'wait'         it could take it later (busy, briefly offline)
@@ -60,7 +61,7 @@ class GitHubActions {
 }
 
 // Reviews in the Worker itself from the diff alone (GitHub API + a model API call). Needs the
-// ANTHROPIC_API_KEY secret; without it, unavailable.
+// model API key (see worker/src/llm.js for providers and their keys); without it, unavailable.
 class InWorker {
   constructor(spec, hub, path) {
     this.hub = hub; this.path = path; this.kind = 'worker';
@@ -70,7 +71,7 @@ class InWorker {
     this.maxDiffBytes = Number(spec.maxDiffKB ?? 300) * 1024;
   }
   async offer(task) {
-    if (!this.hub.env.ANTHROPIC_API_KEY) return 'unavailable';
+    if (!modelKeys(this.model, this.hub.env)) return 'unavailable';
     if (this.hub.inflight(this.path) >= this.max) return 'wait';
     await this.hub.reviewInWorker(task, this.path, this);
     return 'assigned';
