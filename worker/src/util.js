@@ -48,3 +48,11 @@ export function graphqlAuthorAllowed(authors, login) {
   const l = String(login || '').toLowerCase();
   return authors.some(a => a.replace(/\[bot\]$/, '') === l);
 }
+
+// How long reconciliation waits before re-opening a finished task: done/skipped wait 6 h;
+// a failed task gets one quick reopen after 30 min, then backs off to 6 h and 24 h.
+const FAILED_REOPEN_S = [30 * 60, 6 * 3600, 24 * 3600];
+export function reopenWaitMs(state, reopens = 0) {
+  if (state !== 'failed') return 6 * 3600 * 1000;
+  return FAILED_REOPEN_S[Math.min(Math.max(0, reopens | 0), FAILED_REOPEN_S.length - 1)] * 1000;
+}

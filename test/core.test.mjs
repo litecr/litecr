@@ -558,6 +558,19 @@ test('checkLevel: one CHECK setting, older settings still understood', async () 
   assert.throws(() => checkLevel({ CHECK: 'loud' }), /CHECK must be one of/);
 });
 
+test('checkGitVersion rejects git older than 2.31 and accepts 2.31+', async () => {
+  const { checkGitVersion, parseGitVersion } = await import('../core/review.js');
+  assert.deepEqual(parseGitVersion('git version 2.47.1.windows.2'), [2, 47]);
+  assert.deepEqual(parseGitVersion('git version 2.39.5 (Apple Git-154)'), [2, 39]);
+  assert.equal(parseGitVersion('unknown'), null);
+  assert.throws(() => checkGitVersion('git version 2.25.1'), /git 2\.31 or newer is required.*found git 2\.25/);
+  assert.throws(() => checkGitVersion('git version 2.30.2'), /git 2\.31 or newer is required.*found git 2\.30/);
+  assert.throws(() => checkGitVersion('git version 1.9.1'), /git 2\.31 or newer is required.*found git 1\.9/);
+  assert.doesNotThrow(() => checkGitVersion('git version 2.31.0'));
+  assert.doesNotThrow(() => checkGitVersion('git version 2.47.1.windows.2'));
+  assert.doesNotThrow(() => checkGitVersion('git version 3.0.0'));
+});
+
 test('a verdict GitHub refuses is posted as a COMMENT with its inline comments kept', async t => {
   const { gh, run } = await setup(t);
   gh.s.refuseVerdicts = true;

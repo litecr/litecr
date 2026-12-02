@@ -26,9 +26,29 @@ export function runTask(task, { token, config, log = () => {}, attempt = '' }) {
   return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous) => review(task.repo, pr, previous, token, config, log) });
 }
 
+const MIN_GIT = [2, 31];
+let gitChecked = false;
+
+export function parseGitVersion(text) {
+  const m = String(text || '').match(/git version (\d+)\.(\d+)/i);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** GIT_CONFIG_* env vars require git >= 2.31; older git ignores them silently. */
+export function checkGitVersion(versionText) {
+  if (versionText === undefined && gitChecked) return;
+  const out = versionText !== undefined ? versionText : execFileSync('git', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const v = parseGitVersion(out);
+  if (v && (v[0] < MIN_GIT[0] || (v[0] === MIN_GIT[0] && v[1] < MIN_GIT[1]))) {
+    throw new Error(`git ${MIN_GIT.join('.')} or newer is required for authenticated git operations (found git ${v.join('.')})`);
+  }
+  if (versionText === undefined) gitChecked = true;
+}
+
 function git(cwd, args, token) {
   // The token goes in through the environment (GIT_CONFIG_*), never on the command line, so it cannot
   // show up in an error message (those reach logs, notifications and the Worker's task details).
+  if (token) checkGitVersion();
   const env = token ? { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader',
     GIT_CONFIG_VALUE_0: 'Authorization: Basic ' + Buffer.from('x-access-token:' + token).toString('base64') } : process.env;
   try {

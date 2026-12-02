@@ -99,7 +99,7 @@ docker run -d --restart unless-stopped \
   -e BOT_SLUG=my-review-bot -e ANTHROPIC_API_KEY=... pr-review-bot
 ```
 
-or, with Node 22+, git and Claude Code installed: `node cli.js runner` with the same environment.
+or, with Node 22+, git 2.31+ and Claude Code installed: `node cli.js runner` with the same environment.
 
 | Variable | Meaning |
 |---|---|

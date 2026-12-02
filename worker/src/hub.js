@@ -3,7 +3,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { GitHubApp } from './github.js';
 import { buildProvider } from './providers.js';
-import { safeEqual, settings, graphqlAuthorAllowed } from './util.js';
+import { safeEqual, settings, graphqlAuthorAllowed, reopenWaitMs } from './util.js';
 import { reviewWithModel } from './llm.js';
 import { github } from '../../core/github.js';
 import { runReviewTask } from '../../core/task.js';
@@ -37,7 +37,7 @@ export class Hub extends DurableObject {
     this.sql.exec('CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state)');
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN pending_since INTEGER'); } catch {} // since it last became pending
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN again INTEGER NOT NULL DEFAULT 0'); } catch {} // run once more when it ends
-    for (const col of ['check_id INTEGER', 'check_state TEXT', 'verdict TEXT', 'review_url TEXT', 'requester TEXT', 'retry_at INTEGER']) {
+    for (const col of ['check_id INTEGER', 'check_state TEXT', 'verdict TEXT', 'review_url TEXT', 'requester TEXT', 'retry_at INTEGER', 'reopens INTEGER NOT NULL DEFAULT 0']) {
       try { this.sql.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch {} // the task's Check Run, and what it reports
     }
     this.checkChains = new Map();
@@ -118,12 +118,14 @@ export class Hub extends DurableObject {
     }
     if (trigger === 'thread' && commentId && commentId !== old.comment_id) force = true; // a new reply, not a repeat
     // Finished before. A webhook (reopened, redelivered) re-opens it; the reviewer checks GitHub and skips
-    // what is already reviewed. The reconciliation leaves recently finished tasks alone.
-    if (!force && now - old.updated_at < (old.state === 'failed' ? 30 * 60 : 6 * 3600) * 1000) return null;
-    this.sql.exec(`UPDATE tasks SET state = 'pending', attempts = 0, sched = '{}', provider = NULL, runner = NULL, assigned_at = NULL,
+    // what is already reviewed. The reconciliation leaves recently finished tasks alone (and backs off
+    // repeated reopens of a failing task so a lasting error does not spin forever).
+    if (!force && now - old.updated_at < reopenWaitMs(old.state, old.reopens)) return null;
+    const reopens = !force && old.state === 'failed' ? (old.reopens || 0) + 1 : 0;
+    this.sql.exec(`UPDATE tasks SET state = 'pending', attempts = 0, reopens = ?, sched = '{}', provider = NULL, runner = NULL, assigned_at = NULL,
       claimed_at = NULL, orphan_at = NULL, detail = NULL, retry_at = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id),
       comment_id = COALESCE(?, comment_id), again = 0, requester = COALESCE(?, requester), updated_at = ? WHERE id = ?`,
-      now, source, installationId || null, commentId || null, requester || null, now, old.id);
+      reopens, now, source, installationId || null, commentId || null, requester || null, now, old.id);
     // A re-run asked for again, or a task that ended without a review (skipped, failed) and now runs
     // again, gets a Check of its own; a reviewed task keeps its completed Check, so a redelivered event
     // cannot turn a finished verdict back into "queued".
@@ -411,7 +413,7 @@ export class Hub extends DurableObject {
     const attempts = t.attempts + 1;
     if (attempts >= MAX_ATTEMPTS) {
       this.save(t, { state: 'failed', attempts, detail: reason.slice(0, 300) });
-      this.notify(`review of ${t.repo}#${t.pr} failed ${attempts} times, giving up: ${reason}`);
+      this.notify(`review of ${t.repo}#${t.pr} failed ${attempts} times, giving up: ${reason}`, `fail:${t.key}`);
       return;
     }
     this.provider.fail(t, t.provider || '');
@@ -450,6 +452,7 @@ export class Hub extends DurableObject {
     if (now - last > 24 * 3600 * 1000) {
       this.sql.exec(`DELETE FROM tasks WHERE state IN ('done', 'skipped', 'failed') AND updated_at < ?`, now - KEEP_MS);
       this.sql.exec('DELETE FROM deliveries WHERE at < ?', now - 3 * 24 * 3600 * 1000);
+      this.sql.exec(`DELETE FROM kv WHERE k LIKE 'notified:%' AND CAST(v AS INTEGER) < ?`, now - 2 * 3600 * 1000);
       this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('cleaned', ?)`, String(now));
     }
     await this.dispatch();
