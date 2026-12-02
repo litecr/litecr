@@ -26,9 +26,39 @@ export function runTask(task, { token, config, log = () => {}, attempt = '' }) {
   return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous) => review(task.repo, pr, previous, token, config, log) });
 }
 
+const MIN_GIT = [2, 31];
+let gitChecked = false;
+
+export function parseGitVersion(text) {
+  const m = String(text || '').match(/git version (\d+)\.(\d+)/i);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** GIT_CONFIG_* env vars require git >= 2.31; older git ignores them silently. */
+export function checkGitVersion(versionText) {
+  if (versionText === undefined && gitChecked) return;
+  const out = versionText !== undefined ? versionText : execFileSync('git', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const v = parseGitVersion(out);
+  if (v && (v[0] < MIN_GIT[0] || (v[0] === MIN_GIT[0] && v[1] < MIN_GIT[1]))) {
+    throw new Error(`git ${MIN_GIT.join('.')} or newer is required for authenticated git operations (found git ${v.join('.')})`);
+  }
+  if (versionText === undefined) gitChecked = true;
+}
+
 function git(cwd, args, token) {
-  const auth = token ? ['-c', 'http.extraHeader=Authorization: Basic ' + Buffer.from('x-access-token:' + token).toString('base64')] : [];
-  return execFileSync('git', [...auth, ...args], { cwd, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  // The token goes in through the environment (GIT_CONFIG_*), never on the command line, so it cannot
+  // show up in an error message (those reach logs, notifications and the Worker's task details).
+  if (token) checkGitVersion();
+  const env = token ? { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader',
+    GIT_CONFIG_VALUE_0: 'Authorization: Basic ' + Buffer.from('x-access-token:' + token).toString('base64') } : process.env;
+  try {
+    return execFileSync('git', args, { cwd, env, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    const scrub = s => String(s || '').replace(/(Authorization: )?(Basic|Bearer) [A-Za-z0-9+/=._-]+/g, '<redacted>').replace(/gh[sopu]_[A-Za-z0-9_.-]+/g, '<redacted>');
+    const err = new Error(scrub(`git ${args.slice(0, 2).join(' ')} failed: ${e.stderr || e.message}`).trim());
+    err.status = e.status; err.stderr = scrub(e.stderr);
+    throw err;
+  }
 }
 
 /** A throwaway worktree of the PR head with the diff and commit list under .pr-review/; fn({run, base, head, diff}). */
@@ -42,9 +72,17 @@ async function withCheckout(repo, pr, token, config, log, fn) {
     // so nothing may need fetching from the remote after this.
     git(config.workDir, ['clone', '--bare', `${config.gitBase}/${repo}.git`, cache], token);
   }
-  git(cache, ['fetch', '--no-tags', '--force', 'origin',
-    `+refs/pull/${pr.number}/head:refs/review/pr-${pr.number}`,
-    `+refs/heads/${pr.base.ref}:refs/review/base-${pr.number}`], token);
+  try {
+    git(cache, ['fetch', '--no-tags', '--force', 'origin',
+      `+refs/pull/${pr.number}/head:refs/review/pr-${pr.number}`,
+      `+refs/heads/${pr.base.ref}:refs/review/base-${pr.number}`], token);
+  } catch (e) {
+    // Right after a pull request is opened GitHub may not have created refs/pull/N/head yet: fetch the
+    // head commit by its sha instead (GitHub serves reachable commits by sha).
+    if (!/couldn't find remote ref refs\/pull\//.test(String(e.stderr || e.message))) throw e;
+    git(cache, ['fetch', '--no-tags', '--force', 'origin', pr.head.sha, `+refs/heads/${pr.base.ref}:refs/review/base-${pr.number}`], token);
+    git(cache, ['update-ref', `refs/review/pr-${pr.number}`, pr.head.sha]);
+  }
   const head = pr.head.sha;
   const base = git(cache, ['merge-base', `refs/review/base-${pr.number}`, head]).trim();
   const run = path.join(runs, `${repo.replace('/', '__')}-${pr.number}-${head.slice(0, 7)}-${Date.now()}`);

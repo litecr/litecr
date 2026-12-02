@@ -3,7 +3,7 @@
 //   runner            self-hosted provider: connect to the Worker and review the tasks it pushes
 //   run-task <id>     one task (the GitHub Actions provider): claim it from the Worker, review, report
 import { loadConfig } from './core/config.js';
-import { runTask } from './core/review.js';
+import { runTask, checkGitVersion } from './core/review.js';
 import { startSelfHosted } from './runner/self-hosted.js';
 import { makeNotify } from './runner/notify.js';
 
@@ -17,10 +17,12 @@ const workerUrl = need('WORKER_URL').replace(/\/$/, '');
 const runnerToken = need('RUNNER_TOKEN');
 
 if (cmd === 'runner') {
+  checkGitVersion();
   const r = startSelfHosted({ workerUrl, runnerToken, config, notify, log,
     capacity: Number(process.env.RUNNER_CAPACITY || 1), name: process.env.RUNNER_NAME || '' });
   for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { log('stopping'); await r.stop(); process.exit(0); });
 } else if (cmd === 'run-task' && arg) {
+  checkGitVersion();
   const call = async (path, body) => {
     const res = await fetch(workerUrl + path, { method: 'POST', headers: { authorization: 'Bearer ' + runnerToken, 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
     const text = await res.text();

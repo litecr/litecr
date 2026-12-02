@@ -558,6 +558,19 @@ test('checkLevel: one CHECK setting, older settings still understood', async () 
   assert.throws(() => checkLevel({ CHECK: 'loud' }), /CHECK must be one of/);
 });
 
+test('checkGitVersion rejects git older than 2.31 and accepts 2.31+', async () => {
+  const { checkGitVersion, parseGitVersion } = await import('../core/review.js');
+  assert.deepEqual(parseGitVersion('git version 2.47.1.windows.2'), [2, 47]);
+  assert.deepEqual(parseGitVersion('git version 2.39.5 (Apple Git-154)'), [2, 39]);
+  assert.equal(parseGitVersion('unknown'), null);
+  assert.throws(() => checkGitVersion('git version 2.25.1'), /git 2\.31 or newer is required.*found git 2\.25/);
+  assert.throws(() => checkGitVersion('git version 2.30.2'), /git 2\.31 or newer is required.*found git 2\.30/);
+  assert.throws(() => checkGitVersion('git version 1.9.1'), /git 2\.31 or newer is required.*found git 1\.9/);
+  assert.doesNotThrow(() => checkGitVersion('git version 2.31.0'));
+  assert.doesNotThrow(() => checkGitVersion('git version 2.47.1.windows.2'));
+  assert.doesNotThrow(() => checkGitVersion('git version 3.0.0'));
+});
+
 test('a verdict GitHub refuses is posted as a COMMENT with its inline comments kept', async t => {
   const { gh, run } = await setup(t);
   gh.s.refuseVerdicts = true;
@@ -565,4 +578,22 @@ test('a verdict GitHub refuses is posted as a COMMENT with its inline comments k
   const [rev] = gh.s.reviews['acme/app#1'];
   assert.equal(rev.event, 'COMMENT');
   assert.deepEqual(rev.comments.map(c => [c.path, c.line]), [['app.js', 2]]);
+});
+
+test('a pull request whose refs/pull/N/head does not exist yet is reviewed from its head commit', async t => {
+  const { gh, git, run } = await setup(t);
+  execFileSync('git', ['update-ref', '-d', 'refs/pull/1/head'], { cwd: git.bare });
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'auto' })).status, 'done');
+  assert.equal(gh.s.reviews['acme/app#1'][0].commit_id, git.head);
+});
+
+test('a failing git command never shows the token', async t => {
+  const { gh, git } = await setup(t);
+  const config = loadConfig({ BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase + '/nope', WORK_DIR: path.join(git.root, 'wd2'),
+    CLAUDE_BIN: path.join(here, 'fake-claude.mjs') });
+  const token = 'ghs_supersecret123';
+  const err = await runTask({ repo: 'acme/app', pr: 1, trigger: 'auto' }, { token, config }).then(() => null, e => e);
+  assert.ok(err, 'expected a failure');
+  assert.ok(!String(err.message).includes(token) && !String(err.message).includes(Buffer.from('x-access-token:' + token).toString('base64')), err.message);
+  assert.match(err.message, /^git clone/);
 });

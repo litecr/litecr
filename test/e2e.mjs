@@ -228,7 +228,7 @@ try {
   await until('runner back', async () => (await status()).runners.length === 1);
   process.env.FAKE_CLAUDE_FAIL = '1';
   await hook('pull_request', prEvent());
-  const d3 = await until('retry dispatched to Actions after the runner failed', () => gh.s.dispatches[3], 40000);
+  const d3 = await until('retry dispatched to Actions after the runner failed', () => gh.s.dispatches[3], 90000); // the retry waits 30 s first
   delete process.env.FAKE_CLAUDE_FAIL;
   assert.ok(notes.some(n => /failed/.test(n)), 'runner failure notified');
   assert.equal((await runTaskCli(d3.inputs.task_id)).code, 0);

@@ -64,3 +64,13 @@ test('graphqlAuthorAllowed strips only a literal [bot] suffix', async () => {
   assert.equal(graphqlAuthorAllowed(['dependabot[bot]'], 'dependabot'), true);
   assert.equal(graphqlAuthorAllowed(['alice'], 'Copilot'), false);
 });
+
+test('reopenWaitMs gives failed tasks one 30-min reopen then backs off to 6 h and 24 h', async () => {
+  const { reopenWaitMs } = await import('../worker/src/util.js');
+  assert.equal(reopenWaitMs('done', 0), 6 * 3600 * 1000);
+  assert.equal(reopenWaitMs('skipped', 0), 6 * 3600 * 1000);
+  assert.equal(reopenWaitMs('failed', 0), 30 * 60 * 1000);
+  assert.equal(reopenWaitMs('failed', 1), 6 * 3600 * 1000);
+  assert.equal(reopenWaitMs('failed', 2), 24 * 3600 * 1000);
+  assert.equal(reopenWaitMs('failed', 10), 24 * 3600 * 1000);
+});
