@@ -37,7 +37,7 @@ export class Hub extends DurableObject {
     this.sql.exec('CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state)');
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN pending_since INTEGER'); } catch {} // since it last became pending
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN again INTEGER NOT NULL DEFAULT 0'); } catch {} // run once more when it ends
-    for (const col of ['check_id INTEGER', 'check_state TEXT', 'verdict TEXT', 'review_url TEXT', 'requester TEXT']) {
+    for (const col of ['check_id INTEGER', 'check_state TEXT', 'verdict TEXT', 'review_url TEXT', 'requester TEXT', 'retry_at INTEGER']) {
       try { this.sql.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch {} // the task's Check Run, and what it reports
     }
     this.checkChains = new Map();
@@ -119,9 +119,9 @@ export class Hub extends DurableObject {
     if (trigger === 'thread' && commentId && commentId !== old.comment_id) force = true; // a new reply, not a repeat
     // Finished before. A webhook (reopened, redelivered) re-opens it; the reviewer checks GitHub and skips
     // what is already reviewed. The reconciliation leaves recently finished tasks alone.
-    if (!force && now - old.updated_at < 6 * 3600 * 1000) return null;
+    if (!force && now - old.updated_at < (old.state === 'failed' ? 30 * 60 : 6 * 3600) * 1000) return null;
     this.sql.exec(`UPDATE tasks SET state = 'pending', attempts = 0, sched = '{}', provider = NULL, runner = NULL, assigned_at = NULL,
-      claimed_at = NULL, orphan_at = NULL, detail = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id),
+      claimed_at = NULL, orphan_at = NULL, detail = NULL, retry_at = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id),
       comment_id = COALESCE(?, comment_id), again = 0, requester = COALESCE(?, requester), updated_at = ? WHERE id = ?`,
       now, source, installationId || null, commentId || null, requester || null, now, old.id);
     // A re-run asked for again, or a task that ended without a review (skipped, failed) and now runs
@@ -161,7 +161,7 @@ export class Hub extends DurableObject {
     try {
       do {
         this.redispatch = false;
-        const pending = this.sql.exec(`SELECT * FROM tasks WHERE state = 'pending' ORDER BY id LIMIT 50`).toArray().map(r => this.load(r));
+        const pending = this.sql.exec(`SELECT * FROM tasks WHERE state = 'pending' AND (retry_at IS NULL OR retry_at <= ?) ORDER BY id LIMIT 50`, Date.now()).toArray().map(r => this.load(r));
         for (const t of pending) {
           try {
             const r = await this.provider.offer(t);
@@ -415,7 +415,10 @@ export class Hub extends DurableObject {
       return;
     }
     this.provider.fail(t, t.provider || '');
-    this.save(t, { state: 'pending', attempts, provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null, detail: reason.slice(0, 300) });
+    // Wait before the retry (30 s, then 2 min): a cause like a missing ref or a busy model often passes.
+    const retryAt = Date.now() + (attempts === 1 ? 30 : 120) * 1000;
+    this.save(t, { state: 'pending', attempts, provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null,
+      retry_at: retryAt, detail: reason.slice(0, 300) });
   }
 
   // ---------- timers ----------

@@ -566,3 +566,21 @@ test('a verdict GitHub refuses is posted as a COMMENT with its inline comments k
   assert.equal(rev.event, 'COMMENT');
   assert.deepEqual(rev.comments.map(c => [c.path, c.line]), [['app.js', 2]]);
 });
+
+test('a pull request whose refs/pull/N/head does not exist yet is reviewed from its head commit', async t => {
+  const { gh, git, run } = await setup(t);
+  execFileSync('git', ['update-ref', '-d', 'refs/pull/1/head'], { cwd: git.bare });
+  assert.equal((await run({ repo: 'acme/app', pr: 1, trigger: 'auto' })).status, 'done');
+  assert.equal(gh.s.reviews['acme/app#1'][0].commit_id, git.head);
+});
+
+test('a failing git command never shows the token', async t => {
+  const { gh, git } = await setup(t);
+  const config = loadConfig({ BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase + '/nope', WORK_DIR: path.join(git.root, 'wd2'),
+    CLAUDE_BIN: path.join(here, 'fake-claude.mjs') });
+  const token = 'ghs_supersecret123';
+  const err = await runTask({ repo: 'acme/app', pr: 1, trigger: 'auto' }, { token, config }).then(() => null, e => e);
+  assert.ok(err, 'expected a failure');
+  assert.ok(!String(err.message).includes(token) && !String(err.message).includes(Buffer.from('x-access-token:' + token).toString('base64')), err.message);
+  assert.match(err.message, /^git clone/);
+});
