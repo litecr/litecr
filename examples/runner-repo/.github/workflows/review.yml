@@ -11,7 +11,7 @@ on:
         required: true
 jobs:
   review:
-    uses: stkevintan/pr-review-bot/.github/workflows/review.yml@main
+    uses: litecr/litecr/.github/workflows/review.yml@main
     with:
       task_id: ${{ inputs.task_id }}
       worker_url: ${{ vars.WORKER_URL }}
