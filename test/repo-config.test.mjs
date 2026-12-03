@@ -25,6 +25,7 @@ test('parseRepoConfig handles empty, valid, normalized, and invalid YAML', () =>
       auto_review: { enabled: true, base_branches: [], ignore_labels: [], labels: [] },
       path_filters: [],
       path_instructions: [],
+      verify: null,
     });
   }
 
@@ -52,6 +53,7 @@ path_instructions:
     instructions: "Ensure backwards-compatible schema changes."
   - path: ""
     instructions: "ignored empty path"
+verify: blocking
 `);
   assert.equal(cfg.auto_review.enabled, false);
   assert.deepEqual(cfg.auto_review.base_branches, ['main', 'release/*']);
@@ -62,6 +64,10 @@ path_instructions:
     { path: ['src/auth/**'], instructions: 'Check authz on every endpoint.' },
     { path: ['migrations/**', 'db/*.sql'], instructions: 'Ensure backwards-compatible schema changes.' },
   ]);
+  assert.equal(cfg.verify, 'blocking');
+  assert.equal(parseRepoConfig('verify: true').verify, 'all');
+  assert.equal(parseRepoConfig('verify: false').verify, 'off');
+  assert.equal(parseRepoConfig('verify: bogus').verify, null);
 
   assert.throws(() => parseRepoConfig('- not-a-mapping'), /mapping/);
   assert.throws(() => parseRepoConfig('auto_review: [unclosed'), /YAML|unexpected|end/i);

@@ -14,6 +14,20 @@ process.stdin.on('end', () => {
   if (!/^Bash,/.test(args[args.indexOf('--disallowedTools') + 1]) || !fs.readFileSync('.pr-review/changes.diff', 'utf8').includes('+++ b/app.js')) { console.error('no diff file or Bash allowed'); process.exit(7); }
   if (process.env.RUNNER_TOKEN || process.env.NOTIFY_WEBHOOK) { console.error('runner secrets leaked into the reviewer'); process.exit(6); }
   if (prompt.includes('.pr-review/since-last.diff') && !fs.existsSync('.pr-review/since-last.diff')) { console.error('since-last diff promised but missing'); process.exit(8); }
+  if (prompt.includes('verifying candidate findings')) {
+    if (process.env.FAKE_VERIFY_MODEL_LOG) {
+      const mIdx = args.indexOf('--model');
+      fs.appendFileSync(process.env.FAKE_VERIFY_MODEL_LOG, (mIdx >= 0 ? args[mIdx + 1] : '(default)') + '\n');
+    }
+    if (process.env.FAKE_VERIFY_FAIL === '1') { console.error('verifier unavailable'); process.exit(3); }
+    const ids = [...prompt.matchAll(/^### Candidate #(\d+)$/gm)].map(m => Number(m[1]));
+    const verified = process.env.FAKE_VERIFY ? JSON.parse(process.env.FAKE_VERIFY) : {
+      decisions: ids.map(id => ({ id, verdict: 'keep', drop_suggestion: false, reason: 'confirmed against app.js' })),
+      validation: 'Checked candidate files in checkout. No code was run.',
+    };
+    process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: verified }));
+    return;
+  }
   if (prompt.includes('following up one of your review threads')) {
     if (!/LATEST REPLY by/.test(prompt)) { console.error('no latest reply in the thread prompt'); process.exit(9); }
     const status = process.env.FAKE_THREAD_STATUS || 'fixed';
@@ -27,5 +41,7 @@ process.stdin.on('end', () => {
     previous: refs.map(ref => ({ ref, status: 'fixed', note: 'the line changed' })),
     validation: 'Read app.js and the diff.',
   };
-  process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: review }));
+  const delayMs = Number(process.env.FAKE_FIRST_PASS_DELAY_MS) || 0;
+  const finish = () => process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: review }));
+  if (delayMs > 0) setTimeout(finish, delayMs); else finish();
 });

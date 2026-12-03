@@ -9,6 +9,8 @@ on:
       bot_slug: { required: true, type: string }
       review_authors: { required: false, type: string, default: '' }
       review_model: { required: false, type: string, default: '' }
+      review_verify: { required: false, type: string, default: '' }
+      review_verify_model: { required: false, type: string, default: '' }
       bot_repo: { required: false, type: string, default: stkevintan/pr-review-bot }
       bot_ref: { required: false, type: string, default: main }
     secrets:
@@ -41,6 +43,8 @@ jobs:
           BOT_SLUG: ${{ inputs.bot_slug }}
           REVIEW_AUTHORS: ${{ inputs.review_authors }}
           REVIEW_MODEL: ${{ inputs.review_model }}
+          REVIEW_VERIFY: ${{ inputs.review_verify }}
+          REVIEW_VERIFY_MODEL: ${{ inputs.review_verify_model }}
           RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}

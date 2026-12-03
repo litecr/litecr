@@ -4,12 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { github } from './github.js';
-import { buildPrompt, buildThreadPrompt, RESULT_SCHEMA, THREAD_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.js';
-import { runReviewTask, runControlTask, parseResult } from './task.js';
+import { buildPrompt, buildThreadPrompt, buildVerifyPrompt, RESULT_SCHEMA, THREAD_SCHEMA, VERIFY_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.js';
+import { runReviewTask, runControlTask, parseResult, previousStatus } from './task.js';
 import { runThreadTask, threadText } from './thread.js';
 import { previousSection, BASE_MERGED_NOTE } from './history.js';
 import { formatLinkedIssues } from './issues.js';
 import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.js';
+import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.js';
 
 export { diffLines, diffHunks, formatSuggestion, formatAgentPrompt, parseResult, reviewBody } from './task.js';
 
@@ -105,6 +106,7 @@ async function withCheckout(repo, pr, token, config, log, fn) {
 }
 
 function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log) {
+  const startedAt = Date.now();
   return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }) => {
     const filtered = filterDiff(diff, repoConfig?.path_filters);
     if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
@@ -137,28 +139,63 @@ function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log
       }
     }
     const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
+    const linkedIssuesText = formatLinkedIssues(linkedIssues, repo);
     const prompt = buildPrompt({
       bot: config.bot, repo, pr, base, head,
       previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }),
-      pathInstructions, linkedIssues: formatLinkedIssues(linkedIssues, repo), excludedFiles: filtered.excludedFiles.length,
+      pathInstructions, linkedIssues: linkedIssuesText, excludedFiles: filtered.excludedFiles.length,
     });
     const parsed = parseResult(await runClaude(run, prompt, config));
-    return { diff: filtered.diff, ...parsed };
+    const verifyMode = resolveVerifyMode(config, repoConfig);
+    const candidates = selectVerifyCandidates(parsed.comments, verifyMode);
+    if (!candidates.length) return { diff: filtered.diff, ...parsed };
+
+    const verifyTimeoutMs = computeVerifyBudgetMs(config, Date.now() - startedAt);
+    if (!verifyTimeoutMs) {
+      log(`verifier (${verifyMode}): skipped, insufficient remaining timeout budget`);
+      return { diff: filtered.diff, ...parsed };
+    }
+
+    try {
+      const verifyPrompt = buildVerifyPrompt({
+        bot: config.bot, repo, pr, base, head,
+        candidatesText: formatVerifyCandidates(candidates),
+        pathInstructions, linkedIssues: linkedIssuesText,
+      });
+      const rawVerify = await runClaude(run, verifyPrompt, config, VERIFY_SCHEMA, {
+        model: config.verifyModel || config.model,
+        timeoutMs: verifyTimeoutMs,
+      });
+      const verifyParsed = validateVerifyResult(parseResult(rawVerify));
+      const prevStatuses = previousStatus(previous, parsed.previous);
+      const hasOpenPrevious = prevStatuses.some(p => p.status === 'still_present' || p.status === 'unchecked')
+        || (previous?.overflow?.length || 0) > 0
+        || (previous?.unlistedOpen || 0) > 0;
+      const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates, { hasOpenPrevious });
+      log(
+        `verifier (${verifyMode}): checked ${stats.checked}, kept ${stats.kept}, downgraded ${stats.downgraded}, dropped ${stats.dropped}`
+        + (stats.strippedSuggestions ? `, stripped ${stats.strippedSuggestions} suggestion(s)` : ''),
+      );
+      return { diff: filtered.diff, ...verified };
+    } catch (e) {
+      log('verifier failed, keeping initial findings:', e.message);
+      return { diff: filtered.diff, ...parsed };
+    }
   });
 }
 
-function runClaude(cwd, prompt, config, schema = RESULT_SCHEMA) {
+function runClaude(cwd, prompt, config, schema = RESULT_SCHEMA, { model = config.model, timeoutMs = config.timeoutMs } = {}) {
   return new Promise((resolve, reject) => {
     const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(schema),
       '--allowedTools', ALLOWED_TOOLS, '--disallowedTools', DISALLOWED_TOOLS];
-    if (config.model) args.push('--model', config.model);
+    if (model) args.push('--model', model);
     const env = reviewerEnv(process.env, config.reviewerEnv);
     // A .js/.mjs reviewer (a stand-in, in tests) runs under this Node; a .cmd shim needs a shell.
     const js = /\.m?js$/i.test(config.claudeBin);
     const p = spawn(js ? process.execPath : config.claudeBin, js ? [config.claudeBin, ...args] : args,
       { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: /\.(cmd|bat)$/i.test(config.claudeBin) });
     let out = '', err = '';
-    const t = setTimeout(() => { p.kill(); reject(new Error('reviewer timed out')); }, config.timeoutMs);
+    const t = setTimeout(() => { p.kill(); reject(new Error('reviewer timed out')); }, timeoutMs);
     p.stdout.on('data', d => out += d); p.stderr.on('data', d => err += d);
     p.on('error', e => { clearTimeout(t); reject(e); });
     p.on('exit', code => {
