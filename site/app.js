@@ -375,9 +375,21 @@ function renderDiagramPreview(theme) {
 }
 
 function renderDeploySnippets() {
+  const isWorkerOnly = currentProvider === 'worker';
   const checkFull = document.getElementById('opt-check').checked;
-  const verifyOn = document.getElementById('opt-verify').checked;
-  const diagramOn = document.getElementById('opt-diagram').checked;
+  const verifyInput = document.getElementById('opt-verify');
+  const diagramInput = document.getElementById('opt-diagram');
+  verifyInput.disabled = isWorkerOnly;
+  diagramInput.disabled = isWorkerOnly;
+  document.getElementById('row-verify')?.classList.toggle('disabled', isWorkerOnly);
+  document.getElementById('row-diagram')?.classList.toggle('disabled', isWorkerOnly);
+  document.querySelectorAll('[data-runner-only-note]').forEach(el => {
+    el.hidden = !isWorkerOnly;
+    el.textContent = currentLang === 'zh' ? '（仅 Runner 支持）' : '(runner only)';
+  });
+
+  const verifyOn = verifyInput.checked && !isWorkerOnly;
+  const diagramOn = diagramInput.checked && !isWorkerOnly;
 
   let providerJson;
   if (currentProvider === 'cascade') {
@@ -462,7 +474,7 @@ function renderDeploySnippets() {
     '    instructions: "Verify authorization and tenant isolation on every route."',
     '',
     `verify: ${verifyOn ? 'true' : 'false'}`,
-    `diagram: ${diagramOn && currentProvider !== 'worker' ? 'auto' : 'off'}`,
+    `diagram: ${diagramOn ? 'auto' : 'off'}`,
   ].join('\n');
   document.getElementById('code-repocfg').textContent = repoCfg;
 }

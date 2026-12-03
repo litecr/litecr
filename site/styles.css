@@ -1130,6 +1130,23 @@ code, pre, .mono {
   cursor: pointer;
 }
 
+.toggle-row.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.toggle-row.disabled input {
+  cursor: not-allowed;
+}
+
+.toggle-note {
+  display: inline-block;
+  margin-left: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--amber);
+}
+
 .code-stack {
   display: grid;
   gap: 14px;
