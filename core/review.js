@@ -14,6 +14,7 @@ import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, vali
 import { resolveDiagramMode, utf8Bytes } from './diagram-shared.js';
 import {
   MAX_DIAGRAM_REPAIR_ATTEMPTS,
+  stageArchifySchemas,
   preflightDiagram,
   computeDiagramBudgetMs,
   DIAGRAM_SCHEMA,
@@ -213,6 +214,7 @@ function review(task, pr, previous, repoConfig, linkedIssues, token, config, log
           log(`diagram (${diagramMode}): skipped, insufficient remaining timeout budget`);
         } else {
           try {
+            stageArchifySchemas(run);
             const diagramModel = config.diagramModel || config.model;
             let diagramPrompt = buildDiagramPrompt({
               bot: config.bot, repo, pr, base, head,

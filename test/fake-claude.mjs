@@ -15,6 +15,14 @@ process.stdin.on('end', () => {
   if (process.env.RUNNER_TOKEN || process.env.NOTIFY_WEBHOOK) { console.error('runner secrets leaked into the reviewer'); process.exit(6); }
   if (prompt.includes('.pr-review/since-last.diff') && !fs.existsSync('.pr-review/since-last.diff')) { console.error('since-last diff promised but missing'); process.exit(8); }
   if (prompt.includes('visual architecture diagram')) {
+    if (!prompt.includes('.pr-review/archify-schemas') || prompt.includes('node_modules')) {
+      console.error('diagram prompt must reference relative .pr-review/archify-schemas path');
+      process.exit(9);
+    }
+    if (!fs.existsSync('.pr-review/archify-schemas/erd.schema.json') || !fs.existsSync('.pr-review/archify-schemas/pr-pack.schema.json')) {
+      console.error('archify schemas not staged under .pr-review/archify-schemas');
+      process.exit(9);
+    }
     if (process.env.FAKE_DIAGRAM_MODEL_LOG) {
       const mIdx = args.indexOf('--model');
       fs.appendFileSync(process.env.FAKE_DIAGRAM_MODEL_LOG, (mIdx >= 0 ? args[mIdx + 1] : '(default)') + '\n');

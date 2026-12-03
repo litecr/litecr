@@ -33,6 +33,27 @@ export const ARCHIFY_VIEW_TYPES = [
   'waterfall',
 ];
 
+// Relative path inside the PR checkout where Archify JSON schemas are staged before the
+// diagram pass so Claude Code's `Read(./**)` sandbox can open any schema without `--add-dir`.
+export const ARCHIFY_SCHEMAS_DIR = '.pr-review/archify-schemas';
+
+export function stageArchifySchemas(repoRoot) {
+  if (!repoRoot) return 0;
+  try {
+    const dest = path.join(repoRoot, ARCHIFY_SCHEMAS_DIR);
+    fs.mkdirSync(dest, { recursive: true });
+    let count = 0;
+    for (const name of fs.readdirSync(SCHEMAS_DIR)) {
+      if (!name.endsWith('.schema.json')) continue;
+      fs.copyFileSync(path.join(SCHEMAS_DIR, name), path.join(dest, name));
+      count++;
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
 const VIEW_TYPE_SET = new Set(ARCHIFY_VIEW_TYPES);
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
 
@@ -236,7 +257,6 @@ function formatPreflightFiles(preflight) {
 }
 
 export function buildDiagramPrompt({ bot, repo, pr, base, head, mode = 'auto', stats, preflight, linkedIssues }) {
-  const schemasPath = String(SCHEMAS_DIR).replace(/\\/g, '/');
   return [
     `You are an automated code reviewer (${bot}) creating a concise visual architecture diagram pack for a pull request using Archify (@webfuse/archify).`,
     `Repository: ${repo} · PR #${pr.number} · base ${base.slice(0, 7)} → head ${head.slice(0, 7)}`,
@@ -253,9 +273,9 @@ export function buildDiagramPrompt({ bot, repo, pr, base, head, mode = 'auto', s
     linkedIssues || '',
     `Start by reading ${DIFF_FILE} (and ${LOG_FILE} for commit context). Read surrounding repository files only as needed to understand real component boundaries and call/data flow.`,
     '',
-    `Archify JSON schemas are available locally at: ${schemasPath}`,
+    `Archify JSON schemas are staged inside this checkout at: ${ARCHIFY_SCHEMAS_DIR}`,
     `Supported view types: ${ARCHIFY_VIEW_TYPES.join(', ')}`,
-    `Before writing any unfamiliar view type or story_json, Read its schema file in ${schemasPath} (e.g. <type>.schema.json, common.schema.json, pr-pack.schema.json).`,
+    `Before writing any unfamiliar view type or story_json, Read its schema file in ${ARCHIFY_SCHEMAS_DIR} (e.g. ${ARCHIFY_SCHEMAS_DIR}/<type>.schema.json, ${ARCHIFY_SCHEMAS_DIR}/common.schema.json, ${ARCHIFY_SCHEMAS_DIR}/pr-pack.schema.json).`,
     '',
     'Compact schema reference for the most common view types (all use additionalProperties: false):',
     '1) architecture (`architecture.schema.json`):',
@@ -285,7 +305,6 @@ export function buildDiagramPrompt({ bot, repo, pr, base, head, mode = 'auto', s
 }
 
 export function buildDiagramRepairPrompt({ bot, repo, pr, base, head, mode = 'auto', previousOutput, diagnostics, attempt, maxAttempts }) {
-  const schemasPath = String(SCHEMAS_DIR).replace(/\\/g, '/');
   const prevJson = JSON.stringify(previousOutput || {}, null, 2).slice(0, 12000);
   return [
     `You are an automated code reviewer (${bot}) repairing a visual architecture diagram pack for a pull request (${repo} PR #${pr.number}, base ${base.slice(0, 7)} → head ${head.slice(0, 7)}).`,
@@ -294,7 +313,7 @@ export function buildDiagramRepairPrompt({ bot, repo, pr, base, head, mode = 'au
     'Validation diagnostics:',
     diagnostics,
     '',
-    `Read the relevant JSON schema(s) in ${schemasPath} (e.g. architecture.schema.json, sequence.schema.json, workflow.schema.json, common.schema.json, pr-pack.schema.json) to fix every reported violation.`,
+    `Read the relevant JSON schema(s) in ${ARCHIFY_SCHEMAS_DIR} (e.g. ${ARCHIFY_SCHEMAS_DIR}/architecture.schema.json, ${ARCHIFY_SCHEMAS_DIR}/sequence.schema.json, ${ARCHIFY_SCHEMAS_DIR}/workflow.schema.json, ${ARCHIFY_SCHEMAS_DIR}/common.schema.json, ${ARCHIFY_SCHEMAS_DIR}/pr-pack.schema.json) to fix every reported violation.`,
     '',
     'Previous output to repair:',
     prevJson,

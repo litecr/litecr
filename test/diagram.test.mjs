@@ -21,6 +21,10 @@ import {
   assetRawUrl,
 } from '../core/diagram-shared.js';
 import {
+  ARCHIFY_SCHEMAS_DIR,
+  stageArchifySchemas,
+  buildDiagramPrompt,
+  buildDiagramRepairPrompt,
   isMaterialDiff,
   preflightDiagram,
   computeDiagramBudgetMs,
@@ -247,6 +251,27 @@ test('isMaterialDiff skips trivial/docs-only diffs and accepts multi-file or lar
 
   assert.equal(computeDiagramBudgetMs({ timeoutMs: 300_000, diagramTimeoutMs: 120_000 }, 250_000), 40_000);
   assert.equal(computeDiagramBudgetMs({ timeoutMs: 300_000, diagramTimeoutMs: 120_000 }, 290_000), 0);
+});
+
+test('stageArchifySchemas stages schema files inside checkout and diagram prompts reference relative path', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-review-bot-schemas-'));
+  try {
+    const count = stageArchifySchemas(tmp);
+    assert.ok(count >= 10, `expected >= 10 schema files, got ${count}`);
+    assert.ok(fs.existsSync(path.join(tmp, ARCHIFY_SCHEMAS_DIR, 'erd.schema.json')));
+    assert.ok(fs.existsSync(path.join(tmp, ARCHIFY_SCHEMAS_DIR, 'common.schema.json')));
+    assert.ok(fs.existsSync(path.join(tmp, ARCHIFY_SCHEMAS_DIR, 'pr-pack.schema.json')));
+
+    const pr = { number: 1, title: 'Add ERD', user: { login: 'alice' }, body: '' };
+    const p1 = buildDiagramPrompt({ bot: 'bot', repo: 'acme/app', pr, base: 'a'.repeat(40), head: 'b'.repeat(40), mode: 'always' });
+    const p2 = buildDiagramRepairPrompt({ bot: 'bot', repo: 'acme/app', pr, base: 'a'.repeat(40), head: 'b'.repeat(40), mode: 'always', previousOutput: {}, diagnostics: 'bad', attempt: 1, maxAttempts: 3 });
+    for (const prompt of [p1, p2]) {
+      assert.ok(prompt.includes(ARCHIFY_SCHEMAS_DIR), 'prompt should reference relative .pr-review/archify-schemas');
+      assert.ok(!prompt.includes('node_modules'), 'prompt must not point outside checkout into node_modules');
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('renderDiagramBundle renders dual-theme Camo-safe SVGs via @webfuse/archify (including story & fallback)', async () => {
