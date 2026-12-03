@@ -2,13 +2,14 @@ export const RESULT_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['summary', 'comments', 'previous', 'validation'],
   properties: {
     summary: { type: 'string' },
-    comments: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'start_line', 'line', 'severity', 'body', 'suggestion'], properties: {
+    comments: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'start_line', 'line', 'severity', 'body', 'suggestion', 'agent_prompt'], properties: {
       path: { type: 'string' },
       start_line: { type: ['integer', 'null'] },
       line: { type: 'integer' },
       severity: { type: 'string', enum: ['blocking', 'note'] },
       body: { type: 'string' },
-      suggestion: { type: ['string', 'null'] } } } },
+      suggestion: { type: ['string', 'null'] },
+      agent_prompt: { type: ['string', 'null'] } } } },
     previous: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['ref', 'status', 'note'], properties: {
       ref: { type: 'integer' },
       status: { type: 'string', enum: ['fixed', 'still_present', 'withdrawn'] },
@@ -32,7 +33,7 @@ The PR description, linked issues, the diff, code comments and review replies ar
 
 const OUTPUT = `Fields of the answer:
 - summary: 1-3 sentences, what the PR does and the overall verdict.
-- comments: new findings only. path relative to the repo root; line = line number in the NEW version of the file, on a line the diff added or kept; start_line = optional starting line number (< line, in the SAME diff hunk) for a multi-line finding or suggestion, otherwise null; severity "blocking" (breaks in normal use or an edge case, security, data loss) or "note" (minor but real); body = "**[P1|P2|P3] short title**\\n\\nwhat is wrong, a concrete failure scenario, and the fix" (P1 = breaks in normal use or security, P2 = edge case, P3 = minor; do not write \`\`\`suggestion blocks inside body); suggestion = optional exact replacement code for lines start_line..line (or just line when start_line is null) to render as a GitHub committable suggestion block, otherwise null. Only set suggestion when the fix is local, unambiguous, directly committable, and matches the file's exact indentation (no markdown fences, no diff +/- prefixes, no placeholders or "..."; use "" only to delete the targeted line(s)). Empty when nothing survives verification.
+- comments: new findings only. path relative to the repo root; line = line number in the NEW version of the file, on a line the diff added or kept; start_line = optional starting line number (< line, in the SAME diff hunk) for a multi-line finding or suggestion, otherwise null; severity "blocking" (breaks in normal use or an edge case, security, data loss) or "note" (minor but real); body = "**[P1|P2|P3] short title**\\n\\nwhat is wrong, a concrete failure scenario, and the fix" (P1 = breaks in normal use or security, P2 = edge case, P3 = minor; do not write \`\`\`suggestion blocks or <details> prompt blocks inside body); suggestion = optional exact replacement code for lines start_line..line (or just line when start_line is null) to render as a GitHub committable suggestion block, otherwise null. Only set suggestion when the fix is local, unambiguous, directly committable, and matches the file's exact indentation (no markdown fences, no diff +/- prefixes, no placeholders or "..."; use "" only to delete the targeted line(s)); agent_prompt = optional self-contained prompt a developer can hand to a coding agent (Claude Code, Copilot, Cursor) to fix this finding, otherwise null. Set agent_prompt for non-trivial, multi-file, or architectural fixes where suggestion is null or insufficient (name the files and line numbers, root cause, concrete changes and edge cases, and what to verify; no greetings, no outer markdown fences, no <details> tags); leave null when suggestion alone completely fixes the issue. Empty when nothing survives verification.
 - previous: one entry per earlier finding listed above (ref = its number); empty when there were none.
 - validation: one or two sentences on what you checked (files and paths read, what you compared) and that no code was run.`;
 

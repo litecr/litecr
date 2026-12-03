@@ -23,7 +23,8 @@ What it does:
 - reads issues linked to the PR (`closingIssuesReferences`, from closing keywords or GitHub's Development
   sidebar) and includes their titles, descriptions and recent comments as review context;
 - attaches GitHub committable ```` ```suggestion ```` blocks (including multi-line ranges within the same
-  diff hunk) to inline comments when a local, unambiguous fix is available;
+  diff hunk) to inline comments when a local, unambiguous fix is available, and collapsible
+  `Prompt for AI agents` blocks for larger or multi-file fixes;
 - shows each auto review as a Check on the head: queued, in progress, then its verdict;
 - posts a review (a `COMMENT`, or with `CHECK=full` a `REQUEST_CHANGES` / `APPROVE` verdict) with inline comments on the diff, split into blocking findings and notes,
   with a validation note; a clean review starts with `No issues found for <sha>.`;
