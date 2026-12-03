@@ -383,6 +383,11 @@ function runClaude(
       '--allowedTools', ALLOWED_TOOLS, '--disallowedTools', DISALLOWED_TOOLS];
     if (model) args.push('--model', model);
     const env = reviewerEnv(process.env, config.reviewerEnv);
+    if (config.isolateClaudeConfig && !env.CLAUDE_CONFIG_DIR) {
+      const claudeDir = path.join(cwd, '.claude-task-config');
+      fs.mkdirSync(claudeDir, { recursive: true });
+      env.CLAUDE_CONFIG_DIR = claudeDir;
+    }
     // A .js/.mjs/.ts reviewer (a stand-in, in tests) runs under this Node; a .cmd shim needs a shell.
     const js = /\.[cm]?[jt]s$/i.test(config.claudeBin);
     const p = spawn(js ? process.execPath : config.claudeBin, js ? [config.claudeBin, ...args] : args,

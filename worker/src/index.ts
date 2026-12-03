@@ -10,6 +10,7 @@ const PR_ACTIONS = new Set(['opened', 'reopened', 'synchronize', 'ready_for_revi
 export interface WebhookTask {
   trigger: TaskTrigger;
   repo: string;
+  repoPrivate?: boolean;
   pr: number;
   headSha?: string;
   commentId?: number;
@@ -28,7 +29,7 @@ export interface GitHubWebhookPayload {
     user?: { login?: string };
     head: { sha: string };
   };
-  repository?: { full_name: string };
+  repository?: { full_name: string; private?: boolean };
   installation?: { id?: number };
   comment?: {
     id: number;
@@ -56,16 +57,32 @@ export function eventTask(
   p: GitHubWebhookPayload,
   cfg: Pick<WorkerSettings, 'authors' | 'appId' | 'bot'>,
 ): WebhookTask | null {
+  const repoPrivate = typeof p.repository?.private === 'boolean' ? p.repository.private : undefined;
   if (event === 'pull_request' && p.action && PR_ACTIONS.has(p.action) && p.pull_request && p.repository) {
     const pr = p.pull_request;
     if (pr.draft || pr.state !== 'open') return null;
     if (cfg.authors.length && !cfg.authors.includes(String(pr.user?.login).toLowerCase())) return null;
-    return { trigger: 'auto', repo: p.repository.full_name, pr: pr.number, headSha: pr.head.sha, installationId: p.installation?.id };
+    return {
+      trigger: 'auto',
+      repo: p.repository.full_name,
+      ...(repoPrivate !== undefined ? { repoPrivate } : {}),
+      pr: pr.number,
+      headSha: pr.head.sha,
+      installationId: p.installation?.id,
+    };
   }
   // A reply in a review thread; the reviewer checks that the thread is the bot's and who may discuss it.
   if (event === 'pull_request_review_comment' && p.action === 'created' && p.comment?.in_reply_to_id && p.pull_request && p.repository &&
       p.comment.user?.type !== 'Bot') {
-    return { trigger: 'thread', repo: p.repository.full_name, pr: p.pull_request.number, commentId: p.comment.id, rootId: p.comment.in_reply_to_id, installationId: p.installation?.id };
+    return {
+      trigger: 'thread',
+      repo: p.repository.full_name,
+      ...(repoPrivate !== undefined ? { repoPrivate } : {}),
+      pr: p.pull_request.number,
+      commentId: p.comment.id,
+      rootId: p.comment.in_reply_to_id,
+      installationId: p.installation?.id,
+    };
   }
   // "Re-run" on the bot's own Check (GitHub sends rerequested to the App that created it).
   if (event === 'check_run' && p.action === 'rerequested' && p.check_run && p.repository && String(p.check_run.app?.id) === cfg.appId
@@ -73,6 +90,7 @@ export function eventTask(
     return {
       trigger: 'rerun',
       repo: p.repository.full_name,
+      ...(repoPrivate !== undefined ? { repoPrivate } : {}),
       pr: p.check_run.pull_requests[0].number,
       headSha: p.check_run.head_sha,
       commentId: p.check_run.id,
@@ -86,6 +104,7 @@ export function eventTask(
       return {
         trigger: cmd === 'review' ? 'command' : cmd,
         repo: p.repository.full_name,
+        ...(repoPrivate !== undefined ? { repoPrivate } : {}),
         pr: p.issue.number,
         commentId: p.comment.id,
         installationId: p.installation?.id,

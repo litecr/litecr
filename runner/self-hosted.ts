@@ -20,6 +20,8 @@ type WorkerInboundMessage =
   | { type: 'pong' }
   | { type: 'ready'; runnerId?: string }
   | { type: 'notify'; text: string }
+  | { type: 'drain'; reason?: string }
+  | { type: 'drain_ack' }
   | WorkerTaskMessage;
 
 export interface StartSelfHostedOptions {
@@ -27,6 +29,13 @@ export interface StartSelfHostedOptions {
   runnerToken: string;
   capacity?: number;
   name?: string;
+  group?: string;
+  bootId?: string;
+  via?: string;
+  idleTimeoutMs?: number;
+  maxRuntimeMs?: number;
+  drainAckTimeoutMs?: number;
+  isolateClaudeConfig?: boolean;
   config: RunnerConfig;
   notify: NotifyFn;
   log?: LogFn;
@@ -36,6 +45,7 @@ export interface StartSelfHostedOptions {
 export interface SelfHostedHandle {
   stop(): Promise<void>;
   readonly connected: boolean;
+  readonly done: Promise<void>;
 }
 
 export function startSelfHosted({
@@ -43,6 +53,13 @@ export function startSelfHosted({
   runnerToken,
   capacity = 1,
   name = '',
+  group = '',
+  bootId = '',
+  via = 'self-hosted',
+  idleTimeoutMs = 0,
+  maxRuntimeMs = 0,
+  drainAckTimeoutMs = 5000,
+  isolateClaudeConfig = false,
   config,
   notify,
   log = console.log,
@@ -55,8 +72,55 @@ export function startSelfHosted({
   let lastPong = 0;
   let backoff = 1000;
   let stopped = false;
+  let draining = false;
+  let drainAcked = false;
+  let everConnected = false;
   let refusedNotified = false;
+  const startedAt = Date.now();
+  let lastActiveAt = startedAt;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let drainTimer: ReturnType<typeof setTimeout> | null = null;
+  let lifecycleTimer: ReturnType<typeof setInterval> | null = null;
   const running = new Map<number, Promise<void>>(); // task id -> promise
+  let resolveDone: (() => void) | null = null;
+  const done = new Promise<void>(r => { resolveDone = r; });
+
+  function clearTimers(): void {
+    clearInterval(beat);
+    if (lifecycleTimer) { clearInterval(lifecycleTimer); lifecycleTimer = null; }
+    if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  }
+
+  function finishDone(): void {
+    resolveDone?.();
+    resolveDone = null;
+  }
+
+  function maybeFinishDrain(): void {
+    if (!draining || !drainAcked || running.size > 0 || stopped) return;
+    stopped = true;
+    clearTimers();
+    try { sock?.close(1000, 'drained'); } catch {}
+    finishDone();
+  }
+
+  function beginDrain(reason: string): void {
+    if (draining || stopped) return;
+    draining = true;
+    log('draining:', reason);
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (send({ type: 'draining', reason })) {
+      drainTimer = setTimeout(() => {
+        drainTimer = null;
+        drainAcked = true;
+        maybeFinishDrain();
+      }, drainAckTimeoutMs);
+    } else {
+      drainAcked = true;
+      maybeFinishDrain();
+    }
+  }
 
   function send(msg: Record<string, unknown>): boolean {
     if (sock && sock.readyState === 1) {
@@ -96,12 +160,18 @@ export function startSelfHosted({
 
   async function work(m: WorkerTaskMessage): Promise<void> {
     if (running.has(m.id)) return;
+    lastActiveAt = Date.now();
     const p = (async () => {
       let res: TaskExecutionResult;
       try {
         res = await runTask(
           { ...m.task, id: m.id },
-          { token: m.token, config: { ...config, via: 'self-hosted' }, log, attempt: `${m.id}.${m.attempt}` },
+          {
+            token: m.token,
+            config: { ...config, via, ...(isolateClaudeConfig ? { isolateClaudeConfig: true } : {}) },
+            log,
+            attempt: `${m.id}.${m.attempt}`,
+          },
         );
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -112,17 +182,30 @@ export function startSelfHosted({
       // If the socket is down, the Worker reassigns the task after reconnecting; the review core
       // then finds the head already reviewed and skips it.
       await deliverResult(m.id, m.attempt, res);
-    })().finally(() => running.delete(m.id));
+    })().finally(() => {
+      running.delete(m.id);
+      lastActiveAt = Date.now();
+      maybeFinishDrain();
+    });
     running.set(m.id, p);
   }
 
   function connect(): void {
-    if (stopped) return;
+    if (stopped || draining) return;
     const ws = new WebSocket(url);
     sock = ws;
     ws.onopen = () => {
       lastPong = Date.now();
-      ws.send(JSON.stringify({ type: 'hello', token: runnerToken, capacity, name, running: [...running.keys()] }));
+      ws.send(JSON.stringify({
+        type: 'hello',
+        token: runnerToken,
+        capacity,
+        name,
+        ...(group ? { group } : {}),
+        ...(bootId ? { bootId } : {}),
+        ...(draining ? { draining: true } : {}),
+        running: [...running.keys()],
+      }));
     };
     ws.onmessage = e => {
       let m: WorkerInboundMessage;
@@ -131,12 +214,27 @@ export function startSelfHosted({
       if (m.type === 'ready') {
         runnerId = String(m.runnerId || '');
         lastPong = Date.now();
+        if (!everConnected) { everConnected = true; lastActiveAt = Date.now(); }
         backoff = 1000;
         refusedNotified = false;
-        log('connected', url, 'as', runnerId);
+        log('connected', url, 'as', runnerId, group ? `(${group})` : '');
         return;
       }
       if (m.type === 'notify') { void notify(String(m.text)); return; }
+      if (m.type === 'drain') {
+        draining = true;
+        drainAcked = true;
+        if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+        log('draining (hub):', m.reason || 'requested');
+        maybeFinishDrain();
+        return;
+      }
+      if (m.type === 'drain_ack') {
+        drainAcked = true;
+        if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+        maybeFinishDrain();
+        return;
+      }
       if (m.type === 'task') { log('task', m.id, m.task.trigger, `${m.task.repo}#${m.task.pr}`); void work(m); }
     };
     ws.onclose = e => {
@@ -144,7 +242,12 @@ export function startSelfHosted({
       log('socket closed', e.code, e.reason || '');
       if (e.code === 4001 && !refusedNotified) { refusedNotified = true; void notify('the Worker refused RUNNER_TOKEN'); }
       if (stopped) return;
-      setTimeout(connect, backoff);
+      if (draining) {
+        drainAcked = true;
+        maybeFinishDrain();
+        return;
+      }
+      reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, backoff);
       backoff = Math.min(backoff * 2, 60000);
     };
     ws.onerror = () => {}; // onclose follows
@@ -156,14 +259,32 @@ export function startSelfHosted({
     sock.send('{"type":"ping"}');
   }, 30000);
 
+  if (idleTimeoutMs > 0 || maxRuntimeMs > 0) {
+    const shortest = idleTimeoutMs > 0 && maxRuntimeMs > 0
+      ? Math.min(idleTimeoutMs, maxRuntimeMs)
+      : (idleTimeoutMs || maxRuntimeMs);
+    const cadence = Math.min(5000, Math.max(50, Math.floor(shortest / 4)));
+    lifecycleTimer = setInterval(() => {
+      if (stopped || draining) return;
+      const now = Date.now();
+      if (maxRuntimeMs > 0 && now - startedAt >= maxRuntimeMs) {
+        beginDrain('max runtime reached');
+      } else if (idleTimeoutMs > 0 && running.size === 0 && now - lastActiveAt >= idleTimeoutMs) {
+        beginDrain('idle timeout');
+      }
+    }, cadence);
+  }
+
   connect();
   return {
     async stop(): Promise<void> {
       stopped = true;
-      clearInterval(beat);
+      clearTimers();
       try { sock?.close(1000, 'stopping'); } catch {}
       await Promise.allSettled(running.values());
+      finishDone();
     },
     get connected(): boolean { return !!sock && sock.readyState === 1; },
+    done,
   };
 }

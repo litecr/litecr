@@ -33,7 +33,8 @@ async function until<T>(what: string, fn: () => T | Promise<T>, ms = 30000): Pro
 }
 
 interface StatusPayload {
-  runners: Array<{ id: string; name: string; busy: number; capacity: number }>;
+  runners: Array<{ id: string; name: string; busy?: number; capacity: number; group?: string; draining?: boolean }>;
+  booting?: Array<{ id: string; provider: string; started_at: number }>;
   counts: Record<string, number>;
   recent: Array<{ id: number; repo: string; pr: number; trigger: string; head_sha: string; state: string }>;
 }
@@ -471,6 +472,116 @@ try {
 
     await runner.stop(); runner = null;
     log('ok  opt-in orphan-branch visual diagrams');
+  }
+
+  // --- GitHub Actions warm pool + public/private visibility routing + excess drain + idle scale-to-zero
+  {
+    stopWorker();
+    await until('port free', async () => { try { await fetch(BASE + '/'); return false; } catch { return true; } });
+    const poolProvider = {
+      type: 'cascade',
+      after: 60,
+      providers: [
+        { type: 'github-actions', repo: 'acme/public-runner', visibility: 'public', maxConcurrency: 2, pool: { idleTimeoutSec: 10, maxRuntimeSec: 60, minIdle: 1 } },
+        { type: 'github-actions', repo: 'acme/private-runner', visibility: 'private', maxConcurrency: 2, pool: { idleTimeoutSec: 10, maxRuntimeSec: 60, minIdle: 1 } },
+      ],
+    };
+    await startWorker([`PROVIDER='${JSON.stringify(poolProvider)}'`]);
+    const dispatchesBefore = gh.s.dispatches.length;
+
+    // 1. Public PR triggers a warm pool workflow dispatch on acme/public-runner
+    const head9 = newHead(9);
+    await hook('pull_request', { ...prEvent(), repository: { full_name: 'acme/app', private: false } });
+    const pubDispatch = await until('public pool dispatch', () => gh.s.dispatches[dispatchesBefore]);
+    assert.equal(pubDispatch.repo, 'acme/public-runner');
+    const pubInputs = pubDispatch.inputs as { mode: string; pool_group: string; boot_id: string; idle_timeout: string; max_runtime: string };
+    assert.equal(pubInputs.mode, 'pool');
+    assert.equal(pubInputs.pool_group, 'pool:p.0');
+    assert.ok(pubInputs.boot_id);
+    assert.equal(pubInputs.idle_timeout, '10');
+    assert.equal(pubInputs.max_runtime, '60');
+    await until('boot recorded in status', async () => ((await status()).booting || []).some(b => b.id === pubInputs.boot_id));
+
+    // 2. Simulated pooled Actions VM connects -> boot cleared, task assigned & completed with github-actions footer
+    const poolWorker1 = startSelfHosted({
+      workerUrl: BASE,
+      runnerToken: RUNNER_TOKEN,
+      capacity: 1,
+      name: 'gha-pub-1',
+      group: pubInputs.pool_group,
+      bootId: pubInputs.boot_id,
+      via: 'github-actions',
+      idleTimeoutMs: 2500,
+      isolateClaudeConfig: true,
+      config,
+      notify: () => {},
+      log: () => {},
+    });
+    await until('head9 reviewed by warm pool', () => reviews().at(-1)!.commit_id === head9);
+    assert.match(reviews().at(-1)!.body, /· github-actions\. Comment/);
+    await until('head9 done & boot cleared', async () => {
+      const st = await status();
+      return st.recent.find(t => t.head_sha === head9)?.state === 'done' && (st.booting || []).length === 0;
+    });
+
+    // 3. Second public PR reuses the SAME warm VM immediately with ZERO new workflow dispatches
+    const head10 = newHead(10);
+    await hook('pull_request', { ...prEvent(), repository: { full_name: 'acme/app', private: false } });
+    await until('head10 reviewed on warm pool reuse', () => reviews().at(-1)!.commit_id === head10);
+    assert.equal(gh.s.dispatches.length, dispatchesBefore + 1, 'warm pool reused without dispatching another workflow');
+
+    // 4. Excess idle worker beyond minIdle=1 is immediately drained by the Hub (oldest first)
+    const poolWorker2 = startSelfHosted({
+      workerUrl: BASE,
+      runnerToken: RUNNER_TOKEN,
+      capacity: 1,
+      name: 'gha-pub-2',
+      group: pubInputs.pool_group,
+      via: 'github-actions',
+      idleTimeoutMs: 1200,
+      isolateClaudeConfig: true,
+      config,
+      notify: () => {},
+      log: () => {},
+    });
+    await poolWorker1.done; // older worker drained immediately when 2nd idle worker joined
+    await until('only fresher worker remains', async () => {
+      const st = await status();
+      return st.runners.length === 1 && st.runners[0]!.name === 'gha-pub-2';
+    });
+
+    // 5. Private PR NEVER uses the warm public pool -> dispatches acme/private-runner instead
+    const head11 = newHead(11);
+    await hook('pull_request', { ...prEvent(), repository: { full_name: 'acme/app', private: true } });
+    const privDispatch = await until('private pool dispatch', () => gh.s.dispatches[dispatchesBefore + 1]);
+    assert.equal(privDispatch.repo, 'acme/private-runner');
+    const privInputs = privDispatch.inputs as { mode: string; pool_group: string; boot_id: string };
+    assert.equal(privInputs.mode, 'pool');
+    assert.equal(privInputs.pool_group, 'pool:p.1');
+
+    // 6. Remaining warm public worker hits idleTimeoutMs -> drains gracefully (scale to zero!)
+    await poolWorker2.done;
+    await until('public pool scaled to zero', async () => (await status()).runners.filter(r => r.group === 'pool:p.0').length === 0);
+
+    // 7. Connect private pool worker briefly to complete head11 and scale down cleanly
+    const privWorker = startSelfHosted({
+      workerUrl: BASE,
+      runnerToken: RUNNER_TOKEN,
+      capacity: 1,
+      name: 'gha-priv-1',
+      group: privInputs.pool_group,
+      bootId: privInputs.boot_id,
+      via: 'github-actions',
+      idleTimeoutMs: 500,
+      isolateClaudeConfig: true,
+      config,
+      notify: () => {},
+      log: () => {},
+    });
+    await until('head11 reviewed by private pool', () => reviews().at(-1)!.commit_id === head11);
+    await privWorker.done;
+    await until('all pools scaled to zero', async () => (await status()).runners.length === 0);
+    log('ok  GitHub Actions warm pool + public/private visibility routing');
   }
 
   console.log('e2e passed');

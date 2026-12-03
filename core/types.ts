@@ -367,6 +367,7 @@ export interface RunnerConfig extends TaskConfig {
   diagramTimeoutMs: number;
   reviewerEnv: string[];
   maxDiffBytes: number;
+  isolateClaudeConfig?: boolean;
 }
 
 export interface TaskExecutionResult {

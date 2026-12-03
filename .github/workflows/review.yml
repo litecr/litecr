@@ -1,10 +1,16 @@
-# Reusable workflow: the GitHub Actions provider. A runner repository calls it from a
-# workflow_dispatch workflow that the Worker starts with a task id (see examples/runner-repo).
+# Reusable workflow: the GitHub Actions provider (supports both one-shot task mode and warm-pool mode).
+# A runner repository calls it from a workflow_dispatch workflow (see examples/runner-repo).
 name: pr-review-bot task
 on:
   workflow_call:
     inputs:
-      task_id: { required: true, type: string }
+      mode: { required: false, type: string, default: 'task' }
+      task_id: { required: false, type: string, default: '' }
+      pool_group: { required: false, type: string, default: '' }
+      boot_id: { required: false, type: string, default: '' }
+      idle_timeout: { required: false, type: string, default: '300' }
+      max_runtime: { required: false, type: string, default: '2700' }
+      runner_capacity: { required: false, type: string, default: '1' }
       worker_url: { required: true, type: string }
       bot_slug: { required: true, type: string }
       review_authors: { required: false, type: string, default: '' }
@@ -23,7 +29,7 @@ permissions: {}
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,13 +40,24 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: .pr-review-bot/package-lock.json
       - name: Install dependencies
         run: npm ci --omit=dev --prefix .pr-review-bot
       - name: Install Claude Code
         run: npm install -g @anthropic-ai/claude-code
       - name: Review
         env:
+          MODE: ${{ inputs.mode }}
           TASK_ID: ${{ inputs.task_id }}
+          RUNNER_GROUP: ${{ inputs.pool_group }}
+          RUNNER_BOOT_ID: ${{ inputs.boot_id }}
+          RUNNER_IDLE_TIMEOUT_SEC: ${{ inputs.idle_timeout }}
+          RUNNER_MAX_RUNTIME_SEC: ${{ inputs.max_runtime }}
+          RUNNER_CAPACITY: ${{ inputs.runner_capacity }}
+          RUNNER_NAME: gha-${{ github.run_id }}
+          RUNNER_VIA: github-actions
+          RUNNER_ISOLATE_CLAUDE: '1'
           WORKER_URL: ${{ inputs.worker_url }}
           BOT_SLUG: ${{ inputs.bot_slug }}
           REVIEW_AUTHORS: ${{ inputs.review_authors }}
@@ -51,4 +68,13 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
           WORK_DIR: ${{ runner.temp }}/pr-review-bot
-        run: node .pr-review-bot/cli.ts run-task "$TASK_ID"
+        run: |
+          if [ "$MODE" = "pool" ]; then
+            node .pr-review-bot/cli.ts runner
+          else
+            if [ -z "$TASK_ID" ]; then
+              echo "task_id is required when mode is not pool" >&2
+              exit 2
+            fi
+            node .pr-review-bot/cli.ts run-task "$TASK_ID"
+          fi
