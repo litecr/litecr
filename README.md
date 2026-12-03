@@ -19,7 +19,10 @@ What it does:
 - pauses and resumes automatic reviews per PR when someone with write access comments
   `@<your-app> pause` or `@<your-app> resume` (explicit `@<your-app> review` still works while paused);
 - reads optional repository configuration from `.github/review-bot.yml` on the PR's base branch
-  (auto-review filters, diff `path_filters`, and glob-scoped `path_instructions`);
+  (auto-review filters, diff `path_filters`, glob-scoped `path_instructions`, and optional verifier toggle);
+- optionally runs an independent read-only adversarial verifier pass (`REVIEW_VERIFY=all|blocking` or
+  `verify: true|blocking` in `.github/review-bot.yml`) on checkout reviews to disprove false positives,
+  downgrade overstated severities, and drop faulty suggestions before posting;
 - reads issues linked to the PR (`closingIssuesReferences`, from closing keywords or GitHub's Development
   sidebar) and includes their titles, descriptions and recent comments as review context;
 - attaches GitHub committable ```` ```suggestion ```` blocks (including multi-line ranges within the same
@@ -68,6 +71,8 @@ path_instructions:                       # injected only when a matching file is
     instructions: "Check authorization and tenant isolation on every endpoint."
   - path: ["migrations/**", "db/*.sql"]
     instructions: "Verify schema changes are backwards-compatible with zero-downtime rollout."
+
+verify: true                             # optional: override runner REVIEW_VERIFY (true/all, blocking, or false/off)
 ```
 
 Explicit `@<your-app> review` commands and Check re-runs still work even when `auto_review` skips a PR
@@ -143,6 +148,9 @@ or, with Node 22+, git 2.31+ and Claude Code installed: `node cli.js runner` wit
 | `WORKER_URL`, `RUNNER_TOKEN`, `BOT_SLUG` | required |
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | the model (any Anthropic-compatible endpoint works) |
 | `REVIEW_MODEL` | model name passed to Claude Code |
+| `REVIEW_VERIFY` | optional independent read-only verification pass: `off` (default), `blocking`, or `all` (`true`/`1`) |
+| `REVIEW_VERIFY_MODEL` | optional model override for the verifier pass (defaults to `REVIEW_MODEL`) |
+| `REVIEW_VERIFY_TIMEOUT_MS` | optional timeout in ms for the verifier pass (defaults to min(`REVIEW_TIMEOUT_MS`, 10 min)) |
 | `REVIEW_AUTHORS` | as for the Worker |
 | `RUNNER_CAPACITY` | reviews run at once (default 1) |
 | `WORK_DIR` | where repositories are cached and checked out |

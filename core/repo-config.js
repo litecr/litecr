@@ -1,6 +1,7 @@
 // Repository-level configuration (.github/review-bot.yml), path filtering, path-scoped instructions,
 // and PR comment command parsing. Pure JS with no Node-only dependencies (shared with the Worker).
 import { load as loadYaml, CORE_SCHEMA } from 'js-yaml';
+import { parseVerifyMode } from './verify.js';
 
 const MAX_CONFIG_BYTES = 64 * 1024;
 const MAX_FILTERS = 200;
@@ -13,6 +14,7 @@ export const DEFAULT_REPO_CONFIG = Object.freeze({
   auto_review: Object.freeze({ enabled: true, base_branches: Object.freeze([]), ignore_labels: Object.freeze([]), labels: Object.freeze([]) }),
   path_filters: Object.freeze([]),
   path_instructions: Object.freeze([]),
+  verify: null,
 });
 
 const strList = (v, { lower = false, limit = MAX_FILTERS } = {}) => {
@@ -70,7 +72,8 @@ export function parseRepoConfig(text) {
     }
   }
 
-  return { auto_review, path_filters, path_instructions };
+  const verify = parseVerifyMode(doc.verify);
+  return { auto_review, path_filters, path_instructions, verify };
 }
 
 function cloneDefault() {
@@ -78,6 +81,7 @@ function cloneDefault() {
     auto_review: { enabled: true, base_branches: [], ignore_labels: [], labels: [] },
     path_filters: [],
     path_instructions: [],
+    verify: null,
   };
 }
 

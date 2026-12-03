@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { parseVerifyMode } from './verify.js';
 
 const list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
 
@@ -7,6 +8,8 @@ const list = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
 export function loadConfig(env = process.env) {
   const bot = env.BOT_SLUG;
   if (!bot) throw new Error('BOT_SLUG is required (the GitHub App slug, e.g. my-review-bot)');
+  const timeoutMs = Number(env.REVIEW_TIMEOUT_MS || 40 * 60 * 1000);
+  const rawVerifyTimeout = Number(env.REVIEW_VERIFY_TIMEOUT_MS);
   return {
     bot,
     botLogin: `${bot}[bot]`,
@@ -18,7 +21,11 @@ export function loadConfig(env = process.env) {
     workDir: env.WORK_DIR || path.join(os.tmpdir(), 'pr-review-bot'),
     claudeBin: env.CLAUDE_BIN || 'claude',
     model: env.REVIEW_MODEL || '',
-    timeoutMs: Number(env.REVIEW_TIMEOUT_MS || 40 * 60 * 1000),
+    timeoutMs,
+    // Optional independent read-only verification pass ('off' | 'blocking' | 'all').
+    verify: parseVerifyMode(env.REVIEW_VERIFY) || 'off',
+    verifyModel: env.REVIEW_VERIFY_MODEL || '',
+    verifyTimeoutMs: Number.isFinite(rawVerifyTimeout) && rawVerifyTimeout > 0 ? rawVerifyTimeout : Math.min(timeoutMs, 10 * 60 * 1000),
     // Extra environment variables the reviewer process may see (it gets a minimal environment).
     reviewerEnv: list(env.REVIEWER_ENV),
     maxDiffBytes: Number(env.REVIEW_MAX_DIFF_BYTES || 2 * 1024 * 1024),
