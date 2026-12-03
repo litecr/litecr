@@ -224,29 +224,125 @@ export async function runControlTask(task, { gh, config, log = () => {} }) {
   return { status: 'done', paused };
 }
 
-// Lines (new-file numbering) a review comment may anchor to: added and context lines inside hunks.
-export function diffLines(diff) {
-  const valid = {}; let file = null, n = 0;
-  for (const l of diff.split('\n')) {
-    if (l.startsWith('+++ ')) { file = l.startsWith('+++ b/') ? l.slice(6) : null; if (file) valid[file] ||= new Set(); continue; }
+// Model text must not be able to pass for the bot's own marker.
+const defang = s => String(s ?? '').replace(/pr-review-bot:v1/gi, 'pr-review-bot\u200b:v1');
+
+const MAX_SUGGESTION_CHARS = 4000;
+const MAX_SUGGESTION_LINES = 40;
+
+// Hunks (new-file numbering) per file: each hunk is a Set of valid RIGHT-side line numbers.
+// Multi-line comments (start_line..line) must lie inside the same hunk for GitHub to accept them.
+export function diffHunks(diff) {
+  const hunks = {}; let file = null, cur = null, n = 0;
+  for (const l of String(diff || '').split('\n')) {
+    if (l.startsWith('+++ ')) {
+      file = l.startsWith('+++ b/') ? l.slice(6) : null;
+      cur = null;
+      if (file) hunks[file] ||= [];
+      continue;
+    }
     if (l.startsWith('--- ') || l.startsWith('diff --git')) continue;
     const h = l.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-    if (h) { n = Number(h[1]); continue; }
-    if (!file) continue;
-    if (l.startsWith('+') || l.startsWith(' ')) { valid[file].add(n); n++; }
+    if (h) {
+      n = Number(h[1]);
+      cur = file ? new Set() : null;
+      if (file) hunks[file].push(cur);
+      continue;
+    }
+    if (!cur) continue;
+    if (l.startsWith('+') || l.startsWith(' ')) { cur.add(n); n++; }
+  }
+  return hunks;
+}
+
+// Lines (new-file numbering) a review comment may anchor to: added and context lines inside hunks.
+export function diffLines(diff) {
+  const hunks = diffHunks(diff);
+  const valid = {};
+  for (const [file, list] of Object.entries(hunks)) {
+    const set = new Set();
+    for (const h of list) for (const n of h) set.add(n);
+    valid[file] = set;
   }
   return valid;
 }
 
-/** Splits the model's findings into inline comments (on a diff line) and the rest. */
+function maxBacktickRun(s) {
+  let max = 0;
+  for (const m of s.matchAll(/`+/g)) if (m[0].length > max) max = m[0].length;
+  return max;
+}
+
+/**
+ * Formats a replacement snippet as a GitHub committable `suggestion` block (or a plain fenced code
+ * block when `asSuggestion` is false, e.g. when a multi-line range had to be downgraded to a single line).
+ * Uses a fence longer than any backtick sequence in the snippet so nested triple backticks stay intact.
+ */
+export function formatSuggestion(suggestion, { asSuggestion = true } = {}) {
+  if (typeof suggestion !== 'string') return '';
+  let code = suggestion.replace(/\r\n?/g, '\n');
+  // Strip a single trailing newline models commonly emit so GitHub does not insert an extra blank line.
+  // Keep a literal "\n" distinct from "" ("" deletes the targeted line(s); "\n" replaces with a blank line).
+  if (code.length > 1 && code.endsWith('\n')) code = code.slice(0, -1);
+  if (code.length > MAX_SUGGESTION_CHARS) return '';
+  if (code.split('\n').length > MAX_SUGGESTION_LINES) return '';
+  const safe = defang(code);
+  // Never emit a suggestion block if defang altered the snippet (it inserts a zero-width space
+  // that one-click "Commit suggestion" or copy-paste would silently put into source code).
+  if (safe !== code) return '';
+  // An empty suggestion only has meaning as a GitHub deletion block; never emit an empty plain code fence.
+  if (safe === '' && !asSuggestion) return '';
+  const fence = '`'.repeat(Math.max(3, maxBacktickRun(safe) + 1));
+  const lang = asSuggestion ? 'suggestion' : '';
+  if (safe === '') return `${fence}${lang}\n${fence}`;
+  if (safe === '\n') return `${fence}${lang}\n\n${fence}`;
+  return `${fence}${lang}\n${safe}\n${fence}`;
+}
+
+function appendSuggestion(body, suggestion, { asSuggestion = true } = {}) {
+  const raw = String(body ?? '');
+  let text = defang(raw);
+  const hadHandwritten = /^`{3,}\s*suggestion\b/m.test(text);
+  // Disarm any hand-written suggestion fence when downgraded from multi-line or when defang altered body
+  // so one-click apply can never commit a zero-width space or apply multi-line code to a single line.
+  if (!asSuggestion || text !== raw) text = text.replace(/^(`{3,})\s*suggestion\b/gm, '$1');
+  if (typeof suggestion !== 'string') return text;
+  if (hadHandwritten) return text;
+  const block = formatSuggestion(suggestion, { asSuggestion });
+  return block ? `${text.trimEnd()}\n\n${block}` : text;
+}
+
+/** Splits the model's findings into inline comments (on a diff line/hunk) and the rest. */
 export function anchor({ diff, summary, comments }, head) {
-  const valid = diffLines(diff);
+  const hunks = diffHunks(diff);
   const inline = [], loose = [];
   for (const c of comments || []) {
     const line = Number(c.line);
     const severity = c.severity === 'note' ? 'note' : 'blocking';
-    if (c.path && valid[c.path] && valid[c.path].has(line)) inline.push({ path: c.path, line, side: 'RIGHT', body: String(c.body), severity });
-    else loose.push({ ...c, severity });
+    const rawBody = String(c.body ?? '');
+    const suggestion = typeof c.suggestion === 'string' ? c.suggestion : null;
+    const hunk = c.path && Number.isInteger(line) ? (hunks[c.path] || []).find(h => h.has(line)) : null;
+    if (hunk) {
+      const rawStart = c.start_line != null && c.start_line !== '' ? Number(c.start_line) : null;
+      const wantsMulti = rawStart != null && rawStart !== line;
+      const validMulti = wantsMulti && Number.isInteger(rawStart) && rawStart > 0 && rawStart < line && hunk.has(rawStart);
+      // Never attach a multi-line suggestion to a single line if its start_line was invalid/cross-hunk;
+      // render it as a plain fenced block instead so one-click apply cannot corrupt surrounding lines.
+      const asSuggestion = !wantsMulti || validMulti;
+      const entry = {
+        path: c.path,
+        line,
+        side: 'RIGHT',
+        ...(validMulti ? { start_line: rawStart, start_side: 'RIGHT' } : {}),
+        body: appendSuggestion(rawBody, suggestion, { asSuggestion }),
+        rawBody,
+        suggestion,
+        severity,
+      };
+      inline.push(entry);
+    } else {
+      loose.push({ ...c, body: rawBody, severity });
+    }
   }
   return { summary: String(summary || ''), comments: inline, loose, head };
 }
@@ -280,8 +376,6 @@ export function parseResult(out) {
   return JSON.parse(blocks[blocks.length - 1][1]);
 }
 
-// Model text must not be able to pass for the bot's own marker.
-const defang = s => String(s ?? '').replace(/pr-review-bot:v1/gi, 'pr-review-bot\u200b:v1');
 const one = s => defang(s).replace(/\n+/g, ' ');
 const where = c => '`' + defang(c.path || '?').replace(/[`\r\n]/g, ' ') + (c.line ? ':' + c.line : '') + '`';
 const ICON = { fixed: '✅ fixed', still_present: '⚠️ still present', withdrawn: '↩️ withdrawn', unchecked: '❔ not re-checked' };
@@ -334,23 +428,45 @@ export function reviewEvent(r, verdicts) {
   return verdictOf(r) === 'blocking' ? 'REQUEST_CHANGES' : 'APPROVE';
 }
 
+function reviewCommentPayload(c, { allowMultiLine = true } = {}) {
+  if (allowMultiLine && c.start_line != null) {
+    return { path: c.path, start_line: c.start_line, start_side: c.start_side || 'RIGHT', line: c.line, side: c.side, body: defang(c.body) };
+  }
+  // If a multi-line comment is downgraded to single-line on retry, demote its suggestion (structured or
+  // hand-written) to a plain fenced block so one-click apply cannot overwrite a single line with multi-line code.
+  const body = !allowMultiLine && c.start_line != null
+    ? appendSuggestion(c.rawBody ?? c.body, c.suggestion, { asSuggestion: false })
+    : defang(c.body);
+  return { path: c.path, line: c.line, side: c.side, body };
+}
+
 export async function postReview(gh, repo, pr, r, config, { verdicts = false } = {}) {
   const body = reviewBody(r, config);
   const post = (event, b, comments) => gh('POST', `/repos/${repo}/pulls/${pr.number}/reviews`, { body: { commit_id: r.head, event, body: b, ...(comments ? { comments } : {}) } });
   const event = reviewEvent(r, verdicts);
+  const comments = r.comments.map(c => reviewCommentPayload(c, { allowMultiLine: true }));
   try {
-    const comments = r.comments.map(c => ({ path: c.path, line: c.line, side: c.side, body: defang(c.body) }));
     return await post(event, body, comments);
   } catch (e) {
     if (e.status !== 422) throw e;
     // Refused. First suspect the verdict (GitHub will not take one on, e.g., the App's own pull request):
-    // the same review as a COMMENT, inline comments kept, so its threads still exist.
-    const comments = r.comments.map(c => ({ path: c.path, line: c.line, side: c.side, body: defang(c.body) }));
+    // the same review as a COMMENT, inline comments (including multi-line suggestions) kept.
     if (event !== 'COMMENT') {
       try { return await post('COMMENT', body, comments); } catch (e2) { if (e2.status !== 422) throw e2; }
     }
-    // Then the inline comments (a line GitHub does not accept): every finding goes into the body.
+    // Next suspect a rejected multi-line range: keep single-line comments/suggestions intact and downgrade
+    // only multi-line comments to single-line (with their suggestions demoted to plain code blocks).
+    if (r.comments.some(c => c.start_line != null)) {
+      const singleLine = r.comments.map(c => reviewCommentPayload(c, { allowMultiLine: false }));
+      try { return await post(event, body, singleLine); } catch (e3) { if (e3.status !== 422) throw e3; }
+      if (event !== 'COMMENT') {
+        try { return await post('COMMENT', body, singleLine); } catch (e4) { if (e4.status !== 422) throw e4; }
+      }
+    }
+    // Finally the inline comments themselves: every finding goes into the body (using rawBody so the
+    // bullet list stays compact without fenced suggestion blocks).
     if (!r.comments.length) throw e;
-    return post('COMMENT', reviewBody({ ...r, loose: [...r.comments, ...r.loose], comments: [] }, config));
+    const demoted = r.comments.map(c => ({ ...c, body: c.rawBody ?? c.body }));
+    return post('COMMENT', reviewBody({ ...r, loose: [...demoted, ...r.loose], comments: [] }, config));
   }
 }
