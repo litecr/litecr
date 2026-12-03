@@ -85,8 +85,13 @@ M1 → M2 → M3，各一个 PR，各自经 bot review、CI 通过、合并、�
 
 in-Worker provider 通过 Vercel AI SDK 接任意模型：`anthropic:` / `google:`（含 Gemini 免费层）/ `openai:` / `compatible:`（任意 OpenAI 兼容接口，如 OpenRouter、Cloudflare AI Gateway）。没有对应 key 时该 provider 视为不可用，cascade 跳到下一级。线上实测：`google:gemini-flash-latest` 作为 self-hosted 之后的兜底。
 
-## 后续：仓库级配置与 PR 暂停/恢复
+## 后续：仓库级配置与 PR 暂停/恢复（已完成，#14）
 
 - **`.github/review-bot.yml`**：始终从 PR 的 **base commit** 读取（绝不读不可信的 PR head），支持 `auto_review`（`enabled` / `base_branches` / `ignore_labels` / `labels`）、`path_filters`（按顺序生效的 glob 过滤，在 Worker 截断 diff 之前执行）和 `path_instructions`（仅当过滤后的 diff 命中路径时注入 prompt）。
 - **无状态 `@<bot> pause` / `@<bot> resume`**：仅允许有写权限的人触发，Worker 即时响应并由 bot 发一条带隐藏标记 `<!-- pr-review-bot:v1 paused=1|0 comment=<id> -->` 的评论，同时取消排队中的 auto 任务；暂停期间跳过自动审查与对账补漏，但显式 `@<bot> review` 仍可随时触发。
+
+## 后续：Linked Issues 上下文注入
+
+- 审查开始前（跳过条件都确认通过后），`core/issues.js` 通过 GraphQL `closingIssuesReferences` 读取 PR 关联关闭的 Issue（同时覆盖 PR 正文/commit 里的 `Fixes #N` 与 GitHub Development 侧栏手动关联），把标题、状态、标签、正文与最近 5 条评论裁剪后注入所有 provider（self-hosted / Actions / in-Worker）的审查 prompt。
+- 严格作为 best-effort 与不可信上下文：单 Issue、单评论与总字符均有上限，跨仓 Issue 仅在源仓库明确公开（`isPrivate === false`）时才纳入（防止私有仓库 Issue 泄漏到公开或其他权限边界的 PR 审查中），跨仓无权访问导致的部分 GraphQL 错误仍保留可读取的 Issue，任何查询异常都不会阻塞审查。
 

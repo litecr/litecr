@@ -317,9 +317,20 @@ try {
     assert.equal(rBody, 'resumed');
 
     const head6 = newHead(6);
+    gh.s.linkedIssues['acme/app#1'] = [{
+      number: 77,
+      title: 'Worker linked issue check',
+      state: 'OPEN',
+      body: 'LINKED_ISSUE_MARKER',
+      repository: { nameWithOwner: 'acme/app' },
+      labels: { nodes: [{ name: 'bug' }] },
+      comments: { nodes: [] },
+    }];
     await hook('pull_request', prEvent());
     await until('resumed review', () => reviews().at(-1).commit_id === head6);
     assert.match(gh.s.modelCalls.at(-1).prompt, /WORKER_RULE_MARKER/);
+    assert.match(gh.s.modelCalls.at(-1).prompt, /LINKED_ISSUE_MARKER/);
+    delete gh.s.linkedIssues['acme/app#1'];
 
     // With oldPauseId (< resumeCid) and a newer non-writer pause: reconcile must neither replay the old pause
     // nor repeatedly mint control tokens for the non-writer on subsequent runs.

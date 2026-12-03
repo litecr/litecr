@@ -39,6 +39,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       head: { sha: head, ref: 'feature' }, base: { ref: 'main', sha: bare ? execFileSync('git', ['rev-parse', 'main'], { cwd: bare, encoding: 'utf8' }).trim() : undefined } } },
     reviews: { 'acme/app#1': [] },
     comments: {},           // id -> {id, body, user, created_at, pr}
+    linkedIssues: {},       // 'owner/repo#pr' -> closingIssuesReferences nodes
     files: {},              // 'ref:path' or 'path' -> text
     reactions: {},          // comment id -> [{content, user}]
     permissions: { alice: 'write', mallory: 'read' },
@@ -229,9 +230,11 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         const k = `${body.variables.owner}/${body.variables.name}#${body.variables.number}`;
         const rs = s.reviews[k] || [];
         const cs = Object.values(s.comments).filter(c => c.pr === k);
+        const li = s.linkedIssues?.[k] || [];
         return json(res, 200, { data: { repository: { pullRequest: {
           reviews: { pageInfo: { hasPreviousPage: false }, nodes: rs.map(r => ({ author: { login: BOT }, commit: { oid: r.commit_id }, submittedAt: r.submitted_at, body: r.body })) },
           comments: { pageInfo: { hasPreviousPage: false }, nodes: cs.map(c => ({ databaseId: c.id, body: c.body, createdAt: c.created_at, author: { login: c.user.login.replace(/\[bot\]$/, '') } })) },
+          closingIssuesReferences: { nodes: li },
           reviewThreads: { pageInfo: { hasPreviousPage: false }, nodes: rs.flatMap(r => r.comments.map(c => ({ id: `T${c.id}`, isResolved: c.resolved, isOutdated: false, path: c.path, line: c.line, originalLine: c.line,
             ...(all => ({ opening: { nodes: all.slice(0, 1) }, recent: { nodes: all.slice(-6) } }))([{ databaseId: c.id, author: { login: BOT }, body: c.body, createdAt: r.submitted_at },
               ...c.replies.map(x => ({ databaseId: x.id, author: { login: x.login.replace(/\[bot\]$/, '') }, body: x.body, createdAt: x.at }))]) }))) },

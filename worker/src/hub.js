@@ -10,6 +10,7 @@ import { runReviewTask, runControlTask } from '../../core/task.js';
 import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.js';
 import { runThreadTask, threadText } from '../../core/thread.js';
 import { previousSection, BASE_MERGED_NOTE } from '../../core/history.js';
+import { formatLinkedIssues } from '../../core/issues.js';
 import { filterDiff, matchPathInstructions, formatPathInstructions, parseCommand, lastPauseMarkerInfo, controlHandledInComments, isControlSuperseded } from '../../core/repo-config.js';
 
 const MAX_ATTEMPTS = 3;
@@ -289,7 +290,7 @@ export class Hub extends DurableObject {
                 thread: threadText(ctx), file: file == null ? null : file.slice(0, p.maxDiffBytes / 2), diff }) });
           } });
         } else
-        res = await runReviewTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async (pr, previous, repoConfig) => {
+        res = await runReviewTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async (pr, previous, repoConfig, linkedIssues) => {
           const rawDiff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true }));
           const filtered = filterDiff(rawDiff, repoConfig?.path_filters);
           if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
@@ -333,7 +334,7 @@ export class Hub extends DurableObject {
             sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null });
           const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
           const out = await reviewWithModel({ env: this.env,
-            model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated, previous: prev, since, pathInstructions, excludedFiles: filtered.excludedFiles.length }) });
+            model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated, previous: prev, since, pathInstructions, linkedIssues: formatLinkedIssues(linkedIssues, t.repo), excludedFiles: filtered.excludedFiles.length }) });
           return { diff, ...out };
         } });
       } catch (e) { res = { status: 'failed', reason: e.message }; }
