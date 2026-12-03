@@ -7,6 +7,7 @@ let prompt = '';
 process.stdin.on('data', d => prompt += d);
 process.stdin.on('end', () => {
   if (process.env.FAKE_PROMPT_LOG) fs.appendFileSync(process.env.FAKE_PROMPT_LOG, prompt + '\n=====\n');
+  if (process.env.FAKE_DIFF_LOG && fs.existsSync('.pr-review/changes.diff')) fs.writeFileSync(process.env.FAKE_DIFF_LOG, fs.readFileSync('.pr-review/changes.diff', 'utf8'));
   if (process.env.FAKE_CLAUDE_FAIL === '1') { console.error('model unavailable'); process.exit(3); }
   if (!args.includes('-p') || !args.includes('--json-schema') || !args.join(' ').includes('Edit,Write')) { console.error('bad args'); process.exit(4); }
   if (!prompt.includes('automated code reviewer')) { console.error('bad prompt'); process.exit(5); }

@@ -84,3 +84,9 @@ M1 → M2 → M3，各一个 PR，各自经 bot review、CI 通过、合并、�
 ## 后续：多模型（已完成，#11）
 
 in-Worker provider 通过 Vercel AI SDK 接任意模型：`anthropic:` / `google:`（含 Gemini 免费层）/ `openai:` / `compatible:`（任意 OpenAI 兼容接口，如 OpenRouter、Cloudflare AI Gateway）。没有对应 key 时该 provider 视为不可用，cascade 跳到下一级。线上实测：`google:gemini-flash-latest` 作为 self-hosted 之后的兜底。
+
+## 后续：仓库级配置与 PR 暂停/恢复
+
+- **`.github/review-bot.yml`**：始终从 PR 的 **base commit** 读取（绝不读不可信的 PR head），支持 `auto_review`（`enabled` / `base_branches` / `ignore_labels` / `labels`）、`path_filters`（按顺序生效的 glob 过滤，在 Worker 截断 diff 之前执行）和 `path_instructions`（仅当过滤后的 diff 命中路径时注入 prompt）。
+- **无状态 `@<bot> pause` / `@<bot> resume`**：仅允许有写权限的人触发，Worker 即时响应并由 bot 发一条带隐藏标记 `<!-- pr-review-bot:v1 paused=1|0 comment=<id> -->` 的评论，同时取消排队中的 auto 任务；暂停期间跳过自动审查与对账补漏，但显式 `@<bot> review` 仍可随时触发。
+

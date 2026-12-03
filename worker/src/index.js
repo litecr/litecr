@@ -1,5 +1,6 @@
 // Worker entry: GitHub App webhooks in, runners' WebSockets and task API, cron reconciliation.
 import { hmacHex, safeEqual, settings } from './util.js';
+import { parseCommand } from '../../core/repo-config.js';
 export { Hub } from './hub.js';
 
 const PR_ACTIONS = new Set(['opened', 'reopened', 'synchronize', 'ready_for_review']);
@@ -23,9 +24,11 @@ export function eventTask(event, p, cfg) {
     return { trigger: 'rerun', repo: p.repository.full_name, pr: p.check_run.pull_requests[0].number, headSha: p.check_run.head_sha,
       commentId: p.check_run.id, requester: p.sender?.login, installationId: p.installation?.id };
   }
-  if (event === 'issue_comment' && p.action === 'created' && p.issue?.pull_request && p.repository &&
-      p.comment?.user?.type !== 'Bot' && String(p.comment?.body || '').toLowerCase().includes(cfg.command.toLowerCase())) {
-    return { trigger: 'command', repo: p.repository.full_name, pr: p.issue.number, commentId: p.comment.id, installationId: p.installation?.id };
+  if (event === 'issue_comment' && p.action === 'created' && p.issue?.pull_request && p.repository && p.comment?.user?.type !== 'Bot') {
+    const cmd = parseCommand(p.comment?.body, cfg.bot);
+    if (cmd) {
+      return { trigger: cmd === 'review' ? 'command' : cmd, repo: p.repository.full_name, pr: p.issue.number, commentId: p.comment.id, installationId: p.installation?.id };
+    }
   }
   return null;
 }

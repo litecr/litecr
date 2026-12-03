@@ -272,6 +272,55 @@ try {
     log('ok  thread follow-up by reconciliation, in the Worker');
   }
 
+  // --- .github/review-bot.yml (path_filters + path_instructions) and @<bot> pause / resume in Worker
+  {
+    const baseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: git.work, encoding: 'utf8' }).trim();
+    gh.s.prs['acme/app#1'].base.sha = baseSha;
+    gh.s.files[`${baseSha}:.github/review-bot.yml`] = [
+      'path_filters:',
+      '  - "!*.lock"',
+      'path_instructions:',
+      '  - path: "*.js"',
+      '    instructions: "WORKER_RULE_MARKER"',
+    ].join('\n');
+
+    // Pause via webhook: bot posts confirmation marker and skips future auto reviews & reconcile.
+    const pauseCid = addComment(gh.s, { body: `@${BOT} pause`, login: 'alice', at: new Date(Date.now() + 500) });
+    const [pStatus, pBody] = await hook('issue_comment', {
+      action: 'created', issue: { number: 1, pull_request: {} },
+      comment: { id: pauseCid, body: `@${BOT} pause`, user: { login: 'alice', type: 'User' } },
+    });
+    assert.equal(pStatus, 202);
+    assert.equal(pBody, 'paused');
+    assert.deepEqual(gh.s.reactions[pauseCid].map(x => x.content), ['eyes']);
+
+    const head5 = newHead(5);
+    const beforePause = reviews().length;
+    await hook('pull_request', prEvent());
+    await until('paused auto task skipped', async () =>
+      (await status()).recent.find(t => t.head_sha === head5 && t.trigger === 'auto')?.state === 'skipped');
+    assert.equal(reviews().length, beforePause);
+    // Reconciliation also respects the paused state.
+    const recPaused = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
+    assert.equal(recPaused.created, 0);
+
+    // Resume via webhook, then a new push is reviewed with path_instructions injected.
+    const resumeCid = addComment(gh.s, { body: `@${BOT} resume`, login: 'alice', at: new Date(Date.now() + 1000) });
+    const [rStatus, rBody] = await hook('issue_comment', {
+      action: 'created', issue: { number: 1, pull_request: {} },
+      comment: { id: resumeCid, body: `@${BOT} resume`, user: { login: 'alice', type: 'User' } },
+    });
+    assert.equal(rStatus, 202);
+    assert.equal(rBody, 'resumed');
+
+    const head6 = newHead(6);
+    await hook('pull_request', prEvent());
+    await until('resumed review', () => reviews().at(-1).commit_id === head6);
+    assert.match(gh.s.modelCalls.at(-1).prompt, /WORKER_RULE_MARKER/);
+    delete gh.s.files[`${baseSha}:.github/review-bot.yml`];
+    log('ok  .github/review-bot.yml and pause/resume');
+  }
+
   console.log('e2e passed');
   cleanup();
   process.exit(0);

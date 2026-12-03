@@ -16,6 +16,10 @@ What it does:
 - reviews each new head of a pull request once (opened, reopened, ready for review, new pushes);
 - reviews again when someone with write access comments `@<your-app> review` (it reacts 👀 first) or
   presses **Re-run** on its `pr-review-bot` Check;
+- pauses and resumes automatic reviews per PR when someone with write access comments
+  `@<your-app> pause` or `@<your-app> resume` (explicit `@<your-app> review` still works while paused);
+- reads optional repository configuration from `.github/review-bot.yml` on the PR's base branch
+  (auto-review filters, diff `path_filters`, and glob-scoped `path_instructions`);
 - shows each auto review as a Check on the head: queued, in progress, then its verdict;
 - posts a review (a `COMMENT`, or with `CHECK=full` a `REQUEST_CHANGES` / `APPROVE` verdict) with inline comments on the diff, split into blocking findings and notes,
   with a validation note; a clean review starts with `No issues found for <sha>.`;
@@ -32,9 +36,37 @@ What it does:
 
 The reviewer is [Claude Code](https://docs.claude.com/en/docs/claude-code) in non-interactive mode, run in a
 checkout of the PR with read-only tools: it reads code and git history, and it never changes or runs it.
-Repositories can add rules in `AGENTS.md`, `CLAUDE.md` or `.github/review-bot.md`.
+Repositories can add rules in `AGENTS.md`, `CLAUDE.md`, `.github/review-bot.md`, or `.github/review-bot.yml`.
 
 Design notes (Chinese): [docs/DESIGN.md](docs/DESIGN.md).
+
+## Repository configuration (`.github/review-bot.yml`)
+
+Optional per-repository settings live in `.github/review-bot.yml` (or `.yaml`). The file is always read
+from the PR's **base commit** (never the untrusted PR head) so forks and untrusted PRs cannot disable checks
+or inject prompt instructions.
+
+```yaml
+auto_review:
+  enabled: true
+  base_branches: ["main", "release/*"]   # optional: only auto-review PRs targeting these branches
+  ignore_labels: ["no-review", "wip"]    # optional: skip auto-review when any of these labels is set
+  labels: []                             # optional: require at least one of these labels for auto-review
+
+path_filters:                            # evaluated in order; leading `!` defaults to include-all
+  - "!**/package-lock.json"
+  - "!dist/**"
+  - "!**/*.generated.*"
+
+path_instructions:                       # injected only when a matching file is in the filtered diff
+  - path: "src/auth/**"
+    instructions: "Check authorization and tenant isolation on every endpoint."
+  - path: ["migrations/**", "db/*.sql"]
+    instructions: "Verify schema changes are backwards-compatible with zero-downtime rollout."
+```
+
+Explicit `@<your-app> review` commands and Check re-runs still work even when `auto_review` skips a PR
+or automatic reviews are paused with `@<your-app> pause` (`@<your-app> resume` re-enables them).
 
 ## Set up
 

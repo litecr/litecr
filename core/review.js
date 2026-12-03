@@ -5,25 +5,27 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { github } from './github.js';
 import { buildPrompt, buildThreadPrompt, RESULT_SCHEMA, THREAD_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.js';
-import { runReviewTask, parseResult } from './task.js';
+import { runReviewTask, runControlTask, parseResult } from './task.js';
 import { runThreadTask, threadText } from './thread.js';
 import { previousSection, BASE_MERGED_NOTE } from './history.js';
+import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.js';
 
 export { diffLines, parseResult, reviewBody } from './task.js';
 
 /**
- * @param {{repo: string, pr: number, trigger: 'auto'|'command', commentId?: number}} task
+ * @param {{repo: string, pr: number, trigger: 'auto'|'command'|'rerun'|'thread'|'pause'|'resume', commentId?: number}} task
  * @param {{token: string, config: object, log?: Function}} ctx
  */
 export function runTask(task, { token, config, log = () => {}, attempt = '' }) {
   const gh = github({ token, api: config.api, userAgent: config.bot });
+  if (task.trigger === 'pause' || task.trigger === 'resume') return runControlTask(task, { gh, config, log });
   if (task.trigger === 'thread') {
     return runThreadTask(task, { gh, config, log, attempt, produce: ctx => withCheckout(task.repo, ctx.pr, token, config, log, async ({ run, head }) => {
       const prompt = buildThreadPrompt({ bot: config.bot, repo: task.repo, pr: ctx.pr, head, path: ctx.path, line: ctx.line, thread: threadText(ctx) });
       return parseResult(await runClaude(run, prompt, config, THREAD_SCHEMA));
     }) });
   }
-  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous) => review(task.repo, pr, previous, token, config, log) });
+  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous, repoConfig) => review(task.repo, pr, previous, repoConfig, token, config, log) });
 }
 
 const MIN_GIT = [2, 31];
@@ -101,8 +103,14 @@ async function withCheckout(repo, pr, token, config, log, fn) {
   }
 }
 
-function review(repo, pr, previous, token, config, log) {
+function review(repo, pr, previous, repoConfig, token, config, log) {
   return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }) => {
+    const filtered = filterDiff(diff, repoConfig?.path_filters);
+    if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
+      return { skipped: 'all changed files excluded by path_filters' };
+    }
+    if (filtered.excludedFiles.length) fs.writeFileSync(path.join(run, DIFF_FILE), filtered.diff);
+
     // What changed since the bot's previous review, when that commit is still in the head's history.
     let sinceDiff = null, rewritten = false, sinceNote = null;
     if (previous?.lastSha && previous.lastSha !== head) {
@@ -112,8 +120,14 @@ function review(repo, pr, previous, token, config, log) {
         const oldBase = git(run, ['merge-base', `refs/review/base-${pr.number}`, previous.lastSha]).trim();
         if (oldBase !== base) sinceNote = BASE_MERGED_NOTE;
         else {
-          fs.writeFileSync(path.join(run, SINCE_FILE), git(run, ['diff', '--no-color', '-U3', previous.lastSha, head]));
-          sinceDiff = SINCE_FILE;
+          const rawSince = git(run, ['diff', '--no-color', '-U3', previous.lastSha, head]);
+          const filteredSince = filterDiff(rawSince, repoConfig?.path_filters);
+          if (rawSince.trim() && !filteredSince.diff.trim() && filteredSince.excludedFiles.length) {
+            sinceNote = 'Changes since the last review only touched files excluded by path_filters.';
+          } else {
+            fs.writeFileSync(path.join(run, SINCE_FILE), filteredSince.diff);
+            sinceDiff = SINCE_FILE;
+          }
         }
       } catch (e) {
         // --is-ancestor exits 1 for "not an ancestor"; anything else (an unknown commit, a failed diff) is
@@ -121,9 +135,14 @@ function review(repo, pr, previous, token, config, log) {
         rewritten = e.status === 1;
       }
     }
-    const prompt = buildPrompt({ bot: config.bot, repo, pr, base, head, previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }) });
+    const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
+    const prompt = buildPrompt({
+      bot: config.bot, repo, pr, base, head,
+      previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }),
+      pathInstructions, excludedFiles: filtered.excludedFiles.length,
+    });
     const parsed = parseResult(await runClaude(run, prompt, config));
-    return { diff, ...parsed };
+    return { diff: filtered.diff, ...parsed };
   });
 }
 
