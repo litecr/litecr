@@ -29,7 +29,7 @@ permissions: {}
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,6 +54,7 @@ jobs:
           RUNNER_BOOT_ID: ${{ inputs.boot_id }}
           RUNNER_IDLE_TIMEOUT_SEC: ${{ inputs.idle_timeout }}
           RUNNER_MAX_RUNTIME_SEC: ${{ inputs.max_runtime }}
+          RUNNER_JOB_DEADLINE_SEC: '5100'
           RUNNER_CAPACITY: ${{ inputs.runner_capacity }}
           RUNNER_NAME: gha-${{ github.run_id }}
           RUNNER_VIA: github-actions

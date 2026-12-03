@@ -34,12 +34,32 @@ export interface StartSelfHostedOptions {
   via?: string;
   idleTimeoutMs?: number;
   maxRuntimeMs?: number;
+  jobDeadlineMs?: number;
   drainAckTimeoutMs?: number;
   isolateClaudeConfig?: boolean;
   config: RunnerConfig;
   notify: NotifyFn;
   log?: LogFn;
   wsResultMaxBytes?: number;
+}
+
+export function computeAdmissionDeadlineMs({
+  maxRuntimeMs = 0,
+  jobDeadlineMs = 0,
+  taskTimeoutMs = 0,
+}: {
+  maxRuntimeMs?: number;
+  jobDeadlineMs?: number;
+  taskTimeoutMs?: number;
+}): number {
+  let limit = maxRuntimeMs > 0 ? maxRuntimeMs : 0;
+  if (jobDeadlineMs > 0) {
+    // Stop admitting new work early enough that a full review can finish before the job timeout.
+    const reserve = Math.min(Math.max(0, taskTimeoutMs), Math.floor(jobDeadlineMs * 0.8));
+    const safeCutoff = Math.max(1000, jobDeadlineMs - reserve);
+    limit = limit > 0 ? Math.min(limit, safeCutoff) : safeCutoff;
+  }
+  return limit;
 }
 
 export interface SelfHostedHandle {
@@ -58,6 +78,7 @@ export function startSelfHosted({
   via = 'self-hosted',
   idleTimeoutMs = 0,
   maxRuntimeMs = 0,
+  jobDeadlineMs = 0,
   drainAckTimeoutMs = 5000,
   isolateClaudeConfig = false,
   config,
@@ -98,10 +119,12 @@ export function startSelfHosted({
   }
 
   function maybeFinishDrain(): void {
-    if (!draining || !drainAcked || running.size > 0 || stopped) return;
+    if (!draining || running.size > 0 || stopped) return;
+    if (!drainAcked && sock && sock.readyState <= 1) return;
     stopped = true;
     clearTimers();
     try { sock?.close(1000, 'drained'); } catch {}
+    sock = null;
     finishDone();
   }
 
@@ -109,14 +132,14 @@ export function startSelfHosted({
     if (draining || stopped) return;
     draining = true;
     log('draining:', reason);
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (running.size === 0 && reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (send({ type: 'draining', reason })) {
       drainTimer = setTimeout(() => {
         drainTimer = null;
         drainAcked = true;
         maybeFinishDrain();
       }, drainAckTimeoutMs);
-    } else {
+    } else if (running.size === 0) {
       drainAcked = true;
       maybeFinishDrain();
     }
@@ -191,7 +214,7 @@ export function startSelfHosted({
   }
 
   function connect(): void {
-    if (stopped || draining) return;
+    if (stopped || (draining && running.size === 0)) return;
     const ws = new WebSocket(url);
     sock = ws;
     ws.onopen = () => {
@@ -243,9 +266,14 @@ export function startSelfHosted({
       if (e.code === 4001 && !refusedNotified) { refusedNotified = true; void notify('the Worker refused RUNNER_TOKEN'); }
       if (stopped) return;
       if (draining) {
-        drainAcked = true;
-        maybeFinishDrain();
-        return;
+        if (running.size === 0) {
+          drainAcked = true;
+          maybeFinishDrain();
+          return;
+        }
+        // Tasks are still in flight: reconnect with draining: true so the hub re-attaches them
+        // before POOL_ORPHAN_MS expires and never re-runs them on another worker.
+        drainAcked = false;
       }
       reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, backoff);
       backoff = Math.min(backoff * 2, 60000);
@@ -259,15 +287,20 @@ export function startSelfHosted({
     sock.send('{"type":"ping"}');
   }, 30000);
 
-  if (idleTimeoutMs > 0 || maxRuntimeMs > 0) {
-    const shortest = idleTimeoutMs > 0 && maxRuntimeMs > 0
-      ? Math.min(idleTimeoutMs, maxRuntimeMs)
-      : (idleTimeoutMs || maxRuntimeMs);
+  const effectiveMaxRuntimeMs = computeAdmissionDeadlineMs({
+    maxRuntimeMs,
+    jobDeadlineMs,
+    taskTimeoutMs: config.timeoutMs,
+  });
+  if (idleTimeoutMs > 0 || effectiveMaxRuntimeMs > 0) {
+    const shortest = idleTimeoutMs > 0 && effectiveMaxRuntimeMs > 0
+      ? Math.min(idleTimeoutMs, effectiveMaxRuntimeMs)
+      : (idleTimeoutMs || effectiveMaxRuntimeMs);
     const cadence = Math.min(5000, Math.max(50, Math.floor(shortest / 4)));
     lifecycleTimer = setInterval(() => {
       if (stopped || draining) return;
       const now = Date.now();
-      if (maxRuntimeMs > 0 && now - startedAt >= maxRuntimeMs) {
+      if (effectiveMaxRuntimeMs > 0 && now - startedAt >= effectiveMaxRuntimeMs) {
         beginDrain('max runtime reached');
       } else if (idleTimeoutMs > 0 && running.size === 0 && now - lastActiveAt >= idleTimeoutMs) {
         beginDrain('idle timeout');

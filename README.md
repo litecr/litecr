@@ -191,7 +191,8 @@ into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and `REVIEW_AUTH
   Worker over WebSocket in an isolated pool group, reuses its Node/Claude setup and git bare mirrors across
   bursts of PRs with per-task ephemeral Claude config directories, drains excess idle VMs above `minIdle`
   (default `1`), and exits cleanly after `idleTimeoutSec` (default `300s`) or `maxRuntimeSec` (default `2700s`,
-  safely under the 55-minute job cap). When idle, the pool scales to zero.
+  clamped to `3000s` and automatically capped below the 90-minute job timeout minus `REVIEW_TIMEOUT_MS` so
+  in-flight reviews are never cut off mid-run). When idle, the pool scales to zero.
 - **Public vs. private split**: GitHub Actions run logs on a **public** runner repository are publicly readable
   (showing reviewed repo names, PR numbers, and any error output). Keep private-repo reviews on a **private**
   runner repository. If you want free public Actions minutes for open-source repos, pair two `github-actions`

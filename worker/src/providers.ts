@@ -92,6 +92,8 @@ export function matchesVisibility(visibility: RepoVisibility | null, repoPrivate
   return repoPrivate !== 0;
 }
 
+const MAX_POOL_RUNTIME_SEC = 3000; // 50 min cap, leaving headroom for in-flight reviews before the workflow timeout
+
 function parsePoolConfig(spec: ProviderSpec['pool'], max: number): GitHubActionsPoolConfig | null {
   if (!spec) return null;
   const raw: GitHubActionsPoolSpec = spec === true ? {} : spec;
@@ -102,7 +104,7 @@ function parsePoolConfig(spec: ProviderSpec['pool'], max: number): GitHubActions
   const startupRaw = raw.startupTimeoutSec === undefined ? 300 : Number(raw.startupTimeoutSec);
   return {
     idleTimeoutSec: Math.max(10, Math.floor(idleRaw)),
-    maxRuntimeSec: Math.max(60, Math.floor(Number.isFinite(maxRuntimeRaw) ? maxRuntimeRaw : 2700)),
+    maxRuntimeSec: Math.max(60, Math.min(MAX_POOL_RUNTIME_SEC, Math.floor(Number.isFinite(maxRuntimeRaw) ? maxRuntimeRaw : 2700))),
     minIdle: Math.max(0, Math.min(max, Math.floor(Number.isFinite(minIdleRaw) ? minIdleRaw : 1))),
     startupTimeoutSec: Math.max(30, Math.floor(Number.isFinite(startupRaw) ? startupRaw : 300)),
   };

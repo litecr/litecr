@@ -1,7 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildProvider, type CascadeStage, type ProviderHub, type SchedulableTask } from '../worker/src/providers.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildProvider, GitHubActions, type CascadeStage, type ProviderHub, type SchedulableTask } from '../worker/src/providers.ts';
 import { graphqlAuthorAllowed, reopenWaitMs } from '../worker/src/util.ts';
+import { computeAdmissionDeadlineMs, startSelfHosted } from '../runner/self-hosted.ts';
+import { loadConfig } from '../core/config.ts';
+import { runTask } from '../core/review.ts';
+import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.ts';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const FAKE_CLAUDE = path.join(here, 'fake-claude.ts');
 
 interface FakeSaved {
   where: string;
@@ -261,4 +271,149 @@ test('visibility routing splits public and private repos fail-closed across casc
   assert.equal(pubFailTask.sched.p?.i, 2);
   assert.equal(await withFallback.offer(pubFailTask), 'assigned');
   assert.equal(hub.saved.at(-1)?.where, 'p.2');
+});
+
+test('pool maxRuntimeSec is clamped and computeAdmissionDeadlineMs reserves room for an in-flight review', () => {
+  const hub = poolFakeHub();
+  const hi = buildProvider({ type: 'github-actions', repo: 'me/r', pool: { maxRuntimeSec: 99999 } }, hub);
+  const lo = buildProvider({ type: 'github-actions', repo: 'me/r', pool: { maxRuntimeSec: 5 } }, hub);
+  assert.ok(hi instanceof GitHubActions && hi.pool);
+  assert.ok(lo instanceof GitHubActions && lo.pool);
+  assert.equal(hi.pool.maxRuntimeSec, 3000);
+  assert.equal(lo.pool.maxRuntimeSec, 60);
+
+  // 85-min job deadline - 40-min review timeout = 45-min admission cutoff (caps 50-min maxRuntimeMs)
+  assert.equal(computeAdmissionDeadlineMs({ maxRuntimeMs: 3000e3, jobDeadlineMs: 5100e3, taskTimeoutMs: 2400e3 }), 2700e3);
+  // Longer review timeout (60 min) drains even earlier (25 min) so 25 + 60 = 85 min < 90-min job cap
+  assert.equal(computeAdmissionDeadlineMs({ maxRuntimeMs: 2700e3, jobDeadlineMs: 5100e3, taskTimeoutMs: 3600e3 }), 1500e3);
+  // Standalone maxRuntimeMs without jobDeadlineMs is respected verbatim
+  assert.equal(computeAdmissionDeadlineMs({ maxRuntimeMs: 500, taskTimeoutMs: 2400e3 }), 500);
+  // Huge taskTimeoutMs never collapses admission window to 0
+  assert.ok(computeAdmissionDeadlineMs({ maxRuntimeMs: 2700e3, jobDeadlineMs: 5100e3, taskTimeoutMs: 99999e3 }) > 0);
+});
+
+test('isolateClaudeConfig creates CLAUDE_CONFIG_DIR outside the PR worktree and removes it after runTask', async () => {
+  const git = makeGitRemote();
+  const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
+  const cfgLog = path.join(git.root, 'claude-cfg-log.json');
+  const prevLog = process.env.FAKE_CLAUDE_CONFIG_LOG;
+  const prevDir = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    delete process.env.CLAUDE_CONFIG_DIR;
+    process.env.FAKE_CLAUDE_CONFIG_LOG = cfgLog;
+    const cfg = loadConfig({
+      BOT_SLUG: BOT,
+      GITHUB_API: gh.api,
+      GITHUB_GIT_BASE: git.gitBase,
+      WORK_DIR: path.join(git.root, 'wd'),
+      CLAUDE_BIN: FAKE_CLAUDE,
+      REVIEW_AUTHORS: 'alice',
+      REVIEWER_ENV: 'FAKE_CLAUDE_CONFIG_LOG',
+    });
+    const res = await runTask(
+      { repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head },
+      { token: 'inst-token', config: { ...cfg, isolateClaudeConfig: true }, log: () => {} },
+    );
+    assert.equal(res.status, 'done');
+    const seen = JSON.parse(fs.readFileSync(cfgLog, 'utf8')) as { cwd: string; configDir: string; hasDotClaudeTaskConfig: boolean };
+    assert.ok(seen.configDir, 'CLAUDE_CONFIG_DIR should be populated');
+    assert.equal(seen.hasDotClaudeTaskConfig, false, 'no .claude-task-config inside PR worktree');
+    const rel = path.relative(seen.cwd, seen.configDir);
+    assert.ok(rel.startsWith('..') || path.isAbsolute(rel), `configDir (${seen.configDir}) must live outside checkout (${seen.cwd})`);
+    assert.equal(fs.existsSync(seen.configDir), false, 'ephemeral CLAUDE_CONFIG_DIR must be deleted after run');
+  } finally {
+    if (prevLog === undefined) delete process.env.FAKE_CLAUDE_CONFIG_LOG; else process.env.FAKE_CLAUDE_CONFIG_LOG = prevLog;
+    if (prevDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevDir;
+    gh.server.close();
+    fs.rmSync(git.root, { recursive: true, force: true });
+  }
+});
+
+test('draining runner with an in-flight task reconnects after socket drop with draining: true and running ids', async () => {
+  const git = makeGitRemote();
+  const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
+  const origWS = globalThis.WebSocket;
+  const prevDelay = process.env.FAKE_FIRST_PASS_DELAY_MS;
+  const hellos: Array<Record<string, unknown>> = [];
+  const results: Array<Record<string, unknown>> = [];
+  let socketsOpened = 0;
+
+  class ReconnectingFakeWS {
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: string }) => void) | null = null;
+    onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    readonly index: number;
+    constructor() {
+      this.index = ++socketsOpened;
+      setTimeout(() => {
+        this.onopen?.();
+        if (this.index === 1) {
+          this.onmessage?.({ data: JSON.stringify({ type: 'ready', runnerId: 'r-1' }) });
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'task',
+              id: 91,
+              attempt: 1,
+              token: 'inst-token',
+              task: { repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head },
+            }),
+          });
+          // Drain while task #91 is still in flight, then drop the socket abruptly
+          setTimeout(() => {
+            this.onmessage?.({ data: JSON.stringify({ type: 'drain', reason: 'test-drain' }) });
+            this.readyState = 3;
+            this.onclose?.({ code: 1006, reason: 'network blip' });
+          }, 80);
+        } else {
+          this.onmessage?.({ data: JSON.stringify({ type: 'ready', runnerId: 'r-2' }) });
+          this.onmessage?.({ data: JSON.stringify({ type: 'drain_ack' }) });
+        }
+      }, 10);
+    }
+    send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
+      const m = JSON.parse(String(data)) as Record<string, unknown>;
+      if (m.type === 'hello') hellos.push(m);
+      if (m.type === 'result') results.push(m);
+    }
+    close(): void {
+      this.readyState = 3;
+    }
+  }
+
+  try {
+    process.env.FAKE_FIRST_PASS_DELAY_MS = '1500';
+    globalThis.WebSocket = ReconnectingFakeWS as unknown as typeof WebSocket;
+    const cfg = loadConfig({
+      BOT_SLUG: BOT,
+      GITHUB_API: gh.api,
+      GITHUB_GIT_BASE: git.gitBase,
+      WORK_DIR: path.join(git.root, 'wd'),
+      CLAUDE_BIN: FAKE_CLAUDE,
+      REVIEW_AUTHORS: 'alice',
+      REVIEWER_ENV: 'FAKE_FIRST_PASS_DELAY_MS',
+    });
+    const handle = startSelfHosted({
+      workerUrl: 'https://worker.test',
+      runnerToken: 'tok',
+      group: 'pool:p.0',
+      via: 'github-actions',
+      config: cfg,
+      notify: () => {},
+      log: () => {},
+    });
+    await handle.done;
+    assert.equal(socketsOpened, 2, 'draining runner with in-flight task must reconnect after socket drop');
+    assert.equal(hellos[1]?.draining, true);
+    assert.deepEqual(hellos[1]?.running, [91]);
+    assert.equal(results.length, 1);
+    assert.equal(results[0]?.id, 91);
+    assert.equal(results[0]?.status, 'done');
+  } finally {
+    globalThis.WebSocket = origWS;
+    if (prevDelay === undefined) delete process.env.FAKE_FIRST_PASS_DELAY_MS; else process.env.FAKE_FIRST_PASS_DELAY_MS = prevDelay;
+    gh.server.close();
+    fs.rmSync(git.root, { recursive: true, force: true });
+  }
 });
