@@ -80,6 +80,14 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         if (req.method === 'GET') return json(res, 200, list);
         if (req.headers.authorization !== 'Bearer inst-token') return json(res, 401, { message: 'bad token' });
         if (s.refuseVerdicts && body.event !== 'COMMENT') return json(res, 422, { message: 'Can not approve your own pull request' });
+        for (const c of body.comments || []) {
+          if (c.start_line !== undefined) {
+            if (s.refuseMultiLine || !Number.isInteger(c.start_line) || c.start_line >= c.line || !c.start_side) {
+              return json(res, 422, { message: 'Invalid multi-line comment range' });
+            }
+          }
+        }
+        if (s.refuseInline && (body.comments || []).length) return json(res, 422, { message: 'Invalid inline comments' });
         const r = { id: s.nextId++, user: { login: BOT_LOGIN, type: 'Bot' }, commit_id: body.commit_id, event: body.event, body: body.body,
           comments: (body.comments || []).map(c => ({ ...c, id: s.nextId++, replies: [], resolved: false })),
           submitted_at: new Date().toISOString(), html_url: `https://github.test/r/${s.nextId}` };
@@ -182,7 +190,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
           answer = { status: 'still_present', reply: 'app.js:2 still adds 1.' };
         } else {
           const refs = [...prompt.matchAll(/^- Finding #(\d+) /gm)].map(m => Number(m[1]));
-          answer = { summary: 'Diff-only review.', comments: [{ path: 'app.js', line: 1, severity: 'note', body: '**[P3] magic number** x' }],
+          answer = { summary: 'Diff-only review.', comments: [{ path: 'app.js', start_line: null, line: 1, severity: 'note', body: '**[P3] magic number** x', suggestion: null }],
             previous: refs.map(ref => ({ ref, status: 'still_present', note: 'unchanged' })), validation: 'Diff only.' };
         }
         const usage = { input_tokens: 10, output_tokens: 10 };

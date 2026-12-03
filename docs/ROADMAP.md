@@ -90,8 +90,13 @@ in-Worker provider 通过 Vercel AI SDK 接任意模型：`anthropic:` / `google
 - **`.github/review-bot.yml`**：始终从 PR 的 **base commit** 读取（绝不读不可信的 PR head），支持 `auto_review`（`enabled` / `base_branches` / `ignore_labels` / `labels`）、`path_filters`（按顺序生效的 glob 过滤，在 Worker 截断 diff 之前执行）和 `path_instructions`（仅当过滤后的 diff 命中路径时注入 prompt）。
 - **无状态 `@<bot> pause` / `@<bot> resume`**：仅允许有写权限的人触发，Worker 即时响应并由 bot 发一条带隐藏标记 `<!-- pr-review-bot:v1 paused=1|0 comment=<id> -->` 的评论，同时取消排队中的 auto 任务；暂停期间跳过自动审查与对账补漏，但显式 `@<bot> review` 仍可随时触发。
 
-## 后续：Linked Issues 上下文注入
+## 后续：Linked Issues 上下文注入（已完成，#15）
 
 - 审查开始前（跳过条件都确认通过后），`core/issues.js` 通过 GraphQL `closingIssuesReferences` 读取 PR 关联关闭的 Issue（同时覆盖 PR 正文/commit 里的 `Fixes #N` 与 GitHub Development 侧栏手动关联），把标题、状态、标签、正文与最近 5 条评论裁剪后注入所有 provider（self-hosted / Actions / in-Worker）的审查 prompt。
 - 严格作为 best-effort 与不可信上下文：单 Issue、单评论与总字符均有上限，跨仓 Issue 仅在源仓库明确公开（`isPrivate === false`）时才纳入（防止私有仓库 Issue 泄漏到公开或其他权限边界的 PR 审查中），跨仓无权访问导致的部分 GraphQL 错误仍保留可读取的 Issue，任何查询异常都不会阻塞审查。
+
+## 后续：GitHub 原生 `suggestion` 一键代码建议块
+
+- `RESULT_SCHEMA` 在每条 inline comment 中支持可选（可空，兼容 OpenAI strict structured outputs）的 `start_line` 和 `suggestion` 字段；对局部、确定、可直接提交的修改自动渲染为 GitHub 原生 ```` ```suggestion ```` 块（支持单行、多行同 hunk 范围、删除行 `""`，并自动适配嵌套反引号长度）。
+- 严格防坏建议：`diffHunks` 校验 `start_line..line` 必须位于同一 diff hunk；跨 hunk 或 GitHub 422 拒绝多行范围时，仅降级受影响的多行评论为单行并把其 suggestion 退化为普通代码块（绝不让多行替换代码作为单行一键建议破坏周围代码），单行建议与审查结论（`APPROVE`/`REQUEST_CHANGES`）不受牵连。
 
