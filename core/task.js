@@ -2,6 +2,7 @@
 // whether a task still needs a review, anchoring findings to the diff, and posting the COMMENT review.
 // Stateless: whether a head or a command was handled is read from GitHub itself.
 import { loadPrevious } from './history.js';
+import { loadLinkedIssues } from './issues.js';
 import {
   loadRepoConfig, autoReviewSkipReason, parseCommand,
   pauseMarker, lastPauseMarker, lastPauseMarkerInfo, controlHandledInComments, isControlSuperseded,
@@ -10,8 +11,8 @@ import {
 const MARKER = 'pr-review-bot:v1';
 
 /**
- * Runs one task. `produce(pr, previous, repoConfig)` does the actual reviewing and returns the model's
- * answer with the diff it reviewed: {diff, summary, comments, previous, validation} (or {skipped: reason}).
+ * Runs one task. `produce(pr, previous, repoConfig, linkedIssues)` does the actual reviewing and returns the
+ * model's answer with the diff it reviewed: {diff, summary, comments, previous, validation} (or {skipped: reason}).
  * `previous` is what the bot said in earlier rounds (core/history.js), or null.
  * `attempt` (e.g. "12.0") goes into the hidden marker.
  * @returns {Promise<{status: 'done'|'skipped', reason?: string, reviewId?: number, head?: string, findings?: number}>}
@@ -61,8 +62,10 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
     return { status: 'skipped', reason: 'paused', head };
   }
 
+  const linkedIssues = await loadLinkedIssues(gh, config, task.repo, task.pr, log);
+
   log('reviewing', `${task.repo}#${task.pr}@${head.slice(0, 7)}`, task.trigger);
-  let out = await produce(pr, previous, repoConfig);
+  let out = await produce(pr, previous, repoConfig, linkedIssues);
   if (out?.skipped) {
     // Auto reviews skip quietly when path_filters exclude everything; explicit commands/re-runs post a
     // short review so the requester gets a visible answer and reconciliation does not re-queue the command.

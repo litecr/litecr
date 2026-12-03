@@ -8,6 +8,7 @@ import { buildPrompt, buildThreadPrompt, RESULT_SCHEMA, THREAD_SCHEMA, ALLOWED_T
 import { runReviewTask, runControlTask, parseResult } from './task.js';
 import { runThreadTask, threadText } from './thread.js';
 import { previousSection, BASE_MERGED_NOTE } from './history.js';
+import { formatLinkedIssues } from './issues.js';
 import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.js';
 
 export { diffLines, parseResult, reviewBody } from './task.js';
@@ -25,7 +26,7 @@ export function runTask(task, { token, config, log = () => {}, attempt = '' }) {
       return parseResult(await runClaude(run, prompt, config, THREAD_SCHEMA));
     }) });
   }
-  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous, repoConfig) => review(task.repo, pr, previous, repoConfig, token, config, log) });
+  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous, repoConfig, linkedIssues) => review(task.repo, pr, previous, repoConfig, linkedIssues, token, config, log) });
 }
 
 const MIN_GIT = [2, 31];
@@ -103,7 +104,7 @@ async function withCheckout(repo, pr, token, config, log, fn) {
   }
 }
 
-function review(repo, pr, previous, repoConfig, token, config, log) {
+function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log) {
   return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }) => {
     const filtered = filterDiff(diff, repoConfig?.path_filters);
     if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
@@ -139,7 +140,7 @@ function review(repo, pr, previous, repoConfig, token, config, log) {
     const prompt = buildPrompt({
       bot: config.bot, repo, pr, base, head,
       previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }),
-      pathInstructions, excludedFiles: filtered.excludedFiles.length,
+      pathInstructions, linkedIssues: formatLinkedIssues(linkedIssues, repo), excludedFiles: filtered.excludedFiles.length,
     });
     const parsed = parseResult(await runClaude(run, prompt, config));
     return { diff: filtered.diff, ...parsed };
