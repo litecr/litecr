@@ -1,0 +1,635 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>pr-review-bot — Self-Hosted LLM Pull Request Reviewer</title>
+  <meta name="description" content="Open-source GitHub App PR reviewer powered by Cloudflare Workers + Durable Objects, composable provider cascades, read-only adversarial verification, committable suggestions, and private-repo-safe visual PR diagrams." />
+  <meta name="theme-color" content="#06090f" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Top Command Bar -->
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="pr-review-bot home">
+        <img src="./favicon.svg" alt="" width="26" height="26" />
+        <span>pr-review-bot</span>
+        <span class="brand-tag">MIT · v1</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#highlights" data-i18n="nav.highlights">Highlights</a>
+        <a href="#inspector" data-i18n="nav.inspector">Live Output</a>
+        <a href="#security" data-i18n="nav.security">Security</a>
+        <a href="#deploy" data-i18n="nav.deploy">Deploy</a>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button type="button" class="lang-btn active" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" data-lang="zh">中文</button>
+        </div>
+        <a class="btn btn-ghost mono" href="https://github.com/stkevintan/pr-review-bot" target="_blank" rel="noopener noreferrer">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span data-i18n="hero.eyebrow">GITHUB APP · CLOUDFLARE WORKER + SQLITE DURABLE OBJECT</span>
+          </div>
+          <h1 data-i18n-html="hero.title">
+            Code review you own.<br />
+            <span class="accent">Edge-routed, read-only, adversarially verified.</span>
+          </h1>
+          <p class="hero-sub" data-i18n="hero.sub">
+            Run an LLM pull request reviewer as your own GitHub App with zero SaaS lock-in.
+            Cloudflare Workers orchestrate a durable task ledger across self-hosted runners,
+            GitHub Actions, and in-Worker AI SDK fallback — shipping committable suggestions,
+            AI agent prompts, and private-repo-safe SVG diagrams.
+          </p>
+          <div class="hero-cta">
+            <a href="#deploy" class="btn btn-primary" data-i18n="hero.ctaDeploy">Generate Config →</a>
+            <a href="#inspector" class="btn btn-secondary" data-i18n="hero.ctaDemo">Inspect Real Output</a>
+            <a href="https://github.com/stkevintan/pr-review-bot/blob/main/docs/DESIGN.md" target="_blank" rel="noopener noreferrer" class="btn btn-ghost mono" data-i18n="hero.ctaDesign">DESIGN.md ↗</a>
+          </div>
+          <div class="hero-stack">
+            <span class="chip"><strong>Cloudflare</strong> Workers + DO</span>
+            <span class="chip"><strong>Claude Code</strong> Read-Only</span>
+            <span class="chip"><strong>Vercel AI SDK</strong> Multi-Model</span>
+            <span class="chip"><strong>@webfuse/archify</strong> SVG</span>
+          </div>
+        </div>
+
+        <!-- Interactive Topology Console -->
+        <div class="console-card" aria-label="Interactive execution topology">
+          <div class="console-header">
+            <div class="console-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+            <div class="console-title">
+              <span>control-plane://hub.do</span>
+              <span class="gh-pill ok" id="topo-status">ONLINE · WS CONNECTED</span>
+            </div>
+          </div>
+
+          <div class="mode-pills" role="tablist" aria-label="Execution modes">
+            <button type="button" class="mode-pill active" data-topo="self-hosted" role="tab" aria-selected="true" data-i18n="topo.modeSelf">01 · Self-Hosted WS</button>
+            <button type="button" class="mode-pill" data-topo="cascade" role="tab" aria-selected="false" data-i18n="topo.modeCascade">02 · Cascade Failover</button>
+            <button type="button" class="mode-pill" data-topo="worker" role="tab" aria-selected="false" data-i18n="topo.modeWorker">03 · In-Worker AI SDK</button>
+          </div>
+
+          <div class="topo-stage">
+            <svg class="topo-svg" viewBox="0 0 600 284" role="img" aria-label="pr-review-bot routing topology diagram">
+              <!-- Connections -->
+              <path id="edge-wh-hub" class="topo-line active" d="M 136 52 L 198 52" />
+              <path id="edge-hub-sh" class="topo-line active" d="M 382 40 C 414 40, 412 40, 434 40" />
+              <path id="edge-hub-ga" class="topo-line" d="M 382 54 C 412 54, 408 118, 434 118" />
+              <path id="edge-hub-wk" class="topo-line" d="M 382 68 C 408 68, 404 196, 434 196" />
+              <path id="edge-sh-out" class="topo-line active-emerald" d="M 508 72 L 508 232 L 382 232" />
+              <path id="edge-ga-out" class="topo-line" d="M 508 150 L 508 232 L 382 232" />
+              <path id="edge-wk-out" class="topo-line" d="M 434 214 L 382 232" />
+              <path id="edge-hub-out" class="topo-line active-emerald" d="M 290 92 L 290 198" />
+
+              <!-- Node: GitHub App Webhook -->
+              <g id="node-gh" class="topo-node active">
+                <rect x="12" y="18" width="124" height="68" rx="9" fill="#0d1422" stroke="#334155" stroke-width="1.4" />
+                <text x="24" y="40" fill="#22d3ee" font-family="JetBrains Mono, monospace" font-size="10">WEBHOOK</text>
+                <text x="24" y="57" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">GitHub PR</text>
+                <text x="24" y="74" fill="#93a3b8" font-family="JetBrains Mono, monospace" font-size="9.5">HMAC-SHA256</text>
+              </g>
+
+              <!-- Node: Worker + Durable Object -->
+              <g id="node-hub" class="topo-node active">
+                <rect x="198" y="14" width="184" height="78" rx="9" fill="#0d1422" stroke="#334155" stroke-width="1.4" />
+                <text x="212" y="34" fill="#22d3ee" font-family="JetBrains Mono, monospace" font-size="10">EDGE CONTROL PLANE</text>
+                <text x="212" y="52" fill="#f8fafc" font-family="Inter, sans-serif" font-size="13" font-weight="600">Cloudflare Worker + DO</text>
+                <text x="212" y="69" fill="#93a3b8" font-family="JetBrains Mono, monospace" font-size="9.5">SQLite · Cron 15m · App Key</text>
+                <text x="212" y="83" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="9">mints scoped 1h tokens</text>
+              </g>
+
+              <!-- Provider 1: Self-hosted -->
+              <g id="node-sh" class="topo-node active">
+                <rect x="434" y="10" width="154" height="62" rx="9" fill="#0d1422" stroke="#334155" stroke-width="1.4" />
+                <text x="446" y="29" fill="#22d3ee" font-family="JetBrains Mono, monospace" font-size="9.5">WSS /connect</text>
+                <text x="446" y="46" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">self-hosted</text>
+                <text x="446" y="62" fill="#93a3b8" font-family="JetBrains Mono, monospace" font-size="9">checkout + verifier + SVG</text>
+              </g>
+
+              <!-- Provider 2: GitHub Actions -->
+              <g id="node-ga" class="topo-node dimmed">
+                <rect x="434" y="88" width="154" height="62" rx="9" fill="#0d1422" stroke="#334155" stroke-width="1.4" />
+                <text x="446" y="107" fill="#f59e0b" font-family="JetBrains Mono, monospace" font-size="9.5">workflow_dispatch</text>
+                <text x="446" y="124" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">github-actions</text>
+                <text x="446" y="140" fill="#93a3b8" font-family="JetBrains Mono, monospace" font-size="9">private runner repo</text>
+              </g>
+
+              <!-- Provider 3: In-Worker -->
+              <g id="node-wk" class="topo-node dimmed">
+                <rect x="434" y="166" width="154" height="62" rx="9" fill="#0d1422" stroke="#334155" stroke-width="1.4" />
+                <text x="446" y="185" fill="#a78bfa" font-family="JetBrains Mono, monospace" font-size="9.5">Vercel AI SDK</text>
+                <text x="446" y="202" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">worker (diff-only)</text>
+                <text x="446" y="218" fill="#93a3b8" font-family="JetBrains Mono, monospace" font-size="9">zero extra infra</text>
+              </g>
+
+              <!-- Output: GitHub Artifacts -->
+              <g id="node-out" class="topo-node active-emerald">
+                <rect x="198" y="198" width="184" height="72" rx="9" fill="#0d1422" stroke="#334155" stroke-width="1.4" />
+                <text x="212" y="217" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="9.5">VERIFIED PR ARTIFACTS</text>
+                <text x="212" y="234" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">Review + Check + SVG</text>
+                <text x="212" y="250" fill="#93a3b8" font-family="JetBrains Mono, monospace" font-size="9">inline ```suggestion```</text>
+                <text x="212" y="262" fill="#93a3b8" font-family="JetBrains Mono, monospace" font-size="9">orphan pr-review-bot-assets</text>
+              </g>
+
+              <!-- Token isolation callout -->
+              <g id="node-sec" class="topo-node active">
+                <rect x="12" y="128" width="152" height="142" rx="9" fill="#090e18" stroke="#1e293b" stroke-width="1.2" stroke-dasharray="4 3" />
+                <text x="24" y="149" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="9.5">TOKEN BOUNDARY</text>
+                <text x="24" y="170" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="9.5">Runner token:</text>
+                <text x="24" y="184" fill="#22d3ee" font-family="JetBrains Mono, monospace" font-size="9.5">  contents: read</text>
+                <text x="24" y="204" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="9.5">Worker gitToken:</text>
+                <text x="24" y="218" fill="#f59e0b" font-family="JetBrains Mono, monospace" font-size="9.5">  contents: write</text>
+                <text x="24" y="238" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="9.5">Worker commentToken:</text>
+                <text x="24" y="252" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="9.5">  pull_requests: write</text>
+              </g>
+            </svg>
+          </div>
+
+          <div class="telemetry-log" id="telemetry-log" aria-live="polite"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Metrics Strip -->
+    <section class="metrics-strip" aria-label="System specifications">
+      <div class="container">
+        <div class="metrics-grid">
+          <div class="metric-cell">
+            <div class="metric-value">0<span class="unit">keys</span></div>
+            <div class="metric-label" data-i18n="metric.m1Title">Private Keys on Runners</div>
+            <div class="metric-desc" data-i18n="metric.m1Desc">App PEM stays exclusively in Cloudflare Worker secrets; runners get 1h repo-scoped tokens.</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-value">3<span class="unit">+N</span></div>
+            <div class="metric-label" data-i18n="metric.m2Title">Composable Providers</div>
+            <div class="metric-desc" data-i18n="metric.m2Desc">Nest self-hosted WS, GitHub Actions, and multi-model in-Worker AI SDK into arbitrary cascades.</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-value">15<span class="unit">min</span></div>
+            <div class="metric-label" data-i18n="metric.m3Title">Cron Reconciliation</div>
+            <div class="metric-desc" data-i18n="metric.m3Desc">SQLite DO delivery dedupe, leases, retries, and periodic catch-up ensure zero lost PR heads.</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-value">112<span class="unit">tests</span></div>
+            <div class="metric-label" data-i18n="metric.m4Title">Full-Stack Verified</div>
+            <div class="metric-desc" data-i18n="metric.m4Desc">99 unit tests + 13 live wrangler dev E2E suites covering fake GitHub, git remotes &amp; tokens.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Engineering Highlights -->
+    <section id="highlights" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="highlights.kicker">// ENGINEERING ARCHITECTURE</span>
+          <h2 class="section-title" data-i18n="highlights.title">Built like production infrastructure, not a webhook script.</h2>
+          <p class="section-desc" data-i18n="highlights.desc">
+            Every design choice targets high signal-to-noise reviews, strict least-privilege isolation, and operational resilience across private and public repos.
+          </p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-top">
+              <span class="feature-num">[01]</span>
+              <span class="feature-badge">worker/src/providers.js</span>
+            </div>
+            <h3 data-i18n="f1.title">Edge State Machine &amp; Provider Cascade</h3>
+            <p data-i18n="f1.desc">
+              Durable Object SQLite tracks every PR head and command with strict idempotency. Route reviews to your local workstation over outbound WebSocket (zero public ports), fail over to ephemeral GitHub Actions, or fall back to in-Worker Vercel AI SDK models.
+            </p>
+            <div class="feature-spec">
+              <span class="spec-key">cascade</span>: <span class="spec-val">self-hosted</span> <span class="spec-dim">→ (180s) →</span> <span class="spec-warn">github-actions</span> <span class="spec-dim">→</span> <span class="spec-val">worker</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <span class="feature-num">[02]</span>
+              <span class="feature-badge">core/verify.js</span>
+            </div>
+            <h3 data-i18n="f2.title">Adversarial Two-Pass Verifier</h3>
+            <p data-i18n="f2.desc">
+              Before anything hits your PR, an optional independent read-only verifier inspects the checkout to actively disprove first-pass findings — dropping false positives, downgrading noise, stripping faulty suggestions, and failing safe under timeout budgets.
+            </p>
+            <div class="feature-spec">
+              <span class="spec-key">verdict</span>: <span class="spec-val">keep</span> | <span class="spec-warn">downgrade</span> | <span class="spec-dim">drop</span> | <span class="spec-dim">drop_suggestion</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <span class="feature-num">[03]</span>
+              <span class="feature-badge">core/review.js</span>
+            </div>
+            <h3 data-i18n="f3.title">Committable Suggestions &amp; AI Agent Prompts</h3>
+            <p data-i18n="f3.desc">
+              Local, unambiguous fixes ship as single-line or same-hunk multi-line GitHub suggestion blocks with automatic 422 downgrade. Multi-file findings include collapsible “Prompt for AI agents” blocks ready to hand straight to Claude Code or Copilot.
+            </p>
+            <div class="feature-spec">
+              <span class="spec-key">inline</span>: <span class="spec-val">```suggestion```</span> · <span class="spec-key">complex</span>: <span class="spec-val">&lt;details&gt; AI Prompt</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <span class="feature-num">[04]</span>
+              <span class="feature-badge">worker/src/assets.js</span>
+            </div>
+            <h3 data-i18n="f4.title">Private-Repo-Safe Visual PR Diagrams</h3>
+            <p data-i18n="f4.desc">
+              Runners render dual-theme (light/dark) SVGs locally via @webfuse/archify while staying read-only. The Worker sanitizes and atomically commits them to a guarded true-orphan branch (pr-review-bot-assets) and maintains one sticky &lt;picture&gt; comment — zero external image hosts.
+            </p>
+            <div class="feature-spec">
+              <span class="spec-key">branch</span>: <span class="spec-val">orphan</span> · <span class="spec-key">sentinel</span>: <span class="spec-warn">.pr-review-bot-assets</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <span class="feature-num">[05]</span>
+              <span class="feature-badge">core/thread.js · issues.js</span>
+            </div>
+            <h3 data-i18n="f5.title">Multi-Round Memory &amp; Auto-Resolving Threads</h3>
+            <p data-i18n="f5.desc">
+              Injects linked closingIssuesReferences via GraphQL for intent context, tracks prior findings across pushes (fixed / still present / withdrawn), checks human replies against current HEAD, and automatically resolves settled threads.
+            </p>
+            <div class="feature-spec">
+              <span class="spec-key">reply</span> → <span class="spec-val">verify@HEAD</span> → <span class="spec-val">resolveReviewThread()</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <span class="feature-num">[06]</span>
+              <span class="feature-badge">core/repo-config.js</span>
+            </div>
+            <h3 data-i18n="f6.title">Base-Pinned Policy &amp; Merge Gates</h3>
+            <p data-i18n="f6.desc">
+              Reads .github/review-bot.yml strictly from the PR base commit so untrusted PRs can never tamper with rules. Supports ordered negation path_filters, glob-scoped path_instructions, CHECK=off|info|strict|full verdicts, and @bot pause|resume.
+            </p>
+            <div class="feature-spec">
+              <span class="spec-key">CHECK=full</span>: <span class="spec-warn">REQUEST_CHANGES</span> ⇄ <span class="spec-val">APPROVE</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive PR Output Inspector -->
+    <section id="inspector" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="inspector.kicker">// LIVE PR ARTIFACTS</span>
+          <h2 class="section-title" data-i18n="inspector.title">What lands on your Pull Request.</h2>
+          <p class="section-desc" data-i18n="inspector.desc">
+            Switch tabs to inspect real output patterns produced by pr-review-bot — from verified committable suggestions to private-repo dual-theme SVG diagrams and thread resolution.
+          </p>
+        </div>
+
+        <div class="inspector-shell">
+          <div class="inspector-tabs" role="tablist" aria-label="PR artifact previews">
+            <button type="button" class="tab-btn active" data-tab="suggestion" role="tab" aria-selected="true" data-i18n="tab.suggestion">Inline Suggestion + Verifier</button>
+            <button type="button" class="tab-btn" data-tab="prompt" role="tab" aria-selected="false" data-i18n="tab.prompt">Prompt for AI Agents</button>
+            <button type="button" class="tab-btn" data-tab="diagram" role="tab" aria-selected="false" data-i18n="tab.diagram">Visual PR Diagram (Light/Dark)</button>
+            <button type="button" class="tab-btn" data-tab="thread" role="tab" aria-selected="false" data-i18n="tab.thread">Thread Verification &amp; Resolve</button>
+          </div>
+
+          <!-- Tab 1: Suggestion + Verifier -->
+          <div class="tab-panel active" id="panel-suggestion" role="tabpanel">
+            <div class="gh-comment">
+              <div class="gh-comment-head">
+                <div class="gh-author">
+                  <span>sayu-bot</span>
+                  <span class="gh-bot-badge">bot</span>
+                  <span class="mono" style="color:var(--text-muted);font-weight:400;">worker/src/assets.js · lines 193–200</span>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <span class="gh-pill p1">P1 · Blocking</span>
+                  <span class="gh-pill ok">Verifier: KEPT</span>
+                </div>
+              </div>
+              <div class="gh-comment-body">
+                <p data-i18n-html="demo.suggText">
+                  <strong>[P1] Scoped installation token downgrades <code>pull_requests</code> to <code>read</code> before posting a PR issue comment.</strong><br />
+                  GitHub requires <code>pull_requests: write</code> on fine-grained installation tokens to call <code>POST /issues/{pr}/comments</code> on a Pull Request; requesting <code>pull_requests: read</code> triggers <code>403 Resource not accessible by integration</code>.
+                </p>
+                <div class="gh-diff-block">
+                  <div class="gh-diff-bar">
+                    <span>Suggested change</span>
+                    <span class="commit-btn-mock">Commit suggestion</span>
+                  </div>
+                  <div class="diff-line del">- const { token } = await app.installationToken(inst, repo, undefined, {</div>
+                  <div class="diff-line del">-   contents: 'write', issues: 'write', pull_requests: 'read', metadata: 'read',</div>
+                  <div class="diff-line del">- });</div>
+                  <div class="diff-line add">+ const { token: gitToken } = await app.installationToken(inst, repo, undefined, {</div>
+                  <div class="diff-line add">+   contents: 'write', pull_requests: 'read', metadata: 'read',</div>
+                  <div class="diff-line add">+ });</div>
+                  <div class="diff-line add">+ // Mint a separate least-privilege token for sticky PR comments after git commit</div>
+                  <div class="diff-line add">+ const { token: commentToken } = await app.installationToken(inst, repo, undefined, {</div>
+                  <div class="diff-line add">+   pull_requests: 'write', issues: 'write', metadata: 'read',</div>
+                  <div class="diff-line add">+ });</div>
+                </div>
+                <div class="verifier-strip">
+                  <div><span class="t-info">[verifier:pass2]</span> Checked 3 first-pass candidates against checkout @ <code>b569a7b</code> (read-only)</div>
+                  <div><span class="t-ok">✓ KEPT</span> F1 (P1) — confirmed <code>upsertStickyComment</code> calls <code>POST /issues/:pr/comments</code> with <code>pull_requests: read</code></div>
+                  <div><span class="t-warn">↓ DROPPED</span> F2 (P2) — false positive: <code>installationToken()</code> cache key already includes sorted permissions JSON</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: AI Agent Prompt -->
+          <div class="tab-panel" id="panel-prompt" role="tabpanel">
+            <div class="gh-comment">
+              <div class="gh-comment-head">
+                <div class="gh-author">
+                  <span>sayu-bot</span>
+                  <span class="gh-bot-badge">bot</span>
+                  <span class="mono" style="color:var(--text-muted);font-weight:400;">core/diagram.js · line 238</span>
+                </div>
+                <span class="gh-pill amber">P2 · Multi-file fix</span>
+              </div>
+              <div class="gh-comment-body">
+                <p data-i18n-html="demo.promptText">
+                  <strong>[P2] Symlink traversal when staging schemas inside an untrusted PR checkout.</strong><br />
+                  If a PR replaces <code>.pr-review/archify-schemas</code> with a symlink pointing outside the checkout, <code>copyFileSync</code> writes outside the workspace. Remove existing symlink entries before creating directories and staging files.
+                </p>
+                <details class="gh-details" open>
+                  <summary>🤖 Prompt for AI agents</summary>
+                  <pre>In `core/diagram.js` (`stageArchifySchemas`):
+1. Before calling `mkdirSync` / `copyFileSync` into `.pr-review/archify-schemas`, inspect both `.pr-review` and `.pr-review/archify-schemas` with `lstatSync`.
+2. If either path exists as a symlink or non-directory file, unlink/remove it with `rmSync(..., { recursive: true, force: true })` before recreating real directories.
+3. Also unlink any symlink target file inside the schema dir before writing, and verify resolved `realpathSync` stays inside `checkoutDir`.
+4. Add a regression test in `test/diagram.test.mjs` creating a symlink pointing to an outside temp directory and asserting the outside target is untouched.</pre>
+                </details>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Visual PR Diagram -->
+          <div class="tab-panel" id="panel-diagram" role="tabpanel">
+            <div class="gh-comment">
+              <div class="gh-comment-head">
+                <div class="gh-author">
+                  <span>sayu-bot</span>
+                  <span class="gh-bot-badge">bot</span>
+                  <span class="mono" style="color:var(--text-muted);font-weight:400;">sticky comment · branch: pr-review-bot-assets</span>
+                </div>
+                <span class="gh-pill cyan">Camo-safe · Private Repo Ready</span>
+              </div>
+              <div class="gh-comment-body">
+                <div class="diagram-toolbar">
+                  <div class="mono" style="font-size:12px;color:var(--text-muted);">
+                    &lt;picture&gt;&lt;source media="(prefers-color-scheme: dark)" srcset=".../raw/pr-review-bot-assets/pr-20/arch-dark.svg"&gt;
+                  </div>
+                  <div class="theme-switch" role="group" aria-label="Diagram theme preview">
+                    <button type="button" class="active" data-dtheme="dark">Dark SVG</button>
+                    <button type="button" data-dtheme="light">Light SVG</button>
+                  </div>
+                </div>
+                <div class="diagram-canvas theme-dark" id="diagram-canvas">
+                  <svg id="archify-preview-svg" viewBox="0 0 860 250" role="img" aria-label="Dual-theme architecture diagram preview">
+                    <!-- Rendered dynamically by app.js for crisp dark/light SVG parity -->
+                  </svg>
+                </div>
+                <p class="mono" style="font-size:11.5px;color:var(--text-dim);margin:12px 0 0;">
+                  <sub>Visual walkthrough for commit <code>b569a7b</code> · Stored on orphan branch <code>pr-review-bot-assets</code> · Zero external CDN</sub>
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 4: Thread Resolution -->
+          <div class="tab-panel" id="panel-thread" role="tabpanel">
+            <div class="thread-stack">
+              <div class="thread-item">
+                <div class="thread-meta">
+                  <strong style="color:#f8fafc;">stkevintan</strong>
+                  <span>commented on commit <code>46e6564</code></span>
+                </div>
+                <div style="font-size:13.5px;">
+                  Fixed in <code>46e6564</code> — <code>ensureRealDir</code> now replaces symlinks/files on <code>.pr-review</code> and <code>archify-schemas</code>, and added a symlink traversal regression test.
+                </div>
+              </div>
+
+              <div class="thread-item resolved">
+                <div class="thread-meta">
+                  <strong style="color:#f8fafc;">sayu-bot</strong>
+                  <span class="gh-bot-badge">bot</span>
+                  <span class="gh-pill ok">Confirmed Fixed · Thread Auto-Resolved</span>
+                </div>
+                <div style="font-size:13.5px;color:#d1d9e0;">
+                  Confirmed fixed at <code>46e6564</code>. Verified <code>ensureRealDir</code> checks <code>lstatSync</code> and strips symlinks before staging, and <code>test/diagram.test.mjs</code> covers outside-checkout symlink targets. Resolving this thread.
+                </div>
+              </div>
+
+              <div class="thread-item">
+                <div class="thread-meta">
+                  <strong style="color:#f8fafc;">pr-review-bot</strong>
+                  <span class="gh-pill ok">Check: SUCCESS</span>
+                  <span class="gh-pill ok">Review: APPROVED</span>
+                </div>
+                <div class="mono" style="font-size:12.5px;color:var(--emerald);">
+                  No issues found for 46e6564. · 0 unresolved threads · Previous findings: 1/1 fixed.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Zero-Trust Security Matrix -->
+    <section id="security" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="sec.kicker">// ZERO-TRUST SECURITY BOUNDARY</span>
+          <h2 class="section-title" data-i18n="sec.title">Strict privilege separation by construction.</h2>
+          <p class="section-desc" data-i18n="sec.desc">
+            Untrusted PR code never touches your App private key, never runs in a shell, and never gets write access to repository contents.
+          </p>
+        </div>
+
+        <div class="matrix-wrap">
+          <table class="matrix-table">
+            <thead>
+              <tr>
+                <th data-i18n="sec.colComponent">Component</th>
+                <th data-i18n="sec.colKey">App Private Key</th>
+                <th data-i18n="sec.colContents">contents Scope</th>
+                <th data-i18n="sec.colPR">pull_requests / issues</th>
+                <th data-i18n="sec.colExec">Execution Sandbox</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong class="mono">Cloudflare Worker (Hub)</strong></td>
+                <td><span class="perm-badge perm-write">Worker Secret Only</span></td>
+                <td><span class="perm-badge perm-write">write (gitToken only)</span></td>
+                <td><span class="perm-badge perm-write">write (split commentToken)</span></td>
+                <td class="mono" style="font-size:12px;color:var(--text-muted);">HMAC-SHA256 webhook verify · short-lived token minting</td>
+              </tr>
+              <tr>
+                <td><strong class="mono">Self-Hosted / Actions Runner</strong></td>
+                <td><span class="perm-badge perm-deny">Never Present</span></td>
+                <td><span class="perm-badge perm-read">read (1h repo-scoped)</span></td>
+                <td><span class="perm-badge perm-write">write (review / check)</span></td>
+                <td class="mono" style="font-size:12px;color:var(--text-muted);">GIT_CONFIG_* header auth · token scrubbed from errors</td>
+              </tr>
+              <tr>
+                <td><strong class="mono">LLM Reviewer / Verifier</strong></td>
+                <td><span class="perm-badge perm-deny">Never Present</span></td>
+                <td><span class="perm-badge perm-strict">Read-Only Checkout</span></td>
+                <td><span class="perm-badge perm-deny">No API Token</span></td>
+                <td class="mono" style="font-size:12px;color:var(--text-muted);">No Bash · Read/Grep/Glob only · minimal scrubbed env</td>
+              </tr>
+              <tr>
+                <td><strong class="mono">PR Config &amp; SVG Assets</strong></td>
+                <td><span class="perm-badge perm-deny">Untrusted Input</span></td>
+                <td><span class="perm-badge perm-strict">Base Commit Pinned</span></td>
+                <td><span class="perm-badge perm-strict">Marker-Guarded Orphan</span></td>
+                <td class="mono" style="font-size:12px;color:var(--text-muted);">Symlink neutralization · strict SVG script/URL sanitizer</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="security-invariants">
+          <div class="inv-card">
+            <h4>01 · BASE-COMMIT CONFIG PINNING</h4>
+            <p data-i18n-html="sec.inv1"><code>.github/review-bot.yml</code> is always loaded from the PR's base SHA — a fork PR cannot disable verification, exclude sensitive paths, or inject custom prompt instructions.</p>
+          </div>
+          <div class="inv-card">
+            <h4>02 · ZERO SHELL EXECUTION</h4>
+            <p data-i18n-html="sec.inv2">The reviewer has no Bash tool and never executes project code. Diffs and commit logs are staged as local files inside the checkout with a stripped environment.</p>
+          </div>
+          <div class="inv-card">
+            <h4>03 · DUAL-TOKEN LEAST PRIVILEGE</h4>
+            <p data-i18n-html="sec.inv3">Diagram publishing mints separate <code>gitToken</code> (<code>contents: write</code>) and <code>commentToken</code> (<code>pull_requests: write</code>) tokens, refusing default branches or unmarked branches.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Deploy & Config Generator -->
+    <section id="deploy" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="deploy.kicker">// DEPLOY IN 5 MINUTES</span>
+          <h2 class="section-title" data-i18n="deploy.title">Pick your topology. Copy your exact config.</h2>
+          <p class="section-desc" data-i18n="deploy.desc">
+            Start with zero extra infrastructure inside Cloudflare Workers, or pair with a self-hosted runner for full-repo checkouts, adversarial verification, and SVG diagrams.
+          </p>
+        </div>
+
+        <div class="deploy-grid">
+          <div class="config-panel">
+            <div class="config-group">
+              <label class="group-title" data-i18n="deploy.providerLabel">1. Provider Topology</label>
+              <div class="provider-cards" role="radiogroup" aria-label="Provider topology">
+                <button type="button" class="provider-option active" data-prov="cascade">
+                  <strong>Hybrid Cascade (Recommended)</strong>
+                  <span data-i18n="deploy.provCascadeDesc">Self-hosted first → GitHub Actions after 180s → in-Worker fallback.</span>
+                </button>
+                <button type="button" class="provider-option" data-prov="self-hosted">
+                  <strong>Self-Hosted Runner (Docker / Node 22)</strong>
+                  <span data-i18n="deploy.provSelfDesc">Outbound WebSocket, no public IP, full checkout + Claude Code.</span>
+                </button>
+                <button type="button" class="provider-option" data-prov="worker">
+                  <strong>In-Worker Only (Zero Extra Infra)</strong>
+                  <span data-i18n="deploy.provWorkerDesc">Diff-only review via Vercel AI SDK (Anthropic / Gemini / OpenAI).</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="config-group">
+              <label class="group-title" data-i18n="deploy.featuresLabel">2. Feature Switches</label>
+              <div class="toggle-list">
+                <label class="toggle-row">
+                  <span><code class="spec-key">CHECK=full</code> · <span data-i18n="deploy.optCheck">REQUEST_CHANGES / APPROVE gate</span></span>
+                  <input type="checkbox" id="opt-check" checked />
+                </label>
+                <label class="toggle-row">
+                  <span><code class="spec-key">REVIEW_VERIFY=all</code> · <span data-i18n="deploy.optVerify">Adversarial second-pass verifier</span></span>
+                  <input type="checkbox" id="opt-verify" checked />
+                </label>
+                <label class="toggle-row">
+                  <span><code class="spec-key">DIAGRAMS=on</code> · <span data-i18n="deploy.optDiagram">Orphan-branch SVG walkthrough</span></span>
+                  <input type="checkbox" id="opt-diagram" checked />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-stack">
+            <div class="code-box">
+              <div class="code-box-head">
+                <span>worker/wrangler.jsonc (vars)</span>
+                <button type="button" class="copy-btn" data-copy="code-wrangler">Copy</button>
+              </div>
+              <pre id="code-wrangler"></pre>
+            </div>
+
+            <div class="code-box" id="box-runner">
+              <div class="code-box-head">
+                <span id="runner-box-title">Self-Hosted Runner (Docker)</span>
+                <button type="button" class="copy-btn" data-copy="code-runner">Copy</button>
+              </div>
+              <pre id="code-runner"></pre>
+            </div>
+
+            <div class="code-box">
+              <div class="code-box-head">
+                <span>.github/review-bot.yml (base branch)</span>
+                <button type="button" class="copy-btn" data-copy="code-repocfg">Copy</button>
+              </div>
+              <pre id="code-repocfg"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="mono">
+        <strong>pr-review-bot</strong> · MIT License · Node 22 + Cloudflare Workers + Claude Code
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/stkevintan/pr-review-bot" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/stkevintan/pr-review-bot/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a>
+        <a href="https://github.com/stkevintan/pr-review-bot/blob/main/docs/DESIGN.md" target="_blank" rel="noopener noreferrer">DESIGN.md</a>
+        <a href="https://github.com/stkevintan/pr-review-bot/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

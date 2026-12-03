@@ -1,5 +1,7 @@
 # pr-review-bot
 
+> **Product page & interactive architecture demo:** https://stkevintan.github.io/pr-review-bot/
+
 An LLM pull request reviewer that posts as your own GitHub App. GitHub's webhooks land on a Cloudflare
 Worker, which keeps every review as a task in a Durable Object and hands it to a **provider**:
 
