@@ -190,7 +190,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
           answer = { status: 'still_present', reply: 'app.js:2 still adds 1.' };
         } else {
           const refs = [...prompt.matchAll(/^- Finding #(\d+) /gm)].map(m => Number(m[1]));
-          answer = { summary: 'Diff-only review.', comments: [{ path: 'app.js', start_line: null, line: 1, severity: 'note', body: '**[P3] magic number** x', suggestion: null }],
+          answer = { summary: 'Diff-only review.', comments: [{ path: 'app.js', start_line: null, line: 1, severity: 'note', body: '**[P3] magic number** x', suggestion: null, agent_prompt: null }],
             previous: refs.map(ref => ({ ref, status: 'still_present', note: 'unchanged' })), validation: 'Diff only.' };
         }
         const usage = { input_tokens: 10, output_tokens: 10 };

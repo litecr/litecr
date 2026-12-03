@@ -11,7 +11,7 @@ import { previousSection, BASE_MERGED_NOTE } from './history.js';
 import { formatLinkedIssues } from './issues.js';
 import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.js';
 
-export { diffLines, diffHunks, formatSuggestion, parseResult, reviewBody } from './task.js';
+export { diffLines, diffHunks, formatSuggestion, formatAgentPrompt, parseResult, reviewBody } from './task.js';
 
 /**
  * @param {{repo: string, pr: number, trigger: 'auto'|'command'|'rerun'|'thread'|'pause'|'resume', commentId?: number}} task

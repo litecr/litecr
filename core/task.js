@@ -229,6 +229,8 @@ const defang = s => String(s ?? '').replace(/pr-review-bot:v1/gi, 'pr-review-bot
 
 const MAX_SUGGESTION_CHARS = 4000;
 const MAX_SUGGESTION_LINES = 40;
+const MAX_AGENT_PROMPT_CHARS = 4000;
+const MAX_AGENT_PROMPT_LINES = 60;
 
 // Hunks (new-file numbering) per file: each hunk is a Set of valid RIGHT-side line numbers.
 // Multi-line comments (start_line..line) must lie inside the same hunk for GitHub to accept them.
@@ -299,17 +301,40 @@ export function formatSuggestion(suggestion, { asSuggestion = true } = {}) {
   return `${fence}${lang}\n${safe}\n${fence}`;
 }
 
-function appendSuggestion(body, suggestion, { asSuggestion = true } = {}) {
+/**
+ * Formats a self-contained fix prompt for coding agents inside a collapsible `<details>` block.
+ * Wraps the text in a fenced block longer than any backtick run inside it so GitHub shows a
+ * one-click Copy button and embedded HTML such as `</details>` cannot break out of the disclosure.
+ */
+export function formatAgentPrompt(agentPrompt) {
+  if (typeof agentPrompt !== 'string') return '';
+  const text = agentPrompt.replace(/\r\n?/g, '\n').trim();
+  if (!text) return '';
+  if (text.length > MAX_AGENT_PROMPT_CHARS) return '';
+  if (text.split('\n').length > MAX_AGENT_PROMPT_LINES) return '';
+  const safe = defang(text);
+  // Never emit a copyable agent prompt if defang altered it with a zero-width space.
+  if (safe !== text) return '';
+  const fence = '`'.repeat(Math.max(3, maxBacktickRun(safe) + 1));
+  return `<details>\n<summary>🤖 Prompt for AI agents</summary>\n\n${fence}text\n${safe}\n${fence}\n\n</details>`;
+}
+
+function appendCommentExtras(body, { suggestion = null, agentPrompt = null, asSuggestion = true } = {}) {
   const raw = String(body ?? '');
   let text = defang(raw);
   const hadHandwritten = /^`{3,}\s*suggestion\b/m.test(text);
   // Disarm any hand-written suggestion fence when downgraded from multi-line or when defang altered body
   // so one-click apply can never commit a zero-width space or apply multi-line code to a single line.
   if (!asSuggestion || text !== raw) text = text.replace(/^(`{3,})\s*suggestion\b/gm, '$1');
-  if (typeof suggestion !== 'string') return text;
-  if (hadHandwritten) return text;
-  const block = formatSuggestion(suggestion, { asSuggestion });
-  return block ? `${text.trimEnd()}\n\n${block}` : text;
+  if (typeof suggestion === 'string' && !hadHandwritten) {
+    const block = formatSuggestion(suggestion, { asSuggestion });
+    if (block) text = `${text.trimEnd()}\n\n${block}`;
+  }
+  if (typeof agentPrompt === 'string' && !/<summary>\s*[^<\n]*Prompt for AI agents/i.test(text)) {
+    const promptBlock = formatAgentPrompt(agentPrompt);
+    if (promptBlock) text = `${text.trimEnd()}\n\n${promptBlock}`;
+  }
+  return text;
 }
 
 /** Splits the model's findings into inline comments (on a diff line/hunk) and the rest. */
@@ -321,6 +346,7 @@ export function anchor({ diff, summary, comments }, head) {
     const severity = c.severity === 'note' ? 'note' : 'blocking';
     const rawBody = String(c.body ?? '');
     const suggestion = typeof c.suggestion === 'string' ? c.suggestion : null;
+    const agentPrompt = typeof c.agent_prompt === 'string' ? c.agent_prompt : null;
     const hunk = c.path && Number.isInteger(line) ? (hunks[c.path] || []).find(h => h.has(line)) : null;
     if (hunk) {
       const rawStart = c.start_line != null && c.start_line !== '' ? Number(c.start_line) : null;
@@ -334,9 +360,10 @@ export function anchor({ diff, summary, comments }, head) {
         line,
         side: 'RIGHT',
         ...(validMulti ? { start_line: rawStart, start_side: 'RIGHT' } : {}),
-        body: appendSuggestion(rawBody, suggestion, { asSuggestion }),
+        body: appendCommentExtras(rawBody, { suggestion, agentPrompt, asSuggestion }),
         rawBody,
         suggestion,
+        agentPrompt,
         severity,
       };
       inline.push(entry);
@@ -435,7 +462,7 @@ function reviewCommentPayload(c, { allowMultiLine = true } = {}) {
   // If a multi-line comment is downgraded to single-line on retry, demote its suggestion (structured or
   // hand-written) to a plain fenced block so one-click apply cannot overwrite a single line with multi-line code.
   const body = !allowMultiLine && c.start_line != null
-    ? appendSuggestion(c.rawBody ?? c.body, c.suggestion, { asSuggestion: false })
+    ? appendCommentExtras(c.rawBody ?? c.body, { suggestion: c.suggestion, agentPrompt: c.agentPrompt, asSuggestion: false })
     : defang(c.body);
   return { path: c.path, line: c.line, side: c.side, body };
 }
