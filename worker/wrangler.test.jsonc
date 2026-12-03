@@ -1,7 +1,7 @@
-// Used by test/e2e.mjs with `wrangler dev` only (GitHub is a local fake there).
+// Used by test/e2e.ts with `wrangler dev` only (GitHub is a local fake there).
 {
   "name": "pr-review-bot-test",
-  "main": "src/index.js",
+  "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],

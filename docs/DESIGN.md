@@ -39,10 +39,10 @@ GitHub App webhook
 
 ```
 litecr/                   （公开，MIT）
-  worker/                 Worker + DO：入口、调度（providers.js）、对账、token 签发
+  worker/                 Worker + DO：入口、调度（providers.ts）、对账、token 签发
   core/                   审查核心：runTask(task, {token, config}) → 发 review
   runner/                 self-hosted provider：WebSocket 客户端 + 并发控制 + 通知
-  cli.js                  `runner`（self-hosted 常驻）/ `run-task <id>`（Actions 里跑一个任务）
+  cli.ts                  `runner`（self-hosted 常驻）/ `run-task <id>`（Actions 里跑一个任务）
   .github/workflows/review.yml   GitHub Actions provider：可复用 workflow（workflow_call）
   examples/runner-repo/   runner 仓库的 workflow 示例
   Dockerfile              core + runner + git + claude CLI
