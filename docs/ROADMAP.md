@@ -98,9 +98,9 @@ in-Worker provider 通过 Vercel AI SDK 接任意模型：`anthropic:` / `google
 ## 后续：GitHub 原生 `suggestion` 一键代码建议块（已完成，#16）
 
 - `RESULT_SCHEMA` 在每条 inline comment 中支持可选（可空，兼容 OpenAI strict structured outputs）的 `start_line` 和 `suggestion` 字段；对局部、确定、可直接提交的修改自动渲染为 GitHub 原生 ```` ```suggestion ```` 块（支持单行、多行同 hunk 范围、删除行 `""`，并自动适配嵌套反引号长度）。
+- 严格防坏建议：`diffHunks` 校验 `start_line..line` 必须位于同一 diff hunk；跨 hunk 或 GitHub 422 拒绝多行范围时，仅降级受影响的多行评论为单行并把其 suggestion 退化为普通代码块（绝不让多行替换代码作为单行一键建议破坏周围代码），单行建议与审查结论（`APPROVE`/`REQUEST_CHANGES`）不受牵连。
 
 ## 后续：复杂 Finding 附 `Prompt for AI agents`
 
 - `RESULT_SCHEMA` 在每条 comment 中支持可选（可空）的 `agent_prompt` 字段；对跨文件或无法写成局部 `suggestion` 的问题，在 inline 评论末尾自动渲染可折叠的 `<details><summary>🤖 Prompt for AI agents</summary>` 文本代码块（自带 GitHub 一键复制按钮、动态反引号围栏和 `defang` 安全防护），方便直接交给 coding agent 修复。
-- 严格防坏建议：`diffHunks` 校验 `start_line..line` 必须位于同一 diff hunk；跨 hunk 或 GitHub 422 拒绝多行范围时，仅降级受影响的多行评论为单行并把其 suggestion 退化为普通代码块（绝不让多行替换代码作为单行一键建议破坏周围代码），单行建议与审查结论（`APPROVE`/`REQUEST_CHANGES`）不受牵连。
 
