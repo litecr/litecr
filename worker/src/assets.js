@@ -190,27 +190,33 @@ export async function publishDiagram({ app, installationId, repo, pr, branch, bo
   }
 
   const inst = installationId || await app.repoInstallation(repo);
-  const { token } = await app.installationToken(inst, repo, undefined, {
+  // Keep git writes and PR comment writes on separate least-privilege tokens: GitHub requires
+  // `pull_requests: write` (not only `issues: write`) to post/edit `/issues/{pr}/comments` on a PR.
+  const { token: gitToken } = await app.installationToken(inst, repo, undefined, {
     contents: 'write',
-    issues: 'write',
     pull_requests: 'read',
     metadata: 'read',
   });
 
   // Never touch the repository's default branch regardless of configuration.
-  const repoInfo = await app.request('GET', `/repos/${repo}`, { token });
+  const repoInfo = await app.request('GET', `/repos/${repo}`, { token: gitToken });
   if (repoInfo?.default_branch && repoInfo.default_branch.toLowerCase() === safeBranch.toLowerCase()) {
     throw new Error(`refusing to push diagrams to default branch "${safeBranch}"`);
   }
 
   // Revision fence: do not publish diagrams to a closed PR or overwrite a newer push's sticky diagram.
-  const prInfo = await app.request('GET', `/repos/${repo}/pulls/${pr}`, { token });
+  const prInfo = await app.request('GET', `/repos/${repo}/pulls/${pr}`, { token: gitToken });
   if (prInfo?.state !== 'open') return { skipped: 'closed' };
   if (prInfo?.head?.sha && prInfo.head.sha !== bundle.head) {
     return { skipped: 'superseded by a newer head' };
   }
 
-  const published = await commitOrphanAssets({ app, token, repo, pr, branch: safeBranch, bundle });
+  const published = await commitOrphanAssets({ app, token: gitToken, repo, pr, branch: safeBranch, bundle });
+  const { token: commentToken } = await app.installationToken(inst, repo, undefined, {
+    pull_requests: 'write',
+    issues: 'write',
+    metadata: 'read',
+  });
   const body = composeDiagramComment({
     diagram: bundle,
     repo,
@@ -219,6 +225,6 @@ export async function publishDiagram({ app, installationId, repo, pr, branch, bo
     branch: safeBranch,
     webBase: webBaseFromApi(api),
   });
-  const comment = await upsertStickyComment({ app, token, repo, pr, bot, body });
+  const comment = await upsertStickyComment({ app, token: commentToken, repo, pr, bot, body });
   return { ...published, ...comment, branch: safeBranch };
 }

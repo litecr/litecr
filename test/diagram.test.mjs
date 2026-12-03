@@ -457,6 +457,8 @@ test('publishDiagram creates true orphan branch, updates in place, guards marker
     assert.equal(pr1Tree1.length, first.diagram.assets.length);
     const stickyComments1 = Object.values(gh.s.comments).filter(c => c.body.includes(DIAGRAM_MARKER));
     assert.equal(stickyComments1.length, 1);
+    assert.ok(gh.s.tokenPermissions.some(pm => pm.contents === 'write' && pm.pull_requests === 'read'));
+    assert.ok(gh.s.tokenPermissions.some(pm => pm.pull_requests === 'write' && pm.issues === 'write' && pm.contents !== 'write'));
 
     // Repeating the exact same bundle makes no new commit and no redundant comment PATCH.
     const r1Same = await publishDiagram({

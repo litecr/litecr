@@ -511,7 +511,7 @@ export class Hub extends DurableObject {
   async handleControl(ev) {
     try {
       const inst = ev.installationId || await this.app.repoInstallation(ev.repo);
-      const { token } = await this.app.installationToken(inst, ev.repo, undefined, { issues: 'write', pull_requests: 'read', metadata: 'read' });
+      const { token } = await this.app.installationToken(inst, ev.repo, undefined, { issues: 'write', pull_requests: 'write', metadata: 'read' });
       const gh = github({ token, api: this.cfg.api, userAgent: this.cfg.bot });
       const config = { bot: this.cfg.bot, botLogin: `${this.cfg.bot}[bot]`, command: this.cfg.command, api: this.cfg.api };
       const r = await runControlTask(ev, { gh, config });

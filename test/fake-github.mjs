@@ -108,20 +108,29 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         { id: 3, account: { login: 'paused', type: 'User' }, suspended_at: '2026-01-01T00:00:00Z' }, { id: 1, account: { login: 'acme', type: 'User' } }]);
       if (req.method === 'POST' && /^\/app\/installations\/[23]\/access_tokens$/.test(p)) { s.calls.push('denied ' + p); return json(res, 403, { message: 'This installation has been suspended' }); }
       if (req.method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) {
-        (s.tokenPermissions ||= []).push(body?.permissions || {});
-        return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
+        const perms = body?.permissions || {};
+        const token = `inst-token-${s.nextId++}`;
+        (s.tokenPermissions ||= []).push(perms);
+        (s.tokensByValue ||= {})[token] = perms;
+        return json(res, 201, { token, expires_at: new Date(Date.now() + 3600e3).toISOString() });
       }
+      const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const tokenPerms = s.tokensByValue?.[bearer];
+      const forbidPrComment = () => tokenPerms && tokenPerms.pull_requests !== 'write';
+      const forbidGitWrite = () => tokenPerms && tokenPerms.contents !== 'write';
       if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/installation$/.test(p)) return json(res, 200, { id: 1 });
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)$/)) && req.method === 'GET') {
         return json(res, 200, s.repos[m[1]] || { full_name: m[1], default_branch: 'main' });
       }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/blobs$/)) && req.method === 'POST') {
+        if (forbidGitWrite()) return json(res, 403, { message: 'Resource not accessible by integration' });
         const content = body?.encoding === 'base64' ? Buffer.from(body.content || '', 'base64').toString('utf8') : String(body?.content ?? '');
         const sha = gitBlobSha(content);
         s.git.blobs[sha] = content;
         return json(res, 201, { sha });
       }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/trees$/)) && req.method === 'POST') {
+        if (forbidGitWrite()) return json(res, 403, { message: 'Resource not accessible by integration' });
         const flat = body?.base_tree ? flattenTree(body.base_tree) : new Map();
         for (const item of body?.tree || []) {
           if (item.sha === null) flat.delete(item.path);
@@ -135,6 +144,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         return json(res, 200, { sha: m[2], tree, truncated: false });
       }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/commits$/)) && req.method === 'POST') {
+        if (forbidGitWrite()) return json(res, 403, { message: 'Resource not accessible by integration' });
         const parents = (body?.parents || []).map(sha => ({ sha }));
         const sha = sha1(JSON.stringify({ message: body?.message, tree: body?.tree, parents, n: s.nextId++ }));
         const commit = { sha, message: body?.message || '', tree: { sha: body?.tree }, parents };
@@ -153,6 +163,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         return json(res, 404, { message: 'Not Found' });
       }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs$/)) && req.method === 'POST') {
+        if (forbidGitWrite()) return json(res, 403, { message: 'Resource not accessible by integration' });
         if (s.failNextRefCreate > 0) { s.failNextRefCreate--; return json(res, 422, { message: 'Reference already exists' }); }
         if (s.git.refs[body?.ref]) return json(res, 422, { message: 'Reference already exists' });
         const ref = { ref: body.ref, object: { sha: body.sha, type: 'commit' } };
@@ -160,6 +171,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         return json(res, 201, ref);
       }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs\/(.+)$/)) && req.method === 'PATCH') {
+        if (forbidGitWrite()) return json(res, 403, { message: 'Resource not accessible by integration' });
         const refPath = 'refs/' + m[2].split('/').map(decodeURIComponent).join('/');
         if (!s.git.refs[refPath]) return json(res, 404, { message: 'Not Found' });
         if (s.failNextRefPatch > 0) { s.failNextRefPatch--; return json(res, 422, { message: 'Update is not a fast forward' }); }
@@ -178,7 +190,8 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/reviews$/))) {
         const list = s.reviews[`${m[1]}#${m[2]}`] ||= [];
         if (req.method === 'GET') return json(res, 200, list);
-        if (req.headers.authorization !== 'Bearer inst-token') return json(res, 401, { message: 'bad token' });
+        if (bearer !== 'inst-token' && !tokenPerms) return json(res, 401, { message: 'bad token' });
+        if (forbidPrComment()) return json(res, 403, { message: 'Resource not accessible by integration' });
         if (s.refuseVerdicts && body.event !== 'COMMENT') return json(res, 422, { message: 'Can not approve your own pull request' });
         for (const c of body.comments || []) {
           if (c.start_line !== undefined) {
@@ -233,12 +246,14 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         return json(res, 200, page > 1 ? [] : Object.values(s.comments).filter(c => c.pr === key));
       }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/)) && req.method === 'POST') {
+        if (forbidPrComment()) return json(res, 403, { message: 'Resource not accessible by integration' });
         const id = s.nextId++;
         const c = { id, body: body.body, user: { login: BOT_LOGIN, type: 'Bot' }, created_at: new Date().toISOString(), pr: `${m[1]}#${m[2]}` };
         s.comments[id] = c;
         return json(res, 201, c);
       }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/)) && req.method === 'PATCH') {
+        if (forbidPrComment()) return json(res, 403, { message: 'Resource not accessible by integration' });
         const c = s.comments[m[1]];
         if (!c) return json(res, 404, { message: 'Not Found' });
         c.body = body.body;
@@ -250,6 +265,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)\/reactions$/))) {
         const list = s.reactions[m[1]] ||= [];
         if (req.method === 'GET') return json(res, 200, list.filter(r => !u.searchParams.get('content') || r.content === u.searchParams.get('content')));
+        if (forbidPrComment()) return json(res, 403, { message: 'Resource not accessible by integration' });
         list.push({ content: body.content, user: { login: BOT_LOGIN } }); return json(res, 201, {});
       }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/collaborators\/([^/]+)\/permission$/))) {

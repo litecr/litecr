@@ -390,8 +390,8 @@ try {
     assert.equal(sticky1.length, 1);
     assert.match(sticky1[0].body, new RegExp(head7.slice(0, 7)));
     assert.match(sticky1[0].body, /\/acme\/app\/raw\/pr-review-bot-assets\/pr-1\//);
-    // Runner tokens stay strictly contents: read; only Worker asset-publish tokens get contents: write.
-    assert.ok(gh.s.tokenPermissions.filter(pm => pm.pull_requests === 'write' && pm.issues === 'write').every(pm => pm.contents === 'read'));
+    // Runner and comment tokens never carry contents: write; only Worker git-publish tokens get contents: write.
+    assert.ok(gh.s.tokenPermissions.filter(pm => pm.pull_requests === 'write' && pm.issues === 'write').every(pm => pm.contents !== 'write'));
 
     // Second push with an updated diagram advances the orphan branch and updates the sticky comment in place.
     process.env.FAKE_DIAGRAM = JSON.stringify({
