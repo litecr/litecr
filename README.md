@@ -1,7 +1,12 @@
-# pr-review-bot
+# LiteCR
 
-An LLM pull request reviewer that posts as your own GitHub App. GitHub's webhooks land on a Cloudflare
-Worker, which keeps every review as a task in a Durable Object and hands it to a **provider**:
+**Self-hosted, zero-SaaS LLM pull request review engine** that runs as your own GitHub App (formerly `pr-review-bot`).
+
+- **Website & Interactive Config Generator:** [https://litecr.github.io/](https://litecr.github.io/)
+- **Organization:** [github.com/litecr](https://github.com/litecr)
+- **Design Notes (Chinese):** [docs/DESIGN.md](docs/DESIGN.md)
+
+GitHub's webhooks land on a Cloudflare Worker, which keeps every review as a task in a SQLite Durable Object and hands it to a **provider**:
 
 - **self-hosted**: a long-running runner (Docker or plain Node) on any machine with outbound HTTPS. It
   holds a WebSocket to the Worker, so it needs no public address.
@@ -50,8 +55,6 @@ What it does:
 The reviewer is [Claude Code](https://docs.claude.com/en/docs/claude-code) in non-interactive mode, run in a
 checkout of the PR with read-only tools: it reads code and git history, and it never changes or runs it.
 Repositories can add rules in `AGENTS.md`, `CLAUDE.md`, `.github/review-bot.md`, or `.github/review-bot.yml`.
-
-Design notes (Chinese): [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Repository configuration (`.github/review-bot.yml`)
 
@@ -144,10 +147,10 @@ for `after` seconds, or failed it. Cascades nest.
 ### 3a. Self-hosted runner
 
 ```sh
-docker build -t pr-review-bot .
+docker build -t litecr .
 docker run -d --restart unless-stopped \
-  -e WORKER_URL=https://review-bot.example.com -e RUNNER_TOKEN=... \
-  -e BOT_SLUG=my-review-bot -e ANTHROPIC_API_KEY=... pr-review-bot
+  -e WORKER_URL=https://litecr.example.com -e RUNNER_TOKEN=... \
+  -e BOT_SLUG=my-litecr-bot -e ANTHROPIC_API_KEY=... litecr
 ```
 
 or, with Node 22+, git 2.31+ and Claude Code installed: `node cli.js runner` with the same environment.

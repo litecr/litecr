@@ -11,7 +11,7 @@ on:
       review_model: { required: false, type: string, default: '' }
       review_verify: { required: false, type: string, default: '' }
       review_verify_model: { required: false, type: string, default: '' }
-      bot_repo: { required: false, type: string, default: stkevintan/pr-review-bot }
+      bot_repo: { required: false, type: string, default: litecr/litecr }
       bot_ref: { required: false, type: string, default: main }
     secrets:
       RUNNER_TOKEN: { required: true }

@@ -1,7 +1,12 @@
 {
   "name": "pr-review-bot",
   "version": "0.1.0",
-  "description": "LLM pull request reviewer as a GitHub App, with a Cloudflare Worker entry and pluggable review providers",
+  "description": "LiteCR — Self-hosted, zero-SaaS LLM pull request reviewer as a GitHub App, with a Cloudflare Worker entry and pluggable review providers",
+  "homepage": "https://litecr.github.io/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/litecr/litecr.git"
+  },
   "license": "MIT",
   "type": "module",
   "private": true,

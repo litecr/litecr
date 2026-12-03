@@ -1,4 +1,6 @@
-# pr-review-bot 设计
+# LiteCR 设计
+
+> 原名 `pr-review-bot`；官网：[https://litecr.github.io/](https://litecr.github.io/)
 
 一个用 GitHub App 身份、由 LLM 做代码审查的 PR review bot。入口在 Cloudflare Worker，审查交给可插拔的 provider（自建 runner、GitHub Actions……）执行。开源（MIT），不依赖 still.fail。
 
@@ -36,7 +38,7 @@ GitHub App webhook
 ### 2.1 仓库布局
 
 ```
-pr-review-bot/            （公开，MIT）
+litecr/                   （公开，MIT）
   worker/                 Worker + DO：入口、调度（providers.js）、对账、token 签发
   core/                   审查核心：runTask(task, {token, config}) → 发 review
   runner/                 self-hosted provider：WebSocket 客户端 + 并发控制 + 通知
@@ -46,7 +48,7 @@ pr-review-bot/            （公开，MIT）
   Dockerfile              core + runner + git + claude CLI
   test/                   单元测试 + 端到端（wrangler dev + 假 GitHub）
 pr-review-runner/         （你自己的私有仓库）
-  .github/workflows/review.yml   on: workflow_dispatch → uses: stkevintan/pr-review-bot/.github/workflows/review.yml@main
+  .github/workflows/review.yml   on: workflow_dispatch → uses: litecr/litecr/.github/workflows/review.yml@main
 ```
 
 ## 3. 任务模型（DO 的 SQLite）
