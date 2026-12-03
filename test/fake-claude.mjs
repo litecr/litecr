@@ -14,6 +14,76 @@ process.stdin.on('end', () => {
   if (!/^Bash,/.test(args[args.indexOf('--disallowedTools') + 1]) || !fs.readFileSync('.pr-review/changes.diff', 'utf8').includes('+++ b/app.js')) { console.error('no diff file or Bash allowed'); process.exit(7); }
   if (process.env.RUNNER_TOKEN || process.env.NOTIFY_WEBHOOK) { console.error('runner secrets leaked into the reviewer'); process.exit(6); }
   if (prompt.includes('.pr-review/since-last.diff') && !fs.existsSync('.pr-review/since-last.diff')) { console.error('since-last diff promised but missing'); process.exit(8); }
+  if (prompt.includes('visual architecture diagram')) {
+    if (!prompt.includes('.pr-review/archify-schemas') || prompt.includes('node_modules')) {
+      console.error('diagram prompt must reference relative .pr-review/archify-schemas path');
+      process.exit(9);
+    }
+    if (!fs.existsSync('.pr-review/archify-schemas/erd.schema.json') || !fs.existsSync('.pr-review/archify-schemas/pr-pack.schema.json')) {
+      console.error('archify schemas not staged under .pr-review/archify-schemas');
+      process.exit(9);
+    }
+    if (process.env.FAKE_DIAGRAM_MODEL_LOG) {
+      const mIdx = args.indexOf('--model');
+      fs.appendFileSync(process.env.FAKE_DIAGRAM_MODEL_LOG, (mIdx >= 0 ? args[mIdx + 1] : '(default)') + '\n');
+    }
+    if (process.env.FAKE_DIAGRAM_FAIL === '1') { console.error('diagram model unavailable'); process.exit(3); }
+    if (process.env.FAKE_DIAGRAM_REPAIR === '1' && !prompt.includes('Validation diagnostics:')) {
+      const broken = {
+        skip: false,
+        skip_reason: null,
+        title: 'App Architecture',
+        summary: 'Adds app.js exporting b = a + 1.',
+        views: [{
+          id: 'architecture',
+          title: 'Architecture',
+          caption: null,
+          type: 'architecture',
+          collapsed: false,
+          story_only: false,
+          diagram_json: JSON.stringify({
+            schema_version: 1,
+            diagram_type: 'architecture',
+            meta: { title: 'App Architecture', output: 'architecture.html' },
+            components: [],
+          }),
+        }],
+        story_json: null,
+      };
+      process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: broken }));
+      return;
+    }
+    const diagram = process.env.FAKE_DIAGRAM ? JSON.parse(process.env.FAKE_DIAGRAM) : {
+      skip: false,
+      skip_reason: null,
+      title: 'App Architecture',
+      summary: 'Adds app.js exporting b = a + 1.',
+      views: [{
+        id: 'architecture',
+        title: 'Architecture',
+        caption: 'Shows README and the new app.js module.',
+        type: 'architecture',
+        collapsed: false,
+        story_only: false,
+        diagram_json: JSON.stringify({
+          schema_version: 1,
+          diagram_type: 'architecture',
+          meta: { title: 'App Architecture', output: 'architecture.html' },
+          layout: { mode: 'auto' },
+          components: [
+            { id: 'readme', type: 'external', label: 'README', sublabel: 'README.md', change: 'unchanged' },
+            { id: 'app_js', type: 'backend', label: 'app.js', sublabel: 'app.js', change: 'added' },
+          ],
+          connections: [
+            { from: 'readme', to: 'app_js', label: 'documents', change: 'added' },
+          ],
+        }),
+      }],
+      story_json: null,
+    };
+    process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: diagram }));
+    return;
+  }
   if (prompt.includes('verifying candidate findings')) {
     if (process.env.FAKE_VERIFY_MODEL_LOG) {
       const mIdx = args.indexOf('--model');

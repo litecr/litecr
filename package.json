@@ -20,6 +20,7 @@
     "@ai-sdk/google": "^4.0.125",
     "@ai-sdk/openai": "^4.0.122",
     "@ai-sdk/openai-compatible": "^3.0.94",
+    "@webfuse/archify": "^3.3.4",
     "ai": "^7.0.181",
     "js-yaml": "^5.5.0"
   }

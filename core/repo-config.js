@@ -2,6 +2,7 @@
 // and PR comment command parsing. Pure JS with no Node-only dependencies (shared with the Worker).
 import { load as loadYaml, CORE_SCHEMA } from 'js-yaml';
 import { parseVerifyMode } from './verify.js';
+import { parseDiagramMode } from './diagram-shared.js';
 
 const MAX_CONFIG_BYTES = 64 * 1024;
 const MAX_FILTERS = 200;
@@ -15,6 +16,7 @@ export const DEFAULT_REPO_CONFIG = Object.freeze({
   path_filters: Object.freeze([]),
   path_instructions: Object.freeze([]),
   verify: null,
+  diagram: null,
 });
 
 const strList = (v, { lower = false, limit = MAX_FILTERS } = {}) => {
@@ -73,7 +75,8 @@ export function parseRepoConfig(text) {
   }
 
   const verify = parseVerifyMode(doc.verify);
-  return { auto_review, path_filters, path_instructions, verify };
+  const diagram = parseDiagramMode(doc.diagram);
+  return { auto_review, path_filters, path_instructions, verify, diagram };
 }
 
 function cloneDefault() {
@@ -82,6 +85,7 @@ function cloneDefault() {
     path_filters: [],
     path_instructions: [],
     verify: null,
+    diagram: null,
   };
 }
 

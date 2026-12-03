@@ -104,9 +104,15 @@ in-Worker provider 通过 Vercel AI SDK 接任意模型：`anthropic:` / `google
 
 - `RESULT_SCHEMA` 在每条 comment 中支持可选（可空）的 `agent_prompt` 字段；对跨文件或无法写成局部 `suggestion` 的问题，在 inline 评论末尾自动渲染可折叠的 `<details><summary>🤖 Prompt for AI agents</summary>` 文本代码块（自带 GitHub 一键复制按钮、动态反引号围栏和 `defang` 安全防护），方便直接交给 coding agent 修复。
 
-## 后续：独立只读 Verifier（降误报）
+## 后续：独立只读 Verifier（降误报）（已完成，#18）
 
 - 在 checkout 审查路径（self-hosted / GitHub Actions）支持可选的第二阶段独立对抗式 Verifier（`core/verify.js` + `VERIFY_SCHEMA`）：复用完全相同的只读工具白名单（禁 `Bash`/写入/联网）与最小化 `reviewerEnv`，逐条核查初审候选 finding 及 `suggestion`，支持 `keep` / `downgrade` / `drop` 和单独剥离坏建议（`drop_suggestion`）。
 - 干净 PR（0 candidate）零开销跳过；Verifier 异常、超时或漏判单条 ID 时严格 fail-safe 保留初审结果；当全部候选都被判误报时自动清空过时的初审 summary，避免与 `No issues found` 冲突。
 - 支持通过 runner 环境变量 `REVIEW_VERIFY`（`off` / `blocking` / `all`）、`REVIEW_VERIFY_MODEL`、`REVIEW_VERIFY_TIMEOUT_MS` 配置，也可在 base commit 的 `.github/review-bot.yml` 中用 `verify` 字段按仓库覆盖。
+
+## 后续：PR 可视化架构图（Orphan Branch + Feature Flag）
+
+- 可选的可视化 PR 图表能力，默认关闭：Worker 侧开关 `DIAGRAMS=on`（配合 `DIAGRAM_BRANCH`，默认 `pr-review-bot-assets`），checkout runner 侧开关 `REVIEW_DIAGRAM=off|auto|always`（`REVIEW_DIAGRAM_MODEL` / `REVIEW_DIAGRAM_TIMEOUT_MS`），仓库 base commit 的 `.github/review-bot.yml` 可用 `diagram` 字段按仓库覆盖。
+- 严格保持安全边界与轻量化：runner 仍只持有 `contents: read`，先用 `@webfuse/archify` 做 diff 预检，再调用只读 Claude Code 提取 Archify `pr-pack`（多视图 + 可选动画 Story）JSON 并用 `@webfuse/archify` 在隔离临时目录渲染 Camo 安全的明/暗双主题 SVG（带最多 2 轮结构化诊断自修与超预算自动裁剪；结果体量超过 256 KiB 时自托管 runner 自动改走认证 HTTP `POST /tasks/:id/result` 回传以避开 Cloudflare Durable Object 1 MiB WebSocket 帧上限）；Worker 侧不引入渲染器依赖，仅在收到结果后使用短时 `contents: write` token 校验 SVG 安全性、原子提交到孤立分支（首建 0-parent commit 并写入 `.pr-review-bot-assets` 归属标记，拒绝写入默认分支或无归属标记的现有分支，仅替换 `pr-<N>/*` 且 422 冲突重试），并用私有仓库友好的 `github.com/<repo>/raw/<branch>/pr-<N>/<file>` 维护单条 sticky PR 评论。
+- 严格 fail-safe：trivial diff 在 `auto` 模式下直接跳过；图表生成、渲染或推送异常均不影响正常代码审查与 Check 结论。
 

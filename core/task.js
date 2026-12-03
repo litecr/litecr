@@ -120,7 +120,11 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
     .filter(p => ['fixed', 'withdrawn'].includes(p.status))
     .map(p => previous?.findings.find(x => x.ref === p.ref))
     .filter(f => f?.threadId && !f.resolved).map(f => f.threadId);
-  return { status: 'done', reviewId: posted.id, reviewUrl: posted.html_url, head, findings: result.comments.length + result.loose.length, resolve, verdict: verdictOf(result) };
+  return {
+    status: 'done', reviewId: posted.id, reviewUrl: posted.html_url, head,
+    findings: result.comments.length + result.loose.length, resolve, verdict: verdictOf(result),
+    ...(out.diagram ? { diagram: out.diagram } : {}),
+  };
 }
 
 async function canCommand(gh, repo, user) {

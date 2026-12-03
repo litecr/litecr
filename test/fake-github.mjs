@@ -1,6 +1,7 @@
 // A small in-memory GitHub (REST + the one GraphQL query the Worker uses) plus a local git remote,
 // enough to run the reviewer and the Worker end to end without the network.
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,6 +36,7 @@ export function makeGitRemote() {
 
 export function startFakeGitHub({ head, author = 'alice', bare }) {
   const s = {
+    repos: { 'acme/app': { full_name: 'acme/app', default_branch: 'main' } },
     prs: { 'acme/app#1': { number: 1, state: 'open', draft: false, title: 'Add app', body: 'adds app.js', user: { login: author },
       head: { sha: head, ref: 'feature' }, base: { ref: 'main', sha: bare ? execFileSync('git', ['rev-parse', 'main'], { cwd: bare, encoding: 'utf8' }).trim() : undefined } } },
     reviews: { 'acme/app#1': [] },
@@ -43,10 +45,54 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
     files: {},              // 'ref:path' or 'path' -> text
     reactions: {},          // comment id -> [{content, user}]
     permissions: { alice: 'write', mallory: 'read' },
+    git: { blobs: {}, trees: {}, commits: {}, refs: {} },
     dispatches: [],
     modelCalls: [],
     calls: [],
     nextId: 1000,
+  };
+  const sha1 = buf => crypto.createHash('sha1').update(buf).digest('hex');
+  const gitBlobSha = text => {
+    const data = Buffer.from(String(text ?? ''), 'utf8');
+    return sha1(Buffer.concat([Buffer.from(`blob ${data.byteLength}\0`), data]));
+  };
+  const storeTree = entries => {
+    const sorted = [...entries].sort((a, b) => a.path.localeCompare(b.path));
+    const sha = sha1(JSON.stringify(sorted));
+    s.git.trees[sha] = sorted;
+    return { sha, tree: sorted };
+  };
+  const flattenTree = (treeSha, prefix = '') => {
+    const out = new Map();
+    for (const e of s.git.trees[treeSha] || []) {
+      const full = prefix ? `${prefix}/${e.path}` : e.path;
+      if (e.type === 'tree') {
+        for (const [k, v] of flattenTree(e.sha, full)) out.set(k, v);
+      } else {
+        out.set(full, { mode: e.mode || '100644', type: e.type || 'blob', sha: e.sha });
+      }
+    }
+    return out;
+  };
+  const buildNestedTree = flatMap => {
+    const rootEntries = [];
+    const subdirs = new Map();
+    for (const [fullPath, meta] of flatMap.entries()) {
+      const slash = fullPath.indexOf('/');
+      if (slash === -1) {
+        rootEntries.push({ path: fullPath, mode: meta.mode, type: meta.type, sha: meta.sha });
+      } else {
+        const dir = fullPath.slice(0, slash);
+        const rest = fullPath.slice(slash + 1);
+        if (!subdirs.has(dir)) subdirs.set(dir, new Map());
+        subdirs.get(dir).set(rest, meta);
+      }
+    }
+    for (const [dir, childMap] of subdirs.entries()) {
+      const childTree = buildNestedTree(childMap);
+      rootEntries.push({ path: dir, mode: '040000', type: 'tree', sha: childTree.sha });
+    }
+    return storeTree(rootEntries);
   };
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(body === undefined ? '' : JSON.stringify(body)); };
   const server = http.createServer((req, res) => {
@@ -66,6 +112,60 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         return json(res, 201, { token: 'inst-token', expires_at: new Date(Date.now() + 3600e3).toISOString() });
       }
       if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/installation$/.test(p)) return json(res, 200, { id: 1 });
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)$/)) && req.method === 'GET') {
+        return json(res, 200, s.repos[m[1]] || { full_name: m[1], default_branch: 'main' });
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/blobs$/)) && req.method === 'POST') {
+        const content = body?.encoding === 'base64' ? Buffer.from(body.content || '', 'base64').toString('utf8') : String(body?.content ?? '');
+        const sha = gitBlobSha(content);
+        s.git.blobs[sha] = content;
+        return json(res, 201, { sha });
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/trees$/)) && req.method === 'POST') {
+        const flat = body?.base_tree ? flattenTree(body.base_tree) : new Map();
+        for (const item of body?.tree || []) {
+          if (item.sha === null) flat.delete(item.path);
+          else flat.set(item.path, { mode: item.mode || '100644', type: item.type || 'blob', sha: item.sha });
+        }
+        return json(res, 201, buildNestedTree(flat));
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/trees\/([0-9a-f]+)$/)) && req.method === 'GET') {
+        const tree = s.git.trees[m[2]];
+        if (!tree) return json(res, 404, { message: 'Not Found' });
+        return json(res, 200, { sha: m[2], tree, truncated: false });
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/commits$/)) && req.method === 'POST') {
+        const parents = (body?.parents || []).map(sha => ({ sha }));
+        const sha = sha1(JSON.stringify({ message: body?.message, tree: body?.tree, parents, n: s.nextId++ }));
+        const commit = { sha, message: body?.message || '', tree: { sha: body?.tree }, parents };
+        s.git.commits[sha] = commit;
+        return json(res, 201, commit);
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/commits\/([0-9a-f]+)$/)) && req.method === 'GET') {
+        const commit = s.git.commits[m[2]];
+        return commit ? json(res, 200, commit) : json(res, 404, { message: 'Not Found' });
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/ref\/(.+)$/)) && req.method === 'GET') {
+        const refPath = 'refs/' + m[2].split('/').map(decodeURIComponent).join('/');
+        if (s.git.refs[refPath]) return json(res, 200, s.git.refs[refPath]);
+        const prefix = Object.values(s.git.refs).filter(r => r.ref.startsWith(refPath + '/'));
+        if (prefix.length) return json(res, 200, prefix);
+        return json(res, 404, { message: 'Not Found' });
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs$/)) && req.method === 'POST') {
+        if (s.failNextRefCreate > 0) { s.failNextRefCreate--; return json(res, 422, { message: 'Reference already exists' }); }
+        if (s.git.refs[body?.ref]) return json(res, 422, { message: 'Reference already exists' });
+        const ref = { ref: body.ref, object: { sha: body.sha, type: 'commit' } };
+        s.git.refs[body.ref] = ref;
+        return json(res, 201, ref);
+      }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs\/(.+)$/)) && req.method === 'PATCH') {
+        const refPath = 'refs/' + m[2].split('/').map(decodeURIComponent).join('/');
+        if (!s.git.refs[refPath]) return json(res, 404, { message: 'Not Found' });
+        if (s.failNextRefPatch > 0) { s.failNextRefPatch--; return json(res, 422, { message: 'Update is not a fast forward' }); }
+        s.git.refs[refPath] = { ...s.git.refs[refPath], object: { ...s.git.refs[refPath].object, sha: body.sha } };
+        return json(res, 200, s.git.refs[refPath]);
+      }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/)) && req.method === 'GET') {
         const pr = s.prs[`${m[1]}#${m[2]}`];
         if (!pr) return json(res, 404, { message: 'Not Found' });
@@ -127,11 +227,22 @@ export function startFakeGitHub({ head, author = 'alice', bare }) {
         }
         return json(res, 404, { message: 'Not Found' });
       }
+      if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/)) && req.method === 'GET') {
+        const page = Number(u.searchParams.get('page') || 1);
+        const key = `${m[1]}#${m[2]}`;
+        return json(res, 200, page > 1 ? [] : Object.values(s.comments).filter(c => c.pr === key));
+      }
       if ((m = p.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/)) && req.method === 'POST') {
         const id = s.nextId++;
         const c = { id, body: body.body, user: { login: BOT_LOGIN, type: 'Bot' }, created_at: new Date().toISOString(), pr: `${m[1]}#${m[2]}` };
         s.comments[id] = c;
         return json(res, 201, c);
+      }
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/)) && req.method === 'PATCH') {
+        const c = s.comments[m[1]];
+        if (!c) return json(res, 404, { message: 'Not Found' });
+        c.body = body.body;
+        return json(res, 200, c);
       }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/comments\/(\d+)$/)) && req.method === 'GET') {
         const c = s.comments[m[1]]; return c ? json(res, 200, c) : json(res, 404, { message: 'Not Found' });

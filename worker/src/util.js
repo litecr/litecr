@@ -1,3 +1,5 @@
+import { parseDiagramFlag, validateDiagramBranch, DEFAULT_DIAGRAM_BRANCH } from '../../core/diagram-shared.js';
+
 const enc = new TextEncoder();
 
 export function safeEqual(a, b) {
@@ -32,6 +34,8 @@ export function checkLevel(env) {
 
 export function settings(env) {
   if (!env.BOT_SLUG) throw new Error('BOT_SLUG is not set');
+  const diagrams = parseDiagramFlag(env.DIAGRAMS);
+  const diagramBranch = validateDiagramBranch(env.DIAGRAM_BRANCH || DEFAULT_DIAGRAM_BRANCH);
   return {
     bot: env.BOT_SLUG,
     command: `@${env.BOT_SLUG} review`,
@@ -40,6 +44,8 @@ export function settings(env) {
     provider: env.PROVIDER || '{"type":"worker"}',
     appId: String(env.GITHUB_APP_ID || ''),
     check: checkLevel(env),
+    diagrams,
+    diagramBranch,
   };
 }
 

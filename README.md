@@ -23,6 +23,11 @@ What it does:
 - optionally runs an independent read-only adversarial verifier pass (`REVIEW_VERIFY=all|blocking` or
   `verify: true|blocking` in `.github/review-bot.yml`) on checkout reviews to disprove false positives,
   downgrade overstated severities, and drop faulty suggestions before posting;
+- optionally generates visual PR architecture / walkthrough SVG diagrams (`DIAGRAMS=on` on the Worker
+  + `REVIEW_DIAGRAM=auto|always` on checkout runners, or per-repo `diagram` in `.github/review-bot.yml`):
+  runners stay read-only and render light/dark SVGs locally, while the Worker publishes them atomically
+  to a guarded orphan branch (`pr-review-bot-assets`) and maintains a single sticky PR comment (works on
+  both public and private repositories without external image hosting);
 - reads issues linked to the PR (`closingIssuesReferences`, from closing keywords or GitHub's Development
   sidebar) and includes their titles, descriptions and recent comments as review context;
 - attaches GitHub committable ```` ```suggestion ```` blocks (including multi-line ranges within the same
@@ -73,6 +78,7 @@ path_instructions:                       # injected only when a matching file is
     instructions: "Verify schema changes are backwards-compatible with zero-downtime rollout."
 
 verify: true                             # optional: override runner REVIEW_VERIFY (true/all, blocking, or false/off)
+diagram: auto                            # optional: override runner REVIEW_DIAGRAM (auto/true, always, or false/off; requires Worker DIAGRAMS=on)
 ```
 
 Explicit `@<your-app> review` commands and Check re-runs still work even when `auto_review` skips a PR
@@ -86,8 +92,9 @@ Create a GitHub App (Settings → Developer settings → GitHub Apps):
 
 - Webhook URL: `https://<your worker domain>/webhook`, with a random webhook secret.
 - Repository permissions: Pull requests **read & write**, Issues **read & write**, Contents **read & write**
-  (GitHub requires write to resolve review threads; only the Worker ever holds a contents-write token, for
-  that alone, while runners get tokens narrowed to contents read),
+  (GitHub requires write to resolve review threads and to publish optional PR diagram SVGs onto the orphan
+  asset branch; only the Worker ever holds a short-lived contents-write token, while runners get tokens
+  narrowed to contents read),
   Metadata **read**; add Actions **read & write** if you use the github-actions provider.
 - Events: **Pull request**, **Issue comment**, **Pull request review comment**, **Check run**; add Checks
   **read & write** to the permissions for the `pr-review-bot` Check.
@@ -116,6 +123,8 @@ npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider (or the
 | `ANTHROPIC_BASE_URL` | optional: an Anthropic-compatible endpoint for the in-Worker provider |
 | `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
 | `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, otherwise `APPROVE`, with any minor notes kept in the review; an approval also lifts an earlier request for changes). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
+| `DIAGRAMS` | feature flag for orphan-branch PR visual diagrams: `off` (default) or `on`. When `on`, checkout runners may return validated SVGs that the Worker commits to `DIAGRAM_BRANCH` and embeds in a sticky PR comment. |
+| `DIAGRAM_BRANCH` | orphan branch name used to store PR diagram SVGs when `DIAGRAMS=on` (default `pr-review-bot-assets`). Must not be the repository's default branch; existing branches without a `.pr-review-bot-assets` root marker are never touched. |
 
 `PROVIDER` examples:
 
@@ -151,6 +160,9 @@ or, with Node 22+, git 2.31+ and Claude Code installed: `node cli.js runner` wit
 | `REVIEW_VERIFY` | optional independent read-only verification pass: `off` (default), `blocking`, or `all` (`true`/`1`) |
 | `REVIEW_VERIFY_MODEL` | optional model override for the verifier pass (defaults to `REVIEW_MODEL`) |
 | `REVIEW_VERIFY_TIMEOUT_MS` | optional timeout cap in ms for the verifier pass (defaults to min(`REVIEW_TIMEOUT_MS`, 10 min); always capped to the time left in `REVIEW_TIMEOUT_MS`) |
+| `REVIEW_DIAGRAM` | optional visual PR diagram pass (checkout runners only; requires Worker `DIAGRAMS=on`): `off` (default), `auto` (`true`/`1`, skips trivial diffs), or `always` |
+| `REVIEW_DIAGRAM_MODEL` | optional model override for the diagram extraction pass (defaults to `REVIEW_MODEL`) |
+| `REVIEW_DIAGRAM_TIMEOUT_MS` | optional timeout cap in ms for the diagram pass (defaults to min(`REVIEW_TIMEOUT_MS`, 5 min); always capped to the time left in `REVIEW_TIMEOUT_MS`) |
 | `REVIEW_AUTHORS` | as for the Worker |
 | `RUNNER_CAPACITY` | reviews run at once (default 1) |
 | `WORK_DIR` | where repositories are cached and checked out |

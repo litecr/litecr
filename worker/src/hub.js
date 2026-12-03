@@ -5,6 +5,7 @@ import { GitHubApp } from './github.js';
 import { buildProvider } from './providers.js';
 import { safeEqual, settings, graphqlAuthorAllowed, reopenWaitMs } from './util.js';
 import { reviewWithModel } from './llm.js';
+import { publishDiagram } from './assets.js';
 import { github } from '../../core/github.js';
 import { runReviewTask, runControlTask } from '../../core/task.js';
 import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.js';
@@ -74,7 +75,11 @@ export class Hub extends DurableObject {
     if ((m = p.match(/^\/tasks\/(\d+)\/claim$/))) return this.claim(Number(m[1]));
     if ((m = p.match(/^\/tasks\/(\d+)\/result$/))) {
       const body = await req.json();
-      const ok = await this.result(Number(m[1]), body, row => row.provider && this.kindOf(row.provider) === 'github-actions');
+      const ok = await this.result(Number(m[1]), body, row => {
+        const kind = row.provider && this.kindOf(row.provider);
+        if (kind === 'github-actions') return true;
+        return kind === 'self-hosted' && typeof body.runnerId === 'string' && body.runnerId.length > 0 && (row.runner === body.runnerId || row.orphan_at != null);
+      });
       return new Response(ok ? 'ok' : 'unknown task', { status: ok ? 200 : 404 });
     }
     if (p === '/status') return Response.json(this.status());
@@ -159,7 +164,8 @@ export class Hub extends DurableObject {
 
   taskBody(t) {
     return { repo: t.repo, pr: t.pr, trigger: t.trigger, ...(t.head_sha ? { headSha: t.head_sha } : {}), ...(t.comment_id ? { commentId: t.comment_id } : {}),
-      ...(t.requester ? { requester: t.requester } : {}), ...(this.cfg.check === 'full' && t.trigger !== 'thread' ? { verdicts: true } : {}) };
+      ...(t.requester ? { requester: t.requester } : {}), ...(this.cfg.check === 'full' && t.trigger !== 'thread' ? { verdicts: true } : {}),
+      ...(this.cfg.diagrams && !['thread', 'control'].includes(t.trigger) ? { diagrams: true } : {}) };
   }
 
   /** Offers every pending task to the provider tree, oldest first. */
@@ -350,6 +356,7 @@ export class Hub extends DurableObject {
     if (!t || t.state !== 'assigned' || !mayReport(t) || Number(m.attempt) !== t.attempts) return false;
     if (m.status === 'done' || m.status === 'skipped') {
       if (m.status === 'done' && Array.isArray(m.resolve) && m.resolve.length) await this.resolveThreads(t, m.resolve.slice(0, 50));
+      if (m.status === 'done' && this.cfg.diagrams && m.diagram && !['thread', 'control'].includes(t.trigger)) await this.publishTaskDiagram(t, m.diagram);
       if (t.again) { t.sched = {}; this.save(t, { state: 'pending', again: 0, provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null }); }
       else this.save(t, { state: m.status, detail: String(m.reason || m.reviewId || '').slice(0, 300),
         verdict: m.status === 'done' ? String(m.verdict || '') || null : null, review_url: m.reviewUrl ? String(m.reviewUrl).slice(0, 300) : null });
@@ -427,6 +434,28 @@ export class Hub extends DurableObject {
         await this.app.graphql(write.token, 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { isResolved } } }', { id: n.id });
       }
     } catch (e) { this.notify(`could not resolve review threads on ${t.repo}#${t.pr}: ${e.message}`, 'resolve'); }
+  }
+
+  /**
+   * Publishes runner-rendered PR diagram SVGs onto the repository's orphan asset branch and upserts a
+   * sticky diagram comment. Only the Worker holds `contents: write`, briefly and for this repository.
+   */
+  async publishTaskDiagram(t, diagram) {
+    try {
+      await publishDiagram({
+        app: this.app,
+        installationId: t.installation_id,
+        repo: t.repo,
+        pr: t.pr,
+        branch: this.cfg.diagramBranch,
+        bot: this.cfg.bot,
+        api: this.cfg.api,
+        diagram,
+        expectedHead: t.head_sha || null,
+      });
+    } catch (e) {
+      this.notify(`could not publish PR diagram on ${t.repo}#${t.pr}: ${e.message}`, `diagram:${t.repo}#${t.pr}`);
+    }
   }
 
   failed(t, reason) {

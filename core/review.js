@@ -11,6 +11,19 @@ import { previousSection, BASE_MERGED_NOTE } from './history.js';
 import { formatLinkedIssues } from './issues.js';
 import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.js';
 import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.js';
+import { resolveDiagramMode, utf8Bytes } from './diagram-shared.js';
+import {
+  MAX_DIAGRAM_REPAIR_ATTEMPTS,
+  stageArchifySchemas,
+  preflightDiagram,
+  computeDiagramBudgetMs,
+  DIAGRAM_SCHEMA,
+  buildDiagramPrompt,
+  buildDiagramRepairPrompt,
+  renderDiagramBundle,
+  isRecoverableDiagramError,
+  formatDiagramDiagnostics,
+} from './diagram.js';
 
 export { diffLines, diffHunks, formatSuggestion, formatAgentPrompt, parseResult, reviewBody } from './task.js';
 
@@ -27,7 +40,7 @@ export function runTask(task, { token, config, log = () => {}, attempt = '' }) {
       return parseResult(await runClaude(run, prompt, config, THREAD_SCHEMA));
     }) });
   }
-  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous, repoConfig, linkedIssues) => review(task.repo, pr, previous, repoConfig, linkedIssues, token, config, log) });
+  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous, repoConfig, linkedIssues) => review(task, pr, previous, repoConfig, linkedIssues, token, config, log) });
 }
 
 const MIN_GIT = [2, 31];
@@ -95,7 +108,11 @@ async function withCheckout(repo, pr, token, config, log, fn) {
     const diff = git(run, ['diff', '--no-color', '-U3', `${base}...${head}`]);
     if (Buffer.byteLength(diff) > config.maxDiffBytes) log('large diff', Buffer.byteLength(diff), 'bytes');
     // The reviewer has no git: it gets the diff and the commit list as files in the (throwaway) checkout.
-    fs.mkdirSync(path.join(run, path.dirname(DIFF_FILE)), { recursive: true });
+    // Remove any PR-controlled `.pr-review` path (directory, file, or symlink) first so bot-written files
+    // never follow untrusted symlinks or pick up PR-planted files.
+    const scratchDir = path.join(run, path.dirname(DIFF_FILE));
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+    fs.mkdirSync(scratchDir, { recursive: true });
     fs.writeFileSync(path.join(run, DIFF_FILE), diff);
     fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
     return await fn({ run, base, head, diff });
@@ -105,7 +122,8 @@ async function withCheckout(repo, pr, token, config, log, fn) {
   }
 }
 
-function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log) {
+function review(task, pr, previous, repoConfig, linkedIssues, token, config, log) {
+  const repo = task.repo;
   const startedAt = Date.now();
   return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }) => {
     const filtered = filterDiff(diff, repoConfig?.path_filters);
@@ -146,41 +164,127 @@ function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log
       pathInstructions, linkedIssues: linkedIssuesText, excludedFiles: filtered.excludedFiles.length,
     });
     const parsed = parseResult(await runClaude(run, prompt, config));
+    let finalResult = parsed;
+
     const verifyMode = resolveVerifyMode(config, repoConfig);
     const candidates = selectVerifyCandidates(parsed.comments, verifyMode);
-    if (!candidates.length) return { diff: filtered.diff, ...parsed };
-
-    const verifyTimeoutMs = computeVerifyBudgetMs(config, Date.now() - startedAt);
-    if (!verifyTimeoutMs) {
-      log(`verifier (${verifyMode}): skipped, insufficient remaining timeout budget`);
-      return { diff: filtered.diff, ...parsed };
+    if (candidates.length) {
+      const verifyTimeoutMs = computeVerifyBudgetMs(config, Date.now() - startedAt);
+      if (!verifyTimeoutMs) {
+        log(`verifier (${verifyMode}): skipped, insufficient remaining timeout budget`);
+      } else {
+        try {
+          const verifyPrompt = buildVerifyPrompt({
+            bot: config.bot, repo, pr, base, head,
+            candidatesText: formatVerifyCandidates(candidates),
+            pathInstructions, linkedIssues: linkedIssuesText,
+          });
+          const rawVerify = await runClaude(run, verifyPrompt, config, VERIFY_SCHEMA, {
+            model: config.verifyModel || config.model,
+            timeoutMs: verifyTimeoutMs,
+          });
+          const verifyParsed = validateVerifyResult(parseResult(rawVerify));
+          const prevStatuses = previousStatus(previous, parsed.previous);
+          const hasOpenPrevious = prevStatuses.some(p => p.status === 'still_present' || p.status === 'unchecked')
+            || (previous?.overflow?.length || 0) > 0
+            || (previous?.unlistedOpen || 0) > 0;
+          const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates, { hasOpenPrevious });
+          log(
+            `verifier (${verifyMode}): checked ${stats.checked}, kept ${stats.kept}, downgraded ${stats.downgraded}, dropped ${stats.dropped}`
+            + (stats.strippedSuggestions ? `, stripped ${stats.strippedSuggestions} suggestion(s)` : ''),
+          );
+          finalResult = verified;
+        } catch (e) {
+          log('verifier failed, keeping initial findings:', e.message);
+        }
+      }
     }
 
-    try {
-      const verifyPrompt = buildVerifyPrompt({
-        bot: config.bot, repo, pr, base, head,
-        candidatesText: formatVerifyCandidates(candidates),
-        pathInstructions, linkedIssues: linkedIssuesText,
+    const diagramMode = resolveDiagramMode({ task, config, repoConfig });
+    let diagram = null;
+    if (diagramMode !== 'off') {
+      const pre = preflightDiagram({
+        repoRoot: run,
+        base,
+        head,
+        diff: filtered.diff,
+        mode: diagramMode,
       });
-      const rawVerify = await runClaude(run, verifyPrompt, config, VERIFY_SCHEMA, {
-        model: config.verifyModel || config.model,
-        timeoutMs: verifyTimeoutMs,
-      });
-      const verifyParsed = validateVerifyResult(parseResult(rawVerify));
-      const prevStatuses = previousStatus(previous, parsed.previous);
-      const hasOpenPrevious = prevStatuses.some(p => p.status === 'still_present' || p.status === 'unchecked')
-        || (previous?.overflow?.length || 0) > 0
-        || (previous?.unlistedOpen || 0) > 0;
-      const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates, { hasOpenPrevious });
-      log(
-        `verifier (${verifyMode}): checked ${stats.checked}, kept ${stats.kept}, downgraded ${stats.downgraded}, dropped ${stats.dropped}`
-        + (stats.strippedSuggestions ? `, stripped ${stats.strippedSuggestions} suggestion(s)` : ''),
-      );
-      return { diff: filtered.diff, ...verified };
-    } catch (e) {
-      log('verifier failed, keeping initial findings:', e.message);
-      return { diff: filtered.diff, ...parsed };
+      if (!pre.material) {
+        log(`diagram (${diagramMode}): skipped (${pre.reason})`);
+      } else {
+        const initialBudget = computeDiagramBudgetMs(config, Date.now() - startedAt);
+        if (!initialBudget) {
+          log(`diagram (${diagramMode}): skipped, insufficient remaining timeout budget`);
+        } else {
+          try {
+            stageArchifySchemas(run);
+            const diagramModel = config.diagramModel || config.model;
+            let diagramPrompt = buildDiagramPrompt({
+              bot: config.bot, repo, pr, base, head,
+              mode: diagramMode,
+              stats: pre.stats,
+              preflight: pre.preflight,
+              linkedIssues: linkedIssuesText,
+            });
+            const maxAttempts = 1 + MAX_DIAGRAM_REPAIR_ATTEMPTS;
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              const budgetMs = computeDiagramBudgetMs(config, Date.now() - startedAt);
+              if (!budgetMs) {
+                log(`diagram (${diagramMode}): stopped before attempt ${attempt}, timeout budget exhausted`);
+                break;
+              }
+              const rawDiagram = await runClaude(run, diagramPrompt, config, DIAGRAM_SCHEMA, {
+                model: diagramModel,
+                timeoutMs: budgetMs,
+              });
+              const diagramParsed = parseResult(rawDiagram);
+              try {
+                const rendered = await renderDiagramBundle(diagramParsed, {
+                  repo, pr, base, head,
+                  repoRoot: run,
+                  mode: diagramMode,
+                  stats: pre.stats,
+                  model: diagramModel,
+                  allowStoryFallback: attempt === maxAttempts,
+                });
+                if (rendered.diagram) {
+                  diagram = rendered.diagram;
+                  const totalBytes = diagram.assets.reduce((sum, a) => sum + utf8Bytes(a.svg), 0);
+                  log(`diagram (${diagramMode}): rendered ${diagram.assets.length} SVG(s) (${totalBytes} B)${attempt > 1 ? ` after ${attempt - 1} repair(s)` : ''}`);
+                } else {
+                  log(`diagram (${diagramMode}): skipped (${rendered.skipped || 'empty'})`);
+                }
+                break;
+              } catch (err) {
+                if (attempt < maxAttempts && isRecoverableDiagramError(err)) {
+                  const diagText = formatDiagramDiagnostics(err);
+                  log(`diagram (${diagramMode}): attempt ${attempt} validation failed, requesting repair: ${err.message}`);
+                  diagramPrompt = buildDiagramRepairPrompt({
+                    bot: config.bot,
+                    repo,
+                    pr,
+                    base,
+                    head,
+                    mode: diagramMode,
+                    previousOutput: diagramParsed,
+                    diagnostics: diagText,
+                    attempt,
+                    maxAttempts,
+                  });
+                  continue;
+                }
+                throw err;
+              }
+            }
+          } catch (e) {
+            log('diagram failed, continuing without diagram:', e.message);
+          }
+        }
+      }
     }
+
+    return { diff: filtered.diff, ...finalResult, ...(diagram ? { diagram } : {}) };
   });
 }
 
