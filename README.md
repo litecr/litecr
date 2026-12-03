@@ -150,7 +150,7 @@ or, with Node 22+, git 2.31+ and Claude Code installed: `node cli.js runner` wit
 | `REVIEW_MODEL` | model name passed to Claude Code |
 | `REVIEW_VERIFY` | optional independent read-only verification pass: `off` (default), `blocking`, or `all` (`true`/`1`) |
 | `REVIEW_VERIFY_MODEL` | optional model override for the verifier pass (defaults to `REVIEW_MODEL`) |
-| `REVIEW_VERIFY_TIMEOUT_MS` | optional timeout in ms for the verifier pass (defaults to min(`REVIEW_TIMEOUT_MS`, 10 min)) |
+| `REVIEW_VERIFY_TIMEOUT_MS` | optional timeout cap in ms for the verifier pass (defaults to min(`REVIEW_TIMEOUT_MS`, 10 min); always capped to the time left in `REVIEW_TIMEOUT_MS`) |
 | `REVIEW_AUTHORS` | as for the Worker |
 | `RUNNER_CAPACITY` | reviews run at once (default 1) |
 | `WORK_DIR` | where repositories are cached and checked out |

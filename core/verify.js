@@ -3,6 +3,22 @@
 
 const MAX_VERIFY_CANDIDATES = 50;
 const MAX_CANDIDATE_TEXT_CHARS = 3000;
+const MIN_VERIFY_BUDGET_MS = 15_000;
+
+/**
+ * Computes the verifier's effective timeout in ms within the overall `config.timeoutMs` budget,
+ * so first-pass review + verifier never exceed `config.timeoutMs` (preserving fallback headroom
+ * before CI job timeouts or Worker leases). Returns `0` when too little time remains.
+ */
+export function computeVerifyBudgetMs(config, elapsedMs) {
+  const total = Number(config?.timeoutMs) || 0;
+  const cap = Number(config?.verifyTimeoutMs) || 0;
+  if (total <= 0 || cap <= 0) return 0;
+  const remaining = total - Math.max(0, Number(elapsedMs) || 0);
+  const minBudget = Math.min(MIN_VERIFY_BUDGET_MS, cap, Math.floor(total / 4));
+  if (remaining <= 0 || remaining < minBudget) return 0;
+  return Math.min(cap, remaining);
+}
 
 /**
  * Parses a verifier mode from env or `.github/review-bot.yml`.
@@ -96,10 +112,11 @@ export function validateVerifyResult(parsed) {
 /**
  * Applies verifier decisions to the first-pass review result.
  * Fail-open per candidate: missing or invalid decisions default to keeping the original finding.
- * When all first-pass findings are dropped, clears the stale first-pass summary so `reviewBody`
- * does not pair "No issues found" with a summary claiming bugs were found.
+ * When all first-pass findings are dropped and no earlier findings remain open, clears the stale
+ * first-pass summary so `reviewBody` does not pair "No issues found" with a summary claiming bugs
+ * were found; keeps the summary when earlier findings are still open (`hasOpenPrevious`).
  */
-export function applyVerifyDecisions(parsed, verifyResult, candidates) {
+export function applyVerifyDecisions(parsed, verifyResult, candidates, { hasOpenPrevious } = {}) {
   const initialComments = Array.isArray(parsed?.comments) ? parsed.comments : [];
   const decisionsById = new Map();
   for (const d of verifyResult?.decisions || []) {
@@ -147,8 +164,11 @@ export function applyVerifyDecisions(parsed, verifyResult, candidates) {
     kept++;
   }
 
+  const inferredOpenPrev = Array.isArray(parsed?.previous)
+    && parsed.previous.some(p => !['fixed', 'withdrawn'].includes(p?.status));
+  const openPrevious = hasOpenPrevious !== undefined ? Boolean(hasOpenPrevious) : inferredOpenPrev;
   const allDropped = initialComments.length > 0 && nextComments.length === 0;
-  const summary = allDropped ? '' : String(parsed?.summary || '');
+  const summary = allDropped && !openPrevious ? '' : String(parsed?.summary || '');
   const vNote = typeof verifyResult?.validation === 'string' ? verifyResult.validation.trim() : '';
   const baseVal = String(parsed?.validation || '').trim();
   const validation = vNote ? (baseVal ? `${baseVal}\nVerifier: ${vNote}` : `Verifier: ${vNote}`) : baseVal;

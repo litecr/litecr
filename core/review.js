@@ -5,12 +5,12 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { github } from './github.js';
 import { buildPrompt, buildThreadPrompt, buildVerifyPrompt, RESULT_SCHEMA, THREAD_SCHEMA, VERIFY_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.js';
-import { runReviewTask, runControlTask, parseResult } from './task.js';
+import { runReviewTask, runControlTask, parseResult, previousStatus } from './task.js';
 import { runThreadTask, threadText } from './thread.js';
 import { previousSection, BASE_MERGED_NOTE } from './history.js';
 import { formatLinkedIssues } from './issues.js';
 import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.js';
-import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions } from './verify.js';
+import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.js';
 
 export { diffLines, diffHunks, formatSuggestion, formatAgentPrompt, parseResult, reviewBody } from './task.js';
 
@@ -106,6 +106,7 @@ async function withCheckout(repo, pr, token, config, log, fn) {
 }
 
 function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log) {
+  const startedAt = Date.now();
   return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }) => {
     const filtered = filterDiff(diff, repoConfig?.path_filters);
     if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
@@ -149,6 +150,12 @@ function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log
     const candidates = selectVerifyCandidates(parsed.comments, verifyMode);
     if (!candidates.length) return { diff: filtered.diff, ...parsed };
 
+    const verifyTimeoutMs = computeVerifyBudgetMs(config, Date.now() - startedAt);
+    if (!verifyTimeoutMs) {
+      log(`verifier (${verifyMode}): skipped, insufficient remaining timeout budget`);
+      return { diff: filtered.diff, ...parsed };
+    }
+
     try {
       const verifyPrompt = buildVerifyPrompt({
         bot: config.bot, repo, pr, base, head,
@@ -157,10 +164,14 @@ function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log
       });
       const rawVerify = await runClaude(run, verifyPrompt, config, VERIFY_SCHEMA, {
         model: config.verifyModel || config.model,
-        timeoutMs: config.verifyTimeoutMs,
+        timeoutMs: verifyTimeoutMs,
       });
       const verifyParsed = validateVerifyResult(parseResult(rawVerify));
-      const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates);
+      const prevStatuses = previousStatus(previous, parsed.previous);
+      const hasOpenPrevious = prevStatuses.some(p => p.status === 'still_present' || p.status === 'unchecked')
+        || (previous?.overflow?.length || 0) > 0
+        || (previous?.unlistedOpen || 0) > 0;
+      const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates, { hasOpenPrevious });
       log(
         `verifier (${verifyMode}): checked ${stats.checked}, kept ${stats.kept}, downgraded ${stats.downgraded}, dropped ${stats.dropped}`
         + (stats.strippedSuggestions ? `, stripped ${stats.strippedSuggestions} suggestion(s)` : ''),

@@ -41,5 +41,7 @@ process.stdin.on('end', () => {
     previous: refs.map(ref => ({ ref, status: 'fixed', note: 'the line changed' })),
     validation: 'Read app.js and the diff.',
   };
-  process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: review }));
+  const delayMs = Number(process.env.FAKE_FIRST_PASS_DELAY_MS) || 0;
+  const finish = () => process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: review }));
+  if (delayMs > 0) setTimeout(finish, delayMs); else finish();
 });

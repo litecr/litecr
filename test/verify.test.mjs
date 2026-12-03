@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   parseVerifyMode, resolveVerifyMode, selectVerifyCandidates,
   formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions,
+  computeVerifyBudgetMs,
 } from '../core/verify.js';
 import { runTask } from '../core/review.js';
 import { loadConfig } from '../core/config.js';
@@ -291,3 +292,124 @@ test('repo config verify toggle overrides runner REVIEW_VERIFY from base commit'
   await runTask({ id: 2, repo: 'acme/app', pr: 1, trigger: 'command', commentId: cmtId, headSha: git.head }, { token: 'inst-token', config: cfgOff });
   assert.equal(fs.readFileSync(promptLog, 'utf8').split('\n=====\n').filter(Boolean).length, 2);
 });
+
+test('computeVerifyBudgetMs caps verifier within overall REVIEW_TIMEOUT_MS and skips when exhausted', () => {
+  const min = 60 * 1000;
+  // Default: 40m total, 10m verifier cap
+  assert.equal(computeVerifyBudgetMs({ timeoutMs: 40 * min, verifyTimeoutMs: 10 * min }, 5 * min), 10 * min);
+  // First pass took 38m -> only 2m left, verifier capped to 2m
+  assert.equal(computeVerifyBudgetMs({ timeoutMs: 40 * min, verifyTimeoutMs: 10 * min }, 38 * min), 2 * min);
+  // First pass took 39m50s -> < 15s left -> skip verifier
+  assert.equal(computeVerifyBudgetMs({ timeoutMs: 40 * min, verifyTimeoutMs: 10 * min }, 39 * min + 50_000), 0);
+  // Oversized verifyTimeoutMs (60m) is still bounded by total timeoutMs (40m)
+  assert.equal(computeVerifyBudgetMs({ timeoutMs: 40 * min, verifyTimeoutMs: 60 * min }, 10 * min), 30 * min);
+  // Elapsed exceeds total -> 0
+  assert.equal(computeVerifyBudgetMs({ timeoutMs: 40 * min, verifyTimeoutMs: 10 * min }, 41 * min), 0);
+});
+
+test('applyVerifyDecisions keeps summary when earlier findings remain open even if all new findings are dropped', () => {
+  const parsed = {
+    summary: 'Earlier auth bug is still present.',
+    comments: [{ path: 'a.js', line: 10, severity: 'blocking', body: '**[P1] false positive**' }],
+    previous: [{ ref: 1, status: 'still_present', note: 'Still unguarded.' }],
+    validation: 'Read a.js.',
+  };
+  const candidates = selectVerifyCandidates(parsed.comments, 'all');
+  const dropAll = { decisions: [{ id: 1, verdict: 'drop', drop_suggestion: false, reason: 'fp' }], validation: 'Checked.' };
+
+  // Inferred from parsed.previous
+  const keptByInferred = applyVerifyDecisions(parsed, dropAll, candidates);
+  assert.equal(keptByInferred.result.comments.length, 0);
+  assert.equal(keptByInferred.result.summary, 'Earlier auth bug is still present.');
+
+  // Explicit hasOpenPrevious: true (e.g. unanswered/overflow/unlistedOpen) keeps summary even when parsed.previous is empty
+  const keptByFlag = applyVerifyDecisions({ ...parsed, previous: [] }, dropAll, candidates, { hasOpenPrevious: true });
+  assert.equal(keptByFlag.result.summary, 'Earlier auth bug is still present.');
+
+  // When all previous findings are fixed and hasOpenPrevious is false, summary IS cleared
+  const clearedWhenClean = applyVerifyDecisions(
+    { ...parsed, previous: [{ ref: 1, status: 'fixed', note: 'Fixed.' }] },
+    dropAll, candidates, { hasOpenPrevious: false },
+  );
+  assert.equal(clearedWhenClean.result.summary, '');
+});
+
+test('runTask keeps summary when follow-up has open previous finding and skips verifier when timeout budget is exhausted', async t => {
+  const git = makeGitRemote();
+  const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
+  t.after(() => { gh.server.close(); fs.rmSync(git.root, { recursive: true, force: true }); });
+  const promptLog = path.join(git.root, 'prompts.log');
+  const logs = [];
+
+  process.env.FAKE_PROMPT_LOG = promptLog;
+  t.after(() => {
+    delete process.env.FAKE_PROMPT_LOG;
+    delete process.env.FAKE_REVIEW;
+    delete process.env.FAKE_VERIFY;
+    delete process.env.FAKE_FIRST_PASS_DELAY_MS;
+  });
+
+  // Round 1: post one blocking finding (no verifier) so Round 2 has an open earlier thread.
+  const cfgNoVerify = loadConfig({
+    BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
+    WORK_DIR: path.join(git.root, 'w1'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'off', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_PROMPT_LOG',
+  });
+  process.env.FAKE_REVIEW = JSON.stringify({
+    summary: 'Initial bug found.',
+    comments: [{ path: 'app.js', start_line: null, line: 2, severity: 'blocking', body: '**[P1] real bug**', suggestion: null, agent_prompt: null }],
+    previous: [],
+    validation: 'Read app.js.',
+  });
+  await runTask({ id: 1, repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head }, { token: 'inst-token', config: cfgNoVerify });
+
+  // Round 2: earlier finding is still_present; 1 new finding is dropped by verifier -> summary must NOT be cleared.
+  const cfgVerify = loadConfig({
+    BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
+    WORK_DIR: path.join(git.root, 'w2'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'all', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_VERIFY,FAKE_PROMPT_LOG,FAKE_FIRST_PASS_DELAY_MS',
+  });
+  process.env.FAKE_REVIEW = JSON.stringify({
+    summary: 'The earlier real bug is still present on app.js:2.',
+    comments: [{ path: 'app.js', start_line: null, line: 1, severity: 'blocking', body: '**[P1] false positive**', suggestion: null, agent_prompt: null }],
+    previous: [{ ref: 1, status: 'still_present', note: 'Not fixed yet.' }],
+    validation: 'Read app.js.',
+  });
+  process.env.FAKE_VERIFY = JSON.stringify({
+    decisions: [{ id: 1, verdict: 'drop', drop_suggestion: false, reason: 'False positive.' }],
+    validation: 'Checked app.js:1.',
+  });
+  const cmt2 = addComment(gh.s, { body: `@${BOT} review` });
+  const out2 = await runTask({ id: 2, repo: 'acme/app', pr: 1, trigger: 'command', commentId: cmt2, headSha: git.head }, { token: 'inst-token', config: cfgVerify });
+  assert.equal(out2.status, 'done');
+  assert.equal(out2.verdict, 'blocking');
+  const rev2 = gh.s.reviews['acme/app#1'][1];
+  assert.equal(rev2.comments.length, 0);
+  assert.match(rev2.body, /The earlier real bug is still present/);
+  assert.ok(!rev2.body.includes('No issues found'));
+
+  // Round 3: first pass consumes > 3/4 of timeoutMs -> remaining < minBudget on both fast Linux and Windows -> verifier skipped cleanly.
+  fs.rmSync(promptLog);
+  process.env.FAKE_FIRST_PASS_DELAY_MS = '3900';
+  process.env.FAKE_REVIEW = JSON.stringify({
+    summary: 'Budget test finding.',
+    comments: [{ path: 'app.js', start_line: null, line: 2, severity: 'blocking', body: '**[P1] budget check**', suggestion: null, agent_prompt: null }],
+    previous: [{ ref: 1, status: 'fixed', note: 'Fixed.' }],
+    validation: 'Read app.js.',
+  });
+  const cfgTight = loadConfig({
+    BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
+    WORK_DIR: path.join(git.root, 'w3'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'all', REVIEW_TIMEOUT_MS: '5000', REVIEW_VERIFY_TIMEOUT_MS: '5000',
+    REVIEWER_ENV: 'FAKE_REVIEW,FAKE_VERIFY,FAKE_PROMPT_LOG,FAKE_FIRST_PASS_DELAY_MS',
+  });
+  const cmt3 = addComment(gh.s, { body: `@${BOT} review` });
+  const out3 = await runTask(
+    { id: 3, repo: 'acme/app', pr: 1, trigger: 'command', commentId: cmt3, headSha: git.head },
+    { token: 'inst-token', config: cfgTight, log: (...a) => logs.push(a.join(' ')) },
+  );
+  assert.equal(out3.status, 'done');
+  assert.equal(fs.readFileSync(promptLog, 'utf8').split('\n=====\n').filter(Boolean).length, 1);
+  assert.ok(logs.some(l => /skipped, insufficient remaining timeout budget/.test(l)));
+});
+
