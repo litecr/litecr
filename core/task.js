@@ -287,6 +287,9 @@ export function formatSuggestion(suggestion, { asSuggestion = true } = {}) {
   if (code.length > MAX_SUGGESTION_CHARS) return '';
   if (code.split('\n').length > MAX_SUGGESTION_LINES) return '';
   const safe = defang(code);
+  // Never emit a suggestion block if defang altered the snippet (it inserts a zero-width space
+  // that one-click "Commit suggestion" or copy-paste would silently put into source code).
+  if (safe !== code) return '';
   // An empty suggestion only has meaning as a GitHub deletion block; never emit an empty plain code fence.
   if (safe === '' && !asSuggestion) return '';
   const fence = '`'.repeat(Math.max(3, maxBacktickRun(safe) + 1));
@@ -297,11 +300,14 @@ export function formatSuggestion(suggestion, { asSuggestion = true } = {}) {
 }
 
 function appendSuggestion(body, suggestion, { asSuggestion = true } = {}) {
-  let text = defang(body);
-  // When downgraded from multi-line to single-line, also disarm any hand-written suggestion fence in body.
-  if (!asSuggestion) text = text.replace(/^(`{3,})\s*suggestion\b/gm, '$1');
+  const raw = String(body ?? '');
+  let text = defang(raw);
+  const hadHandwritten = /^`{3,}\s*suggestion\b/m.test(text);
+  // Disarm any hand-written suggestion fence when downgraded from multi-line or when defang altered body
+  // so one-click apply can never commit a zero-width space or apply multi-line code to a single line.
+  if (!asSuggestion || text !== raw) text = text.replace(/^(`{3,})\s*suggestion\b/gm, '$1');
   if (typeof suggestion !== 'string') return text;
-  if (asSuggestion && /^`{3,}\s*suggestion\b/m.test(text)) return text;
+  if (hadHandwritten) return text;
   const block = formatSuggestion(suggestion, { asSuggestion });
   return block ? `${text.trimEnd()}\n\n${block}` : text;
 }

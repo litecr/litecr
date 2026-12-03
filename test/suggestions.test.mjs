@@ -45,8 +45,9 @@ test('formatSuggestion handles indentation, trailing newline, deletions, nested 
   assert.equal(formatSuggestion('', { asSuggestion: false }), '');
   // Nested triple backticks use a 4-backtick outer fence.
   assert.equal(formatSuggestion('const md = "```js\\nx\\n```";'), '````suggestion\nconst md = "```js\\nx\\n```";\n````');
-  // Marker strings inside suggestions are defanged.
-  assert.ok(!formatSuggestion('// pr-review-bot:v1').includes('pr-review-bot:v1'));
+  // Marker strings inside suggestions are omitted (never defanged with U+200B into committable code).
+  assert.equal(formatSuggestion('// pr-review-bot:v1'), '');
+  assert.equal(formatSuggestion('// PR-REVIEW-BOT:V1', { asSuggestion: false }), '');
   // Oversized suggestions are omitted.
   assert.equal(formatSuggestion('a\n'.repeat(45)), '');
   assert.equal(formatSuggestion('x'.repeat(4001)), '');
@@ -69,15 +70,19 @@ test('anchor attaches single-line and same-hunk multi-line suggestions and safel
       { path: 'app.js', start_line: 100, line: 22, severity: 'note', body: '**[P3] bad range**\n\n```suggestion\nfoo()\n```', suggestion: null },
       // Already contains a suggestion fence on a valid single line -> not duplicated
       { path: 'app.js', start_line: null, line: 23, severity: 'note', body: '**[P3] dup**\n\n```suggestion\n}\n```', suggestion: '}' },
+      // Hand-written suggestion fence containing the marker is disarmed so U+200B is never committed
+      { path: 'app.js', start_line: null, line: 4, severity: 'note', body: '**[P3] marker in fence**\n\n```suggestion\n// pr-review-bot:v1\n```', suggestion: null },
+      // Prose mentioning the marker still allows a clean suggestion field
+      { path: 'app.js', start_line: null, line: 1, severity: 'note', body: '**[P3] mentions pr-review-bot:v1 in prose**', suggestion: 'const a = 2;' },
       // Off-diff comment falls into loose without a suggestion block
       { path: 'other.js', start_line: null, line: 9, severity: 'note', body: '**[P3] off-diff**', suggestion: 'nope()' },
     ],
   }, 'a'.repeat(40));
 
-  assert.equal(res.comments.length, 6);
+  assert.equal(res.comments.length, 8);
   assert.equal(res.loose.length, 1);
 
-  const [single, multi, sameLine, crossHunk, handWritten, alreadyHas] = res.comments;
+  const [single, multi, sameLine, crossHunk, handWritten, alreadyHas, markerFence, markerProse] = res.comments;
   assert.equal(single.start_line, undefined);
   assert.match(single.body, /\n\n```suggestion\nconst b = a \+ 2;\n```$/);
 
@@ -98,6 +103,10 @@ test('anchor attaches single-line and same-hunk multi-line suggestions and safel
   assert.match(handWritten.body, /```\nfoo\(\)\n```/);
 
   assert.equal(alreadyHas.body.match(/```suggestion/g).length, 1);
+  assert.ok(!markerFence.body.includes('```suggestion'));
+  assert.ok(!markerFence.body.includes('pr-review-bot:v1'));
+  assert.match(markerProse.body, /\n\n```suggestion\nconst a = 2;\n```$/);
+  assert.ok(!markerProse.body.includes('pr-review-bot:v1'));
   assert.ok(!res.loose[0].body.includes('```suggestion'));
 });
 
