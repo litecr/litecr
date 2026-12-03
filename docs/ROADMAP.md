@@ -93,5 +93,5 @@ in-Worker provider 通过 Vercel AI SDK 接任意模型：`anthropic:` / `google
 ## 后续：Linked Issues 上下文注入
 
 - 审查开始前（跳过条件都确认通过后），`core/issues.js` 通过 GraphQL `closingIssuesReferences` 读取 PR 关联关闭的 Issue（同时覆盖 PR 正文/commit 里的 `Fixes #N` 与 GitHub Development 侧栏手动关联），把标题、状态、标签、正文与最近 5 条评论裁剪后注入所有 provider（self-hosted / Actions / in-Worker）的审查 prompt。
-- 严格作为 best-effort 与不可信上下文：单 Issue、单评论与总字符均有上限，跨仓无权访问导致的部分 GraphQL 错误仍保留可读取的 Issue，任何查询异常都不会阻塞审查。
+- 严格作为 best-effort 与不可信上下文：单 Issue、单评论与总字符均有上限，跨仓 Issue 仅在源仓库明确公开（`isPrivate === false`）时才纳入（防止私有仓库 Issue 泄漏到公开或其他权限边界的 PR 审查中），跨仓无权访问导致的部分 GraphQL 错误仍保留可读取的 Issue，任何查询异常都不会阻塞审查。
 

@@ -21,7 +21,7 @@ const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
           title
           state
           body
-          repository { nameWithOwner }
+          repository { nameWithOwner isPrivate }
           labels(first: 10) { nodes { name } }
           comments(last: ${MAX_ISSUE_COMMENTS}) {
             nodes { author { login } body createdAt }
@@ -37,6 +37,8 @@ const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
  * in the PR description/commits and issues linked manually in the GitHub UI).
  * Best-effort: partial GraphQL errors (e.g. an inaccessible cross-repo private issue) still preserve
  * the accessible nodes; transport or API failures are logged and return [].
+ * Cross-repo issues are only included when their repository is explicitly public (`isPrivate === false`)
+ * so content from another private repository cannot leak into this PR's review.
  * @returns {Promise<Array<{repo: string, number: number, title: string, state: string, labels: string[], body: string, comments: Array<{author: string, body: string}>}>>}
  */
 export async function loadLinkedIssues(gh, { api }, repo, number, log = () => {}) {
@@ -62,6 +64,9 @@ export async function loadLinkedIssues(gh, { api }, repo, number, log = () => {}
   for (const n of nodes) {
     if (!n || !Number.isInteger(n.number) || !n.title) continue;
     const issueRepo = n.repository?.nameWithOwner || repo;
+    const sameRepo = issueRepo.toLowerCase() === repo.toLowerCase();
+    // Never pull content from a different repository unless it is explicitly public.
+    if (!sameRepo && n.repository?.isPrivate !== false) continue;
     const key = `${issueRepo.toLowerCase()}#${n.number}`;
     if (seen.has(key)) continue;
     seen.add(key);

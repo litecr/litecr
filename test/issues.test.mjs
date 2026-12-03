@@ -26,7 +26,7 @@ test('loadLinkedIssues normalizes, deduplicates, handles partial GraphQL errors,
                 title: '  Reject expired tokens  ',
                 state: 'OPEN',
                 body: 'Line 1\r\nLine 2\r\n',
-                repository: { nameWithOwner: 'acme/app' },
+                repository: { nameWithOwner: 'acme/app', isPrivate: true },
                 labels: { nodes: [{ name: 'bug' }, { name: 'security' }, null] },
                 comments: {
                   nodes: [
@@ -37,9 +37,13 @@ test('loadLinkedIssues normalizes, deduplicates, handles partial GraphQL errors,
                 },
               },
               // Duplicate same issue
-              { number: 42, title: 'dup', state: 'OPEN', body: 'dup', repository: { nameWithOwner: 'ACME/APP' } },
-              // Cross-repo issue
-              { number: 7, title: 'Shared spec', state: 'CLOSED', body: '', repository: { nameWithOwner: 'acme/spec' } },
+              { number: 42, title: 'dup', state: 'OPEN', body: 'dup', repository: { nameWithOwner: 'ACME/APP', isPrivate: true } },
+              // Cross-repo private issue must be excluded even when readable by the installation token
+              { number: 12, title: 'Internal secret bug', state: 'OPEN', body: 'Confidential', repository: { nameWithOwner: 'acme/private-tracker', isPrivate: true } },
+              // Cross-repo issue with unknown visibility is also excluded (fail-closed)
+              { number: 13, title: 'Unknown visibility', state: 'OPEN', body: 'Should skip', repository: { nameWithOwner: 'acme/unknown' } },
+              // Cross-repo public issue is allowed
+              { number: 7, title: 'Shared spec', state: 'CLOSED', body: '', repository: { nameWithOwner: 'acme/spec', isPrivate: false } },
             ],
           },
         },
