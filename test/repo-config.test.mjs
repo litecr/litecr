@@ -307,19 +307,27 @@ test('auto_review filter skips auto review when all files excluded or disabled, 
   assert.match(autoRes.reason, /disabled/);
   assert.equal(gh.s.reviews['acme/app#1'].length, 0);
 
-  // Manual command still runs even with auto_review.enabled: false.
-  const cid = addComment(gh.s, { body: `@${BOT} review` });
-  const cmdRes = await runTask({ id: 2, repo: 'acme/app', pr: 1, trigger: 'command', commentId: cid }, { token: 'inst-token', config });
-  assert.equal(cmdRes.status, 'done');
-  assert.equal(gh.s.reviews['acme/app#1'].length, 1);
-
-  // When path_filters exclude all changed files, review is skipped without calling the model.
+  // When path_filters exclude all changed files:
+  // - auto review skips quietly without calling the model;
+  // - explicit @bot review posts a clear review without calling the model so reconciliation does not loop.
   gh.s.files[`${baseSha}:.github/review-bot.yml`] = 'path_filters:\n  - "!*.js"\n';
+  const autoExcluded = await runTask({ id: 2, repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head }, { token: 'inst-token', config });
+  assert.equal(autoExcluded.status, 'skipped');
+  assert.match(autoExcluded.reason, /path_filters/);
+  assert.equal(gh.s.reviews['acme/app#1'].length, 0);
+
   const cid2 = addComment(gh.s, { body: `@${BOT} review`, at: new Date(Date.now() + 2000) });
-  const skipRes = await runTask({ id: 3, repo: 'acme/app', pr: 1, trigger: 'command', commentId: cid2 }, { token: 'inst-token', config });
-  assert.equal(skipRes.status, 'skipped');
-  assert.match(skipRes.reason, /path_filters/);
+  const cmdExcluded = await runTask({ id: 3, repo: 'acme/app', pr: 1, trigger: 'command', commentId: cid2 }, { token: 'inst-token', config });
+  assert.equal(cmdExcluded.status, 'done');
   assert.equal(gh.s.reviews['acme/app#1'].length, 1);
+  assert.match(gh.s.reviews['acme/app#1'].at(-1).body, /excluded by `\.github\/review-bot\.yml` `path_filters`/);
+
+  // Manual command still runs even with auto_review.enabled: false (and reviews normally when files match).
+  gh.s.files[`${baseSha}:.github/review-bot.yml`] = 'auto_review:\n  enabled: false\n';
+  const cid = addComment(gh.s, { body: `@${BOT} review`, at: new Date(Date.now() + 4000) });
+  const cmdRes = await runTask({ id: 4, repo: 'acme/app', pr: 1, trigger: 'command', commentId: cid }, { token: 'inst-token', config });
+  assert.equal(cmdRes.status, 'done');
+  assert.equal(gh.s.reviews['acme/app#1'].length, 2);
 }));
 
 test('pause/resume control tasks toggle auto reviews statelessly and enforce write access', () => withEnv(async ({ git, gh, config }) => {
@@ -332,6 +340,9 @@ test('pause/resume control tasks toggle auto reviews statelessly and enforce wri
   assert.match(badRes.reason, /without write access/);
   addComment(gh.s, { body: pauseMarker(true, 999), login: 'mallory' });
   assert.equal(await isPaused(api, config, 'acme/app', 1), false);
+
+  // Older unhandled pause comment (simulates a missed webhook) before a newer handled pause.
+  const stalePauseId = addComment(gh.s, { body: `@${BOT} pause`, login: 'alice', at: new Date(Date.now() - 10_000) });
 
   // Writer pauses the PR.
   const pauseId = addComment(gh.s, { body: `@${BOT} pause`, login: 'alice' });
@@ -364,4 +375,10 @@ test('pause/resume control tasks toggle auto reviews statelessly and enforce wri
   assert.equal(rRes.paused, false);
   assert.equal(await isPaused(api, config, 'acme/app', 1), false);
   assert.ok(Object.values(gh.s.comments).some(c => c.user.login === BOT_LOGIN && c.body.includes(`comment=${resumeId}`)));
+
+  // Replaying the older unhandled pause comment after resume must be skipped as superseded.
+  const staleRes = await runTask({ repo: 'acme/app', pr: 1, trigger: 'pause', commentId: stalePauseId }, { token: 'inst-token', config });
+  assert.equal(staleRes.status, 'skipped');
+  assert.match(staleRes.reason, /superseded/);
+  assert.equal(await isPaused(api, config, 'acme/app', 1), false);
 }));

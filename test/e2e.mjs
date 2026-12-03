@@ -317,6 +317,31 @@ try {
     await hook('pull_request', prEvent());
     await until('resumed review', () => reviews().at(-1).commit_id === head6);
     assert.match(gh.s.modelCalls.at(-1).prompt, /WORKER_RULE_MARKER/);
+
+    // Older unhandled pause comment + newer non-writer pause: reconcile must neither replay the old pause
+    // nor repeatedly mint control tokens for the non-writer on subsequent runs.
+    const oldPauseId = addComment(gh.s, { body: `@${BOT} pause`, login: 'alice', at: new Date(Date.now() - 10_000) });
+    addComment(gh.s, { body: `@${BOT} pause`, login: 'mallory', at: new Date(Date.now() + 2000) });
+    await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
+    assert.ok(!Object.values(gh.s.comments).some(c => c.user.login === `${BOT}[bot]` && c.body.includes(`comment=${oldPauseId}`)));
+    const controlTokensBefore = gh.s.tokenPermissions.filter(p => p.issues === 'write').length;
+    await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
+    assert.equal(gh.s.tokenPermissions.filter(p => p.issues === 'write').length, controlTokensBefore);
+
+    // Explicit @<bot> review when path_filters exclude every changed file posts a short review and does not loop on reconcile.
+    gh.s.files[`${baseSha}:.github/review-bot.yml`] = 'path_filters:\n  - "!*.js"\n';
+    const beforeAllExcl = reviews().length;
+    await new Promise(r => setTimeout(r, 20));
+    const allExclCid = addComment(gh.s, { body: `@${BOT} review`, login: 'alice' });
+    await hook('issue_comment', {
+      action: 'created', issue: { number: 1, pull_request: {} },
+      comment: { id: allExclCid, body: `@${BOT} review`, user: { login: 'alice', type: 'User' } },
+    });
+    await until('all-excluded command posts explicit review', () => reviews().length > beforeAllExcl);
+    assert.match(reviews().at(-1).body, /excluded by `\.github\/review-bot\.yml` `path_filters`/);
+    const recAfterExcl = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
+    assert.equal(recAfterExcl.created, 0);
+
     delete gh.s.files[`${baseSha}:.github/review-bot.yml`];
     log('ok  .github/review-bot.yml and pause/resume');
   }

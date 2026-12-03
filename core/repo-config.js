@@ -373,17 +373,43 @@ export function pauseMarker(paused, commentId) {
 }
 
 /**
- * Returns the latest pause state (true/false) from a chronological list of comments, or null if none found.
- * Only comments authored by the bot itself are trusted.
+ * Returns the latest bot-authored pause marker info ({ paused, commentId, createdAt }) from a chronological
+ * list of comments, or null if none found. Only comments authored by the bot itself are trusted.
  */
-export function lastPauseMarker(comments, isBot) {
+export function lastPauseMarkerInfo(comments, isBot) {
   for (let i = (comments || []).length - 1; i >= 0; i--) {
     const c = comments[i];
     if (!c || !isBot(c.author?.login ?? c.user?.login)) continue;
     const m = String(c.body || '').match(PAUSE_RE);
-    if (m) return m[1] === '1';
+    if (m) {
+      return {
+        paused: m[1] === '1',
+        commentId: m[2] ? Number(m[2]) : null,
+        createdAt: c.createdAt ?? c.created_at ?? null,
+      };
+    }
   }
   return null;
+}
+
+/**
+ * Returns the latest pause state (true/false) from a chronological list of comments, or null if none found.
+ * Only comments authored by the bot itself are trusted.
+ */
+export function lastPauseMarker(comments, isBot) {
+  const info = lastPauseMarkerInfo(comments, isBot);
+  return info ? info.paused : null;
+}
+
+/** Whether a control comment is already superseded by a newer bot pause/resume marker. */
+export function isControlSuperseded(comment, marker) {
+  if (!comment || !marker) return false;
+  const cid = Number(comment.databaseId ?? comment.id);
+  if (marker.commentId != null && Number.isFinite(cid) && marker.commentId > cid) return true;
+  const cAt = Date.parse(comment.createdAt ?? comment.created_at ?? '');
+  const mAt = Date.parse(marker.createdAt ?? '');
+  if (Number.isFinite(cAt) && Number.isFinite(mAt) && mAt > cAt) return true;
+  return false;
 }
 
 export function pausedFromComments(comments, isBot) {

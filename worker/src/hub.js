@@ -10,7 +10,7 @@ import { runReviewTask, runControlTask } from '../../core/task.js';
 import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.js';
 import { runThreadTask, threadText } from '../../core/thread.js';
 import { previousSection, BASE_MERGED_NOTE } from '../../core/history.js';
-import { filterDiff, matchPathInstructions, formatPathInstructions, parseCommand, pausedFromComments, controlHandledInComments } from '../../core/repo-config.js';
+import { filterDiff, matchPathInstructions, formatPathInstructions, parseCommand, lastPauseMarkerInfo, controlHandledInComments, isControlSuperseded } from '../../core/repo-config.js';
 
 const MAX_ATTEMPTS = 3;
 const LEASE_MS = 60 * 60 * 1000;        // no result this long after it started (claimed / assigned) = retried; > the 45-minute job timeout
@@ -293,7 +293,7 @@ export class Hub extends DurableObject {
           const rawDiff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true }));
           const filtered = filterDiff(rawDiff, repoConfig?.path_filters);
           if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
-            return { skipped: 'all changed files excluded by path_filters' };
+            return { skipped: 'all changed files excluded by path_filters', allExcluded: filtered.excludedFiles.length };
           }
           let diff = filtered.diff;
           const truncated = diff.length > p.maxDiffBytes;
@@ -489,6 +489,9 @@ export class Hub extends DurableObject {
         const gone = this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'paused', updated_at = ?
           WHERE repo = ? AND pr = ? AND trigger = 'auto' AND state = 'pending' RETURNING id`, Date.now(), ev.repo, ev.pr).toArray();
         for (const g of gone) this.syncCheckLater(g.id);
+      } else if (r.status === 'skipped' && ev.commentId) {
+        // Remember permanently skipped control comments (e.g. non-writer) so reconciliation does not re-check them every 15 min.
+        this.sql.exec('INSERT OR IGNORE INTO deliveries (delivery, at) VALUES (?, ?)', `control-skip:${ev.repo}:${ev.commentId}`, Date.now());
       }
       return r;
     } catch (e) {
@@ -537,7 +540,9 @@ export class Hub extends DurableObject {
           const repo = pr.repository.nameWithOwner;
           // A thread reply is a review with an empty body on GitHub; only real reviews count.
           const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login) && String(r.body || '').trim());
-          let paused = pausedFromComments(pr.comments.nodes, isBot);
+          const latestMarker = lastPauseMarkerInfo(pr.comments.nodes, isBot);
+          let paused = latestMarker?.paused === true;
+          const controls = [];
           for (const c of pr.comments.nodes) {
             if (!c || isBot(c.author?.login) || Date.parse(c.createdAt) < since) continue;
             const cmd = parseCommand(c.body, this.cfg.bot);
@@ -545,10 +550,18 @@ export class Hub extends DurableObject {
               if (reviews.some(r => Date.parse(r.submittedAt) > Date.parse(c.createdAt))) continue;
               if (this.upsertTask({ repo, pr: pr.number, trigger: 'command', commentId: c.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
             } else if (cmd === 'pause' || cmd === 'resume') {
-              if (controlHandledInComments(pr.comments.nodes, c.databaseId, isBot)) continue;
-              const r = await this.handleControl({ trigger: cmd, repo, pr: pr.number, commentId: c.databaseId, installationId: inst.id });
-              if (r?.status === 'done') paused = r.paused;
+              controls.push({ c, cmd });
             }
+          }
+          // Only act on the newest unhandled control command; never replay an older pause/resume past a newer one.
+          controls.sort((a, b) => Date.parse(b.c.createdAt) - Date.parse(a.c.createdAt) || Number(b.c.databaseId) - Number(a.c.databaseId));
+          for (const { c, cmd } of controls) {
+            if (controlHandledInComments(pr.comments.nodes, c.databaseId, isBot)) break;
+            if (isControlSuperseded(c, latestMarker)) break;
+            if (this.sql.exec('SELECT 1 FROM deliveries WHERE delivery = ?', `control-skip:${repo}:${c.databaseId}`).toArray().length) continue;
+            const r = await this.handleControl({ trigger: cmd, repo, pr: pr.number, commentId: c.databaseId, installationId: inst.id });
+            if (r?.status === 'done') { paused = r.paused; break; }
+            if (r?.status === 'failed' || /superseded|already handled/.test(String(r?.reason || ''))) break;
           }
           // Search's author: qualifier also matches PRs an agent opened for that user, so check the real
           // author before an auto review (commands above work on any PR). GraphQL drops a bot's "[bot]".

@@ -107,7 +107,7 @@ function review(repo, pr, previous, repoConfig, token, config, log) {
   return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }) => {
     const filtered = filterDiff(diff, repoConfig?.path_filters);
     if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
-      return { skipped: 'all changed files excluded by path_filters' };
+      return { skipped: 'all changed files excluded by path_filters', allExcluded: filtered.excludedFiles.length };
     }
     if (filtered.excludedFiles.length) fs.writeFileSync(path.join(run, DIFF_FILE), filtered.diff);
 
