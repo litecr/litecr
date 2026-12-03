@@ -113,6 +113,6 @@ in-Worker provider 通过 Vercel AI SDK 接任意模型：`anthropic:` / `google
 ## 后续：PR 可视化架构图（Orphan Branch + Feature Flag）
 
 - 可选的可视化 PR 图表能力，默认关闭：Worker 侧开关 `DIAGRAMS=on`（配合 `DIAGRAM_BRANCH`，默认 `pr-review-bot-assets`），checkout runner 侧开关 `REVIEW_DIAGRAM=off|auto|always`（`REVIEW_DIAGRAM_MODEL` / `REVIEW_DIAGRAM_TIMEOUT_MS`），仓库 base commit 的 `.github/review-bot.yml` 可用 `diagram` 字段按仓库覆盖。
-- 严格保持安全边界与轻量化：runner 仍只持有 `contents: read`，调用只读 Claude Code 提取架构/数据流/数据模型/walkthrough JSON 并用 `@coldtea/pr-lens-renderer` 在本地渲染明/暗双主题 SVG；Worker 侧不引入渲染器依赖，仅在收到结果后使用短时 `contents: write` token 校验 SVG 安全性、原子提交到孤立分支（首建 0-parent commit 并写入 `.pr-review-bot-assets` 归属标记，拒绝写入默认分支或无归属标记的现有分支，仅替换 `pr-<N>/*` 且 422 冲突重试），并用私有仓库友好的 `github.com/<repo>/raw/<branch>/pr-<N>/<file>` 维护单条 sticky PR 评论。
+- 严格保持安全边界与轻量化：runner 仍只持有 `contents: read`，先用 `@webfuse/archify` 做 diff 预检，再调用只读 Claude Code 提取 Archify `pr-pack`（多视图 + 可选动画 Story）JSON 并用 `@webfuse/archify` 在隔离临时目录渲染 Camo 安全的明/暗双主题 SVG（带最多 2 轮结构化诊断自修与超预算自动裁剪；结果体量超过 256 KiB 时自托管 runner 自动改走认证 HTTP `POST /tasks/:id/result` 回传以避开 Cloudflare Durable Object 1 MiB WebSocket 帧上限）；Worker 侧不引入渲染器依赖，仅在收到结果后使用短时 `contents: write` token 校验 SVG 安全性、原子提交到孤立分支（首建 0-parent commit 并写入 `.pr-review-bot-assets` 归属标记，拒绝写入默认分支或无归属标记的现有分支，仅替换 `pr-<N>/*` 且 422 冲突重试），并用私有仓库友好的 `github.com/<repo>/raw/<branch>/pr-<N>/<file>` 维护单条 sticky PR 评论。
 - 严格 fail-safe：trivial diff 在 `auto` 模式下直接跳过；图表生成、渲染或推送异常均不影响正常代码审查与 Check 结论。
 

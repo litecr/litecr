@@ -6,8 +6,8 @@ export const DIAGRAM_MARKER = '<!-- pr-review-bot:v1 diagram -->';
 export const DEFAULT_DIAGRAM_BRANCH = 'pr-review-bot-assets';
 export const DIAGRAM_BRANCH_MARKER = '.pr-review-bot-assets';
 export const MAX_DIAGRAM_ASSETS = 12;
-export const MAX_SVG_BYTES = 256 * 1024;
-export const MAX_BUNDLE_BYTES = 600 * 1024;
+export const MAX_SVG_BYTES = 512 * 1024;
+export const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
 export const MAX_DIAGRAM_SECTIONS = 6;
 
 const RESERVED_BRANCHES = new Set(['main', 'master', 'head', 'develop', 'dev', 'trunk', 'release']);

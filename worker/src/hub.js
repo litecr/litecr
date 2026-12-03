@@ -75,7 +75,11 @@ export class Hub extends DurableObject {
     if ((m = p.match(/^\/tasks\/(\d+)\/claim$/))) return this.claim(Number(m[1]));
     if ((m = p.match(/^\/tasks\/(\d+)\/result$/))) {
       const body = await req.json();
-      const ok = await this.result(Number(m[1]), body, row => row.provider && this.kindOf(row.provider) === 'github-actions');
+      const ok = await this.result(Number(m[1]), body, row => {
+        const kind = row.provider && this.kindOf(row.provider);
+        if (kind === 'github-actions') return true;
+        return kind === 'self-hosted' && typeof body.runnerId === 'string' && body.runnerId.length > 0 && (row.runner === body.runnerId || row.orphan_at != null);
+      });
       return new Response(ok ? 'ok' : 'unknown task', { status: ok ? 200 : 404 });
     }
     if (p === '/status') return Response.json(this.status());

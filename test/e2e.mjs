@@ -396,13 +396,23 @@ try {
     // Second push with an updated diagram advances the orphan branch and updates the sticky comment in place.
     process.env.FAKE_DIAGRAM = JSON.stringify({
       skip: false, skip_reason: null, title: 'App Architecture v2', summary: 'Updated module layout.',
-      lanes: [{ id: 'app', label: 'Application', subtitle: null }],
-      nodes: [
-        { id: 'app_js', label: 'app.js', kind: 'module', lane: 'app', delta: 'modified', subtitle: 'app.js', badges: [] },
-        { id: 'util_js', label: 'util.js', kind: 'module', lane: 'app', delta: 'added', subtitle: 'util.js', badges: ['new'] },
-      ],
-      edges: [{ id: 'e2', from: 'app_js', to: 'util_js', label: 'imports', kind: 'call', delta: 'added', emphasis: 'hero' }],
-      flows: [], data_model: null, walkthrough: [], chips: [],
+      views: [{
+        id: 'architecture', title: 'Architecture', caption: 'Updated app.js and util.js layout.',
+        type: 'architecture', collapsed: false, story_only: false,
+        diagram_json: JSON.stringify({
+          schema_version: 1, diagram_type: 'architecture',
+          meta: { title: 'App Architecture v2', output: 'architecture.html' },
+          layout: { mode: 'auto' },
+          components: [
+            { id: 'app_js', type: 'backend', label: 'app.js', sublabel: 'app.js', change: 'modified' },
+            { id: 'util_js', type: 'backend', label: 'util.js', sublabel: 'util.js', change: 'added' },
+          ],
+          connections: [
+            { from: 'app_js', to: 'util_js', label: 'imports', change: 'added' },
+          ],
+        }),
+      }],
+      story_json: null,
     });
     const head8 = newHead(8);
     await hook('pull_request', prEvent());

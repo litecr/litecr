@@ -20,29 +20,58 @@ process.stdin.on('end', () => {
       fs.appendFileSync(process.env.FAKE_DIAGRAM_MODEL_LOG, (mIdx >= 0 ? args[mIdx + 1] : '(default)') + '\n');
     }
     if (process.env.FAKE_DIAGRAM_FAIL === '1') { console.error('diagram model unavailable'); process.exit(3); }
+    if (process.env.FAKE_DIAGRAM_REPAIR === '1' && !prompt.includes('Validation diagnostics:')) {
+      const broken = {
+        skip: false,
+        skip_reason: null,
+        title: 'App Architecture',
+        summary: 'Adds app.js exporting b = a + 1.',
+        views: [{
+          id: 'architecture',
+          title: 'Architecture',
+          caption: null,
+          type: 'architecture',
+          collapsed: false,
+          story_only: false,
+          diagram_json: JSON.stringify({
+            schema_version: 1,
+            diagram_type: 'architecture',
+            meta: { title: 'App Architecture', output: 'architecture.html' },
+            components: [],
+          }),
+        }],
+        story_json: null,
+      };
+      process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: broken }));
+      return;
+    }
     const diagram = process.env.FAKE_DIAGRAM ? JSON.parse(process.env.FAKE_DIAGRAM) : {
       skip: false,
       skip_reason: null,
       title: 'App Architecture',
       summary: 'Adds app.js exporting b = a + 1.',
-      lanes: [
-        { id: 'docs', label: 'Docs', subtitle: null },
-        { id: 'app', label: 'Application', subtitle: null },
-      ],
-      nodes: [
-        { id: 'readme', label: 'README', kind: 'module', lane: 'docs', delta: 'unchanged', subtitle: 'README.md', badges: [] },
-        { id: 'app_js', label: 'app.js', kind: 'module', lane: 'app', delta: 'added', subtitle: 'app.js', badges: ['new'] },
-      ],
-      edges: [
-        { id: 'e1', from: 'readme', to: 'app_js', label: 'documents', kind: 'dependency', delta: 'added', emphasis: 'hero' },
-      ],
-      flows: [],
-      data_model: null,
-      walkthrough: [
-        { id: 's1', heading: 'Overview', body: 'Adds app.js to the application lane.', stage_kind: 'architecture', stage_id: null, focus_nodes: ['app_js'], focus_messages: [] },
-        { id: 's2', heading: 'Documentation link', body: 'Connects README to app.js.', stage_kind: 'architecture', stage_id: null, focus_nodes: ['readme', 'app_js'], focus_messages: [] },
-      ],
-      chips: [{ label: 'New', value: '1 module', tone: 'added' }],
+      views: [{
+        id: 'architecture',
+        title: 'Architecture',
+        caption: 'Shows README and the new app.js module.',
+        type: 'architecture',
+        collapsed: false,
+        story_only: false,
+        diagram_json: JSON.stringify({
+          schema_version: 1,
+          diagram_type: 'architecture',
+          meta: { title: 'App Architecture', output: 'architecture.html' },
+          layout: { mode: 'auto' },
+          components: [
+            { id: 'readme', type: 'external', label: 'README', sublabel: 'README.md', change: 'unchanged' },
+            { id: 'app_js', type: 'backend', label: 'app.js', sublabel: 'app.js', change: 'added' },
+          ],
+          connections: [
+            { from: 'readme', to: 'app_js', label: 'documents', change: 'added' },
+          ],
+        }),
+      }],
+      story_json: null,
     };
     process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: diagram }));
     return;

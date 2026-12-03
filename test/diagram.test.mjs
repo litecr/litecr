@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,9 +22,11 @@ import {
 } from '../core/diagram-shared.js';
 import {
   isMaterialDiff,
+  preflightDiagram,
   computeDiagramBudgetMs,
-  buildGraphDoc,
   renderDiagramBundle,
+  isRecoverableDiagramError,
+  formatDiagramDiagnostics,
 } from '../core/diagram.js';
 import { loadConfig } from '../core/config.js';
 import { parseRepoConfig } from '../core/repo-config.js';
@@ -31,6 +34,7 @@ import { runTask } from '../core/review.js';
 import { settings } from '../worker/src/util.js';
 import { GitHubApp } from '../worker/src/github.js';
 import { publishDiagram } from '../worker/src/assets.js';
+import { startSelfHosted } from '../runner/self-hosted.js';
 import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -39,71 +43,80 @@ const FAKE_CLAUDE = path.join(here, 'fake-claude.mjs');
 const SAMPLE_HEAD = 'a'.repeat(40);
 const SAMPLE_HEAD_2 = 'b'.repeat(40);
 
+function sampleArchView() {
+  return {
+    id: 'architecture',
+    title: 'Architecture',
+    caption: 'Splits token validation from billing webhooks.',
+    type: 'architecture',
+    collapsed: false,
+    story_only: false,
+    diagram_json: JSON.stringify({
+      schema_version: 1,
+      diagram_type: 'architecture',
+      meta: { title: 'Auth & Billing Architecture', output: 'architecture.html' },
+      layout: { mode: 'auto' },
+      components: [
+        { id: 'gateway', type: 'frontend', label: 'API Gateway', sublabel: 'src/gateway.js', change: 'modified' },
+        { id: 'auth', type: 'security', label: 'Token Verifier', sublabel: 'src/auth.js', change: 'added' },
+        { id: 'billing', type: 'backend', label: 'Billing Handler', sublabel: 'src/billing.js', change: 'modified' },
+      ],
+      connections: [
+        { from: 'gateway', to: 'auth', label: 'verifies', change: 'added' },
+        { from: 'gateway', to: 'billing', label: 'routes', change: 'modified' },
+      ],
+    }),
+  };
+}
+
+function sampleSeqView() {
+  return {
+    id: 'webhook-flow',
+    title: 'Webhook Ingestion',
+    caption: 'Runtime verification and dispatch sequence.',
+    type: 'sequence',
+    collapsed: true,
+    story_only: false,
+    diagram_json: JSON.stringify({
+      schema_version: 1,
+      diagram_type: 'sequence',
+      meta: { title: 'Webhook Ingestion', output: 'webhook-flow.html' },
+      participants: [
+        { id: 'gateway', type: 'frontend', label: 'Gateway' },
+        { id: 'auth', type: 'security', label: 'Verifier' },
+        { id: 'billing', type: 'backend', label: 'Billing' },
+      ],
+      messages: [
+        { from: 'gateway', to: 'auth', y: 200, label: 'verifySignature()', variant: 'security', change: 'added' },
+        { from: 'gateway', to: 'billing', y: 260, label: 'handleInvoice()', variant: 'emphasis', change: 'modified' },
+      ],
+    }),
+  };
+}
+
+function sampleStoryJson() {
+  return JSON.stringify({
+    duration: 12,
+    stages: [{ view: 'architecture', start: 0, end: 12 }],
+    focus: [
+      { view: 'architecture', nodes: ['gateway', 'auth'], at: 1 },
+      { view: 'architecture', nodes: ['gateway', 'billing'], at: 6 },
+    ],
+    steps: [
+      { at: 0, title: 'Verify token', body: 'Gateway delegates JWT check to Token Verifier.', change: 'added' },
+      { at: 6, title: 'Dispatch billing', body: 'Verified requests flow to Billing Handler.', change: 'modified' },
+    ],
+  });
+}
+
 function sampleExtracted(overrides = {}) {
   return {
     skip: false,
     skip_reason: null,
     title: 'Auth & Billing Refactor',
     summary: 'Splits token validation from billing webhooks.',
-    lanes: [
-      { id: 'edge', label: 'Edge', subtitle: null },
-      { id: 'core', label: 'Core', subtitle: null },
-    ],
-    nodes: [
-      { id: 'gateway', label: 'API Gateway', kind: 'service', lane: 'edge', delta: 'modified', subtitle: 'src/gateway.js', badges: ['middleware'] },
-      { id: 'auth', label: 'Token Verifier', kind: 'module', lane: 'core', delta: 'added', subtitle: 'src/auth.js', badges: [] },
-      { id: 'billing', label: 'Billing Handler', kind: 'service', lane: 'core', delta: 'modified', subtitle: 'src/billing.js', badges: [] },
-    ],
-    edges: [
-      { id: 'e1', from: 'gateway', to: 'auth', label: 'verifies', kind: 'call', delta: 'added', emphasis: 'hero' },
-      { id: 'e2', from: 'gateway', to: 'billing', label: 'routes', kind: 'http', delta: 'modified', emphasis: 'normal' },
-    ],
-    flows: [
-      {
-        id: 'webhook',
-        title: 'Webhook Ingestion',
-        delta: 'modified',
-        participants: [
-          { node: 'gateway', label: 'Gateway' },
-          { node: 'auth', label: 'Verifier' },
-          { node: 'billing', label: 'Billing' },
-        ],
-        messages: [
-          { id: 'm1', from: 'gateway', to: 'auth', label: 'verifySignature()', kind: 'sync', delta: 'added' },
-          { id: 'm2', from: 'gateway', to: 'billing', label: 'handleInvoice()', kind: 'async', delta: 'modified' },
-        ],
-      },
-    ],
-    data_model: {
-      stores: [{ id: 'pg', label: 'Postgres', platform: 'PostgreSQL' }],
-      tables: [
-        {
-          id: 'sessions',
-          label: 'sessions',
-          store: 'pg',
-          delta: 'added',
-          columns: [
-            { name: 'id', type: 'uuid', key: 'primary', delta: 'added' },
-            { name: 'user_id', type: 'uuid', key: 'foreign', delta: 'added' },
-          ],
-        },
-        {
-          id: 'users',
-          label: 'users',
-          store: 'pg',
-          delta: 'unchanged',
-          columns: [{ name: 'id', type: 'uuid', key: 'primary', delta: 'unchanged' }],
-        },
-      ],
-      relations: [
-        { id: 'r1', from_table: 'sessions', from_column: 'user_id', to_table: 'users', to_column: 'id', delta: 'added', label: 'belongs to' },
-      ],
-    },
-    walkthrough: [
-      { id: 'w1', heading: 'Verify token', body: 'Gateway delegates JWT check to Token Verifier.', stage_kind: 'architecture', stage_id: null, focus_nodes: ['gateway', 'auth'], focus_messages: [] },
-      { id: 'w2', heading: 'Dispatch billing', body: 'Verified requests flow to Billing Handler.', stage_kind: 'flow', stage_id: 'webhook', focus_nodes: [], focus_messages: ['m1', 'm2'] },
-    ],
-    chips: [{ label: 'New', value: '1 verifier', tone: 'added' }],
+    views: [sampleArchView(), sampleSeqView()],
+    story_json: sampleStoryJson(),
     ...overrides,
   };
 }
@@ -236,33 +249,99 @@ test('isMaterialDiff skips trivial/docs-only diffs and accepts multi-file or lar
   assert.equal(computeDiagramBudgetMs({ timeoutMs: 300_000, diagramTimeoutMs: 120_000 }, 290_000), 0);
 });
 
-test('renderDiagramBundle renders dual-theme SVGs via @coldtea/pr-lens-renderer and validates output', () => {
+test('renderDiagramBundle renders dual-theme Camo-safe SVGs via @webfuse/archify (including story & fallback)', async () => {
   const extracted = sampleExtracted();
-  const doc = buildGraphDoc(extracted, { repo: 'acme/app', head: SAMPLE_HEAD });
-  assert.ok(doc);
-  const rendered = renderDiagramBundle(extracted, { repo: 'acme/app', head: SAMPLE_HEAD, mode: 'auto' });
+  const rendered = await renderDiagramBundle(extracted, { repo: 'acme/app', head: SAMPLE_HEAD, mode: 'auto' });
   assert.ok(rendered.diagram, rendered.skipped);
   const bundle = rendered.diagram;
-  // Hero is animated walkthrough (light + dark), plus collapsible Architecture, Data Flow, and Data Model pairs.
+  // Hero is animated Archify story (light + dark), plus Architecture and Webhook Ingestion pairs.
   assert.ok(bundle.assets.length >= 4);
   assert.match(bundle.hero.light, /-light-[a-f0-9]+\.svg$/);
   assert.match(bundle.hero.dark, /-dark-[a-f0-9]+\.svg$/);
   assert.ok(bundle.sections.some(s => s.title.includes('Architecture')));
   assert.ok(bundle.sections.some(s => s.title.includes('Webhook Ingestion')));
-  assert.ok(bundle.sections.some(s => s.title.includes('Data model')));
   for (const asset of bundle.assets) {
     assert.equal(isSafeSvg(asset.svg), true, `unsafe svg ${asset.name}`);
   }
   assert.equal(validateDiagramBundle(bundle).ok, true);
 
+  // Invalid story_json throws a recoverable error on normal attempts, and falls back cleanly on allowStoryFallback.
+  const brokenStory = sampleExtracted({
+    story_json: JSON.stringify({ duration: 12, stages: [{ view: 'missing-view', start: 0, end: 12 }], steps: [{ at: 0, title: 'x', body: 'y' }] }),
+  });
+  let caught;
+  try { await renderDiagramBundle(brokenStory, { repo: 'acme/app', head: SAMPLE_HEAD, mode: 'auto' }); }
+  catch (e) { caught = e; }
+  assert.ok(caught, 'expected broken story to fail');
+  assert.equal(isRecoverableDiagramError(caught), true);
+  assert.ok(formatDiagramDiagnostics(caught).length > 10);
+
+  const fallback = await renderDiagramBundle(brokenStory, { repo: 'acme/app', head: SAMPLE_HEAD, mode: 'auto', allowStoryFallback: true });
+  assert.ok(fallback.diagram);
+  assert.match(fallback.diagram.hero.light, /^architecture-light-/);
+
   // skip: true skips cleanly in auto mode.
-  assert.match(renderDiagramBundle({ skip: true, skip_reason: 'too small' }, { head: SAMPLE_HEAD, mode: 'auto' }).skipped, /too small/);
+  assert.match((await renderDiagramBundle({ skip: true, skip_reason: 'too small', title: '', summary: '', views: [], story_json: null }, { head: SAMPLE_HEAD, mode: 'auto' })).skipped, /too small/);
 });
 
-test('composeDiagramComment builds private-repo-safe single-line picture markup and escapes untrusted prose', () => {
-  const rendered = renderDiagramBundle(sampleExtracted({
+test('renderDiagramBundle handles detached HEAD and diverged base branch without headRef mismatch', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-review-bot-diag-git-'));
+  const git = (...args) => execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', ...args], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 't@example.com',
+      GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 't@example.com',
+    },
+  }).trim();
+  try {
+    git('init', '-b', 'main');
+    fs.writeFileSync(path.join(dir, 'app.js'), 'export const v = 1;\n');
+    git('add', '.');
+    git('commit', '-m', 'base');
+
+    // Create feature branch at commit 1, then advance main (diverged base).
+    git('checkout', '-b', 'feature');
+    fs.writeFileSync(path.join(dir, 'app.js'), 'export const v = 2;\n');
+    git('add', '.');
+    git('commit', '-m', 'feature v1');
+
+    // Detach HEAD and make a second PR commit while local `feature` stays stale at commit 1.
+    git('checkout', '--detach', 'HEAD');
+    fs.writeFileSync(path.join(dir, 'app.js'), 'export const v = 3;\n');
+    git('add', '.');
+    git('commit', '-m', 'feature v2 detached');
+    const headSha = git('rev-parse', 'HEAD');
+
+    // Advance main so `baseSha` is NOT an ancestor of `headSha`.
+    git('checkout', 'main');
+    fs.writeFileSync(path.join(dir, 'unrelated.txt'), 'main moved\n');
+    git('add', '.');
+    git('commit', '-m', 'main ahead');
+    const baseSha = git('rev-parse', 'main');
+    git('checkout', '--detach', headSha);
+
+    const rendered = await renderDiagramBundle(sampleExtracted({ title: 'Detached + Diverged' }), {
+      repo: 'acme/app',
+      pr: { number: 7, title: 'Detached PR', base: { ref: 'main' }, head: { ref: 'feature' } },
+      base: baseSha,
+      head: headSha,
+      repoRoot: dir,
+      mode: 'always',
+    });
+    assert.ok(rendered.diagram, 'diagram should render cleanly with diverged base and stale local headRef');
+    assert.ok(rendered.diagram.assets.length >= 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('composeDiagramComment builds private-repo-safe single-line picture markup and escapes untrusted prose', async () => {
+  const rendered = await renderDiagramBundle(sampleExtracted({
     title: 'Refactor <script> @alice #42 pr-review-bot:v1',
     summary: 'Touches <img src=x> and @bob.',
+    story_json: null,
   }), { repo: 'acme/private-app', head: SAMPLE_HEAD, mode: 'always' });
   assert.ok(rendered.diagram);
   const body = composeDiagramComment({
@@ -292,7 +371,7 @@ test('publishDiagram creates true orphan branch, updates in place, guards marker
   const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const app = new GitHubApp({ appId: '1', privateKey: privateKey.export({ type: 'pkcs1', format: 'pem' }), api: gh.api, userAgent: BOT });
   try {
-    const first = renderDiagramBundle(sampleExtracted({ title: 'Round 1' }), { repo: 'acme/app', head: SAMPLE_HEAD, mode: 'always' });
+    const first = await renderDiagramBundle(sampleExtracted({ title: 'Round 1' }), { repo: 'acme/app', head: SAMPLE_HEAD, mode: 'always' });
     assert.ok(first.diagram);
 
     // Pre-populate a prefix sibling branch `pr-review-bot-assets/legacy` to verify exact-ref matching
@@ -336,7 +415,7 @@ test('publishDiagram creates true orphan branch, updates in place, guards marker
     // preserves PR #2's folder, and edits the existing sticky comment in place.
     gh.s.prs['acme/app#1'].head.sha = SAMPLE_HEAD_2;
     gh.s.failNextRefPatch = 1;
-    const second = renderDiagramBundle(sampleExtracted({ title: 'Round 2', summary: 'Updated flow.', walkthrough: [], flows: [], data_model: null }), { repo: 'acme/app', head: SAMPLE_HEAD_2, mode: 'always' });
+    const second = await renderDiagramBundle(sampleExtracted({ title: 'Round 2', summary: 'Updated flow.', views: [sampleArchView()], story_json: null }), { repo: 'acme/app', head: SAMPLE_HEAD_2, mode: 'always' });
     assert.ok(second.diagram);
     const r2 = await publishDiagram({
       app, installationId: 1, repo: 'acme/app', pr: 1, branch: 'pr-review-bot-assets',
@@ -381,7 +460,7 @@ test('publishDiagram creates true orphan branch, updates in place, guards marker
   }
 });
 
-test('runTask checkout integration: honors flags, repo override, custom model, and fails safe on diagram error', async () => {
+test('runTask checkout integration: honors flags, repo override, repair loop, custom model, and fails safe on diagram error', async () => {
   const git = makeGitRemote();
   const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
   const modelLog = path.join(git.root, 'diagram-models.log');
@@ -394,7 +473,7 @@ test('runTask checkout integration: honors flags, repo override, custom model, a
     REVIEW_AUTHORS: 'alice',
     REVIEW_DIAGRAM: 'always',
     REVIEW_DIAGRAM_MODEL: 'claude-diagram-test',
-    REVIEWER_ENV: 'FAKE_DIAGRAM_FAIL,FAKE_DIAGRAM_MODEL_LOG',
+    REVIEWER_ENV: 'FAKE_DIAGRAM_FAIL,FAKE_DIAGRAM_REPAIR,FAKE_DIAGRAM_MODEL_LOG',
   });
 
   try {
@@ -405,17 +484,31 @@ test('runTask checkout integration: honors flags, repo override, custom model, a
     assert.equal(rOff.diagram, undefined);
     assert.equal(fs.existsSync(modelLog), false);
 
-    // 2. Worker DIAGRAMS=on (`task.diagrams: true`) + REVIEW_DIAGRAM=always: produces validated SVG bundle using REVIEW_DIAGRAM_MODEL.
+    // 2. Worker DIAGRAMS=on (`task.diagrams: true`) + REVIEW_DIAGRAM=always: produces validated SVG bundle using REVIEW_DIAGRAM_MODEL
+    // and logs real UTF-8 byte size (never `undefined B`).
     gh.s.reviews['acme/app#1'] = [];
-    const rOn = await runTask({ repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head, diagrams: true }, { token: 'inst-token', config: baseConfig });
+    const logs = [];
+    const rOn = await runTask({ repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head, diagrams: true }, { token: 'inst-token', config: baseConfig, log: (...a) => logs.push(a.join(' ')) });
     assert.equal(rOn.status, 'done');
     assert.ok(rOn.diagram);
     assert.equal(rOn.diagram.head, git.head);
     assert.ok(rOn.diagram.assets.length >= 2);
     assert.equal(validateDiagramBundle(rOn.diagram).ok, true);
     assert.equal(fs.readFileSync(modelLog, 'utf8').trim(), 'claude-diagram-test');
+    assert.ok(logs.some(l => /rendered \d+ SVG\(s\) \(\d+ B\)/.test(l)), `expected numeric byte count in logs: ${logs.join('\n')}`);
 
-    // 3. REVIEW_DIAGRAM=auto skips trivial 1-file fixture diff; `.github/review-bot.yml` `diagram: always` overrides it.
+    // 3. Bounded repair loop: attempt 1 produces schema-invalid JSON; attempt 2 repairs it and succeeds.
+    gh.s.reviews['acme/app#1'] = [];
+    process.env.FAKE_DIAGRAM_REPAIR = '1';
+    const repairLogs = [];
+    const rRepair = await runTask({ repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head, diagrams: true }, { token: 'inst-token', config: baseConfig, log: (...a) => repairLogs.push(a.join(' ')) });
+    delete process.env.FAKE_DIAGRAM_REPAIR;
+    assert.equal(rRepair.status, 'done');
+    assert.ok(rRepair.diagram);
+    assert.ok(repairLogs.some(l => l.includes('requesting repair')), 'expected repair attempt log');
+    assert.ok(repairLogs.some(l => l.includes('after 1 repair(s)')), 'expected repair success log');
+
+    // 4. REVIEW_DIAGRAM=auto skips trivial 1-file fixture diff via Archify preflight; `.github/review-bot.yml` `diagram: always` overrides it.
     gh.s.reviews['acme/app#1'] = [];
     const autoConfig = { ...baseConfig, diagram: 'auto' };
     const rAutoSkip = await runTask({ repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head, diagrams: true }, { token: 'inst-token', config: autoConfig });
@@ -429,7 +522,7 @@ test('runTask checkout integration: honors flags, repo override, custom model, a
     assert.ok(rRepoOverride.diagram);
     delete gh.s.files[`${gh.s.prs['acme/app#1'].base.sha}:.github/review-bot.yml`];
 
-    // 4. Diagram failure is fail-safe: review still finishes cleanly with status: 'done' and no diagram.
+    // 5. Diagram failure is fail-safe: review still finishes cleanly with status: 'done' and no diagram.
     gh.s.reviews['acme/app#1'] = [];
     process.env.FAKE_DIAGRAM_FAIL = '1';
     const rFailSafe = await runTask({ repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head, diagrams: true }, { token: 'inst-token', config: baseConfig });
@@ -437,7 +530,90 @@ test('runTask checkout integration: honors flags, repo override, custom model, a
     assert.equal(rFailSafe.diagram, undefined);
   } finally {
     delete process.env.FAKE_DIAGRAM_FAIL;
+    delete process.env.FAKE_DIAGRAM_REPAIR;
     delete process.env.FAKE_DIAGRAM_MODEL_LOG;
+    gh.server.close();
+    fs.rmSync(git.root, { recursive: true, force: true });
+  }
+});
+
+test('self-hosted runner delivers oversized results via HTTP POST /tasks/:id/result with runnerId', async () => {
+  const git = makeGitRemote();
+  const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
+  const origWS = globalThis.WebSocket;
+  const origFetch = globalThis.fetch;
+  const wsSent = [];
+  const httpPosts = [];
+
+  class FakeWS {
+    constructor() {
+      this.readyState = 1;
+      setTimeout(() => {
+        this.onopen?.();
+        setTimeout(() => {
+          this.onmessage?.({ data: JSON.stringify({ type: 'ready', runnerId: 'runner-abc' }) });
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'task',
+              id: 77,
+              attempt: 1,
+              token: 'inst-token',
+              task: { repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head, diagrams: true },
+            }),
+          });
+        }, 10);
+      }, 10);
+    }
+    send(data) { wsSent.push(JSON.parse(String(data))); }
+    close() { this.readyState = 3; }
+  }
+
+  let resolvePost;
+  const postDone = new Promise(r => { resolvePost = r; });
+
+  globalThis.WebSocket = FakeWS;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith('https://worker.test/')) {
+      httpPosts.push({ url: String(url), headers: init?.headers, body: JSON.parse(String(init?.body || '{}')) });
+      resolvePost();
+      return new Response('ok', { status: 200 });
+    }
+    return origFetch(url, init);
+  };
+
+  let runner;
+  try {
+    const cfg = loadConfig({
+      BOT_SLUG: BOT,
+      GITHUB_API: gh.api,
+      GITHUB_GIT_BASE: git.gitBase,
+      WORK_DIR: path.join(git.root, 'wd'),
+      CLAUDE_BIN: FAKE_CLAUDE,
+      REVIEW_AUTHORS: 'alice',
+      REVIEW_DIAGRAM: 'always',
+    });
+    // Force HTTP fallback with a small wsResultMaxBytes threshold (1024 B) so the Archify SVG bundle uses HTTP POST.
+    runner = startSelfHosted({
+      workerUrl: 'https://worker.test',
+      runnerToken: 'secret-token',
+      config: cfg,
+      notify: () => {},
+      log: () => {},
+      wsResultMaxBytes: 1024,
+    });
+    await postDone;
+    assert.equal(httpPosts.length, 1);
+    assert.equal(httpPosts[0].url, 'https://worker.test/tasks/77/result');
+    assert.equal(httpPosts[0].headers.authorization, 'Bearer secret-token');
+    assert.equal(httpPosts[0].body.runnerId, 'runner-abc');
+    assert.equal(httpPosts[0].body.attempt, 1);
+    assert.equal(httpPosts[0].body.status, 'done');
+    assert.ok(httpPosts[0].body.diagram?.assets?.length >= 2);
+    assert.equal(wsSent.some(m => m.type === 'result'), false, 'oversized result must not be sent over WebSocket');
+  } finally {
+    runner?.stop();
+    globalThis.WebSocket = origWS;
+    globalThis.fetch = origFetch;
     gh.server.close();
     fs.rmSync(git.root, { recursive: true, force: true });
   }

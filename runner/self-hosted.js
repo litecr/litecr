@@ -2,12 +2,45 @@
 // tasks it is handed, up to RUNNER_CAPACITY at a time. Needs outbound HTTPS only.
 import { runTask } from '../core/review.js';
 
-export function startSelfHosted({ workerUrl, runnerToken, capacity = 1, name = '', config, notify, log = console.log }) {
-  const url = workerUrl.replace(/^http/, 'ws').replace(/\/$/, '') + '/connect';
-  let sock = null, lastPong = 0, backoff = 1000, stopped = false, refusedNotified = false;
+// Cloudflare Durable Object WebSockets cap individual messages at 1 MiB; results larger than this
+// (for example multi-view SVG diagram bundles) are delivered over authenticated HTTP POST instead.
+export const WS_RESULT_MAX_BYTES = 256 * 1024;
+
+export function startSelfHosted({ workerUrl, runnerToken, capacity = 1, name = '', config, notify, log = console.log, wsResultMaxBytes = WS_RESULT_MAX_BYTES }) {
+  const baseUrl = workerUrl.replace(/\/$/, '');
+  const url = baseUrl.replace(/^http/, 'ws') + '/connect';
+  let sock = null, runnerId = '', lastPong = 0, backoff = 1000, stopped = false, refusedNotified = false;
   const running = new Map(); // task id -> promise
 
   function send(msg) { if (sock && sock.readyState === 1) { sock.send(JSON.stringify(msg)); return true; } return false; }
+
+  async function postResultHttp(id, attempt, res) {
+    const r = await fetch(`${baseUrl}/tasks/${id}/result`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${runnerToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ attempt, runnerId, ...res }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status} posting result for task ${id}`);
+  }
+
+  async function deliverResult(id, attempt, res) {
+    const payload = JSON.stringify({ type: 'result', id, attempt, ...res });
+    const bytes = Buffer.byteLength(payload, 'utf8');
+    if (bytes <= wsResultMaxBytes && sock && sock.readyState === 1) {
+      try { sock.send(payload); return; } catch {}
+    }
+    if (runnerId) {
+      try {
+        await postResultHttp(id, attempt, res);
+        log('task', id, `delivered result via HTTP (${bytes} B)`);
+        return;
+      } catch (e) {
+        log('task', id, 'HTTP result delivery failed:', e.message);
+      }
+    }
+    // Fall back to WS only if it fits; otherwise the Worker lease will retry if needed.
+    if (bytes <= wsResultMaxBytes) send({ type: 'result', id, attempt, ...res });
+  }
 
   async function work(m) {
     if (running.has(m.id)) return;
@@ -21,7 +54,7 @@ export function startSelfHosted({ workerUrl, runnerToken, capacity = 1, name = '
       log('task', m.id, res.status, res.reason || res.reviewId || '');
       // If the socket is down, the Worker reassigns the task after reconnecting; the review core
       // then finds the head already reviewed and skips it.
-      send({ type: 'result', id: m.id, attempt: m.attempt, ...res });
+      await deliverResult(m.id, m.attempt, res);
     })().finally(() => running.delete(m.id));
     running.set(m.id, p);
   }
@@ -34,7 +67,7 @@ export function startSelfHosted({ workerUrl, runnerToken, capacity = 1, name = '
     ws.onmessage = e => {
       let m; try { m = JSON.parse(String(e.data)); } catch { return; }
       if (m.type === 'pong') { lastPong = Date.now(); return; }
-      if (m.type === 'ready') { lastPong = Date.now(); backoff = 1000; refusedNotified = false; log('connected', url, 'as', m.runnerId); return; }
+      if (m.type === 'ready') { runnerId = String(m.runnerId || ''); lastPong = Date.now(); backoff = 1000; refusedNotified = false; log('connected', url, 'as', runnerId); return; }
       if (m.type === 'notify') { notify(String(m.text)); return; }
       if (m.type === 'task') { log('task', m.id, m.task.trigger, `${m.task.repo}#${m.task.pr}`); work(m); }
     };

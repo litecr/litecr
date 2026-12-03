@@ -11,8 +11,18 @@ import { previousSection, BASE_MERGED_NOTE } from './history.js';
 import { formatLinkedIssues } from './issues.js';
 import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.js';
 import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.js';
-import { resolveDiagramMode } from './diagram-shared.js';
-import { isMaterialDiff, diffStats, computeDiagramBudgetMs, DIAGRAM_SCHEMA, buildDiagramPrompt, renderDiagramBundle } from './diagram.js';
+import { resolveDiagramMode, utf8Bytes } from './diagram-shared.js';
+import {
+  MAX_DIAGRAM_REPAIR_ATTEMPTS,
+  preflightDiagram,
+  computeDiagramBudgetMs,
+  DIAGRAM_SCHEMA,
+  buildDiagramPrompt,
+  buildDiagramRepairPrompt,
+  renderDiagramBundle,
+  isRecoverableDiagramError,
+  formatDiagramDiagnostics,
+} from './diagram.js';
 
 export { diffLines, diffHunks, formatSuggestion, formatAgentPrompt, parseResult, reviewBody } from './task.js';
 
@@ -188,40 +198,78 @@ function review(task, pr, previous, repoConfig, linkedIssues, token, config, log
     const diagramMode = resolveDiagramMode({ task, config, repoConfig });
     let diagram = null;
     if (diagramMode !== 'off') {
-      const material = diagramMode === 'always'
-        ? { material: true, stats: diffStats(filtered.diff), reason: 'forced by diagram=always' }
-        : isMaterialDiff(filtered.diff);
-      if (!material.material) {
-        log(`diagram (${diagramMode}): skipped (${material.reason})`);
+      const pre = preflightDiagram({
+        repoRoot: run,
+        base,
+        head,
+        diff: filtered.diff,
+        mode: diagramMode,
+      });
+      if (!pre.material) {
+        log(`diagram (${diagramMode}): skipped (${pre.reason})`);
       } else {
-        const diagramTimeoutMs = computeDiagramBudgetMs(config, Date.now() - startedAt);
-        if (!diagramTimeoutMs) {
+        const initialBudget = computeDiagramBudgetMs(config, Date.now() - startedAt);
+        if (!initialBudget) {
           log(`diagram (${diagramMode}): skipped, insufficient remaining timeout budget`);
         } else {
           try {
             const diagramModel = config.diagramModel || config.model;
-            const diagramPrompt = buildDiagramPrompt({
+            let diagramPrompt = buildDiagramPrompt({
               bot: config.bot, repo, pr, base, head,
               mode: diagramMode,
-              stats: material.stats,
+              stats: pre.stats,
+              preflight: pre.preflight,
               linkedIssues: linkedIssuesText,
             });
-            const rawDiagram = await runClaude(run, diagramPrompt, config, DIAGRAM_SCHEMA, {
-              model: diagramModel,
-              timeoutMs: diagramTimeoutMs,
-            });
-            const diagramParsed = parseResult(rawDiagram);
-            const rendered = renderDiagramBundle(diagramParsed, {
-              repo, pr, base, head,
-              mode: diagramMode,
-              stats: material.stats,
-              model: diagramModel,
-            });
-            if (rendered.diagram) {
-              diagram = rendered.diagram;
-              log(`diagram (${diagramMode}): rendered ${diagram.assets.length} SVG(s) (${diagram.totalBytes} B)`);
-            } else {
-              log(`diagram (${diagramMode}): skipped (${rendered.skipped || 'empty'})`);
+            const maxAttempts = 1 + MAX_DIAGRAM_REPAIR_ATTEMPTS;
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              const budgetMs = computeDiagramBudgetMs(config, Date.now() - startedAt);
+              if (!budgetMs) {
+                log(`diagram (${diagramMode}): stopped before attempt ${attempt}, timeout budget exhausted`);
+                break;
+              }
+              const rawDiagram = await runClaude(run, diagramPrompt, config, DIAGRAM_SCHEMA, {
+                model: diagramModel,
+                timeoutMs: budgetMs,
+              });
+              const diagramParsed = parseResult(rawDiagram);
+              try {
+                const rendered = await renderDiagramBundle(diagramParsed, {
+                  repo, pr, base, head,
+                  repoRoot: run,
+                  mode: diagramMode,
+                  stats: pre.stats,
+                  model: diagramModel,
+                  allowStoryFallback: attempt === maxAttempts,
+                });
+                if (rendered.diagram) {
+                  diagram = rendered.diagram;
+                  const totalBytes = diagram.assets.reduce((sum, a) => sum + utf8Bytes(a.svg), 0);
+                  log(`diagram (${diagramMode}): rendered ${diagram.assets.length} SVG(s) (${totalBytes} B)${attempt > 1 ? ` after ${attempt - 1} repair(s)` : ''}`);
+                } else {
+                  log(`diagram (${diagramMode}): skipped (${rendered.skipped || 'empty'})`);
+                }
+                break;
+              } catch (err) {
+                if (attempt < maxAttempts && isRecoverableDiagramError(err)) {
+                  const diagText = formatDiagramDiagnostics(err);
+                  log(`diagram (${diagramMode}): attempt ${attempt} validation failed, requesting repair: ${err.message}`);
+                  diagramPrompt = buildDiagramRepairPrompt({
+                    bot: config.bot,
+                    repo,
+                    pr,
+                    base,
+                    head,
+                    mode: diagramMode,
+                    previousOutput: diagramParsed,
+                    diagnostics: diagText,
+                    attempt,
+                    maxAttempts,
+                  });
+                  continue;
+                }
+                throw err;
+              }
             }
           } catch (e) {
             log('diagram failed, continuing without diagram:', e.message);
