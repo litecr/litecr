@@ -11,6 +11,8 @@ import { previousSection, BASE_MERGED_NOTE } from './history.js';
 import { formatLinkedIssues } from './issues.js';
 import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.js';
 import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.js';
+import { resolveDiagramMode } from './diagram-shared.js';
+import { isMaterialDiff, diffStats, computeDiagramBudgetMs, DIAGRAM_SCHEMA, buildDiagramPrompt, renderDiagramBundle } from './diagram.js';
 
 export { diffLines, diffHunks, formatSuggestion, formatAgentPrompt, parseResult, reviewBody } from './task.js';
 
@@ -27,7 +29,7 @@ export function runTask(task, { token, config, log = () => {}, attempt = '' }) {
       return parseResult(await runClaude(run, prompt, config, THREAD_SCHEMA));
     }) });
   }
-  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous, repoConfig, linkedIssues) => review(task.repo, pr, previous, repoConfig, linkedIssues, token, config, log) });
+  return runReviewTask(task, { gh, config, log, attempt, produce: (pr, previous, repoConfig, linkedIssues) => review(task, pr, previous, repoConfig, linkedIssues, token, config, log) });
 }
 
 const MIN_GIT = [2, 31];
@@ -105,7 +107,8 @@ async function withCheckout(repo, pr, token, config, log, fn) {
   }
 }
 
-function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log) {
+function review(task, pr, previous, repoConfig, linkedIssues, token, config, log) {
+  const repo = task.repo;
   const startedAt = Date.now();
   return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }) => {
     const filtered = filterDiff(diff, repoConfig?.path_filters);
@@ -146,41 +149,88 @@ function review(repo, pr, previous, repoConfig, linkedIssues, token, config, log
       pathInstructions, linkedIssues: linkedIssuesText, excludedFiles: filtered.excludedFiles.length,
     });
     const parsed = parseResult(await runClaude(run, prompt, config));
+    let finalResult = parsed;
+
     const verifyMode = resolveVerifyMode(config, repoConfig);
     const candidates = selectVerifyCandidates(parsed.comments, verifyMode);
-    if (!candidates.length) return { diff: filtered.diff, ...parsed };
-
-    const verifyTimeoutMs = computeVerifyBudgetMs(config, Date.now() - startedAt);
-    if (!verifyTimeoutMs) {
-      log(`verifier (${verifyMode}): skipped, insufficient remaining timeout budget`);
-      return { diff: filtered.diff, ...parsed };
+    if (candidates.length) {
+      const verifyTimeoutMs = computeVerifyBudgetMs(config, Date.now() - startedAt);
+      if (!verifyTimeoutMs) {
+        log(`verifier (${verifyMode}): skipped, insufficient remaining timeout budget`);
+      } else {
+        try {
+          const verifyPrompt = buildVerifyPrompt({
+            bot: config.bot, repo, pr, base, head,
+            candidatesText: formatVerifyCandidates(candidates),
+            pathInstructions, linkedIssues: linkedIssuesText,
+          });
+          const rawVerify = await runClaude(run, verifyPrompt, config, VERIFY_SCHEMA, {
+            model: config.verifyModel || config.model,
+            timeoutMs: verifyTimeoutMs,
+          });
+          const verifyParsed = validateVerifyResult(parseResult(rawVerify));
+          const prevStatuses = previousStatus(previous, parsed.previous);
+          const hasOpenPrevious = prevStatuses.some(p => p.status === 'still_present' || p.status === 'unchecked')
+            || (previous?.overflow?.length || 0) > 0
+            || (previous?.unlistedOpen || 0) > 0;
+          const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates, { hasOpenPrevious });
+          log(
+            `verifier (${verifyMode}): checked ${stats.checked}, kept ${stats.kept}, downgraded ${stats.downgraded}, dropped ${stats.dropped}`
+            + (stats.strippedSuggestions ? `, stripped ${stats.strippedSuggestions} suggestion(s)` : ''),
+          );
+          finalResult = verified;
+        } catch (e) {
+          log('verifier failed, keeping initial findings:', e.message);
+        }
+      }
     }
 
-    try {
-      const verifyPrompt = buildVerifyPrompt({
-        bot: config.bot, repo, pr, base, head,
-        candidatesText: formatVerifyCandidates(candidates),
-        pathInstructions, linkedIssues: linkedIssuesText,
-      });
-      const rawVerify = await runClaude(run, verifyPrompt, config, VERIFY_SCHEMA, {
-        model: config.verifyModel || config.model,
-        timeoutMs: verifyTimeoutMs,
-      });
-      const verifyParsed = validateVerifyResult(parseResult(rawVerify));
-      const prevStatuses = previousStatus(previous, parsed.previous);
-      const hasOpenPrevious = prevStatuses.some(p => p.status === 'still_present' || p.status === 'unchecked')
-        || (previous?.overflow?.length || 0) > 0
-        || (previous?.unlistedOpen || 0) > 0;
-      const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates, { hasOpenPrevious });
-      log(
-        `verifier (${verifyMode}): checked ${stats.checked}, kept ${stats.kept}, downgraded ${stats.downgraded}, dropped ${stats.dropped}`
-        + (stats.strippedSuggestions ? `, stripped ${stats.strippedSuggestions} suggestion(s)` : ''),
-      );
-      return { diff: filtered.diff, ...verified };
-    } catch (e) {
-      log('verifier failed, keeping initial findings:', e.message);
-      return { diff: filtered.diff, ...parsed };
+    const diagramMode = resolveDiagramMode({ task, config, repoConfig });
+    let diagram = null;
+    if (diagramMode !== 'off') {
+      const material = diagramMode === 'always'
+        ? { material: true, stats: diffStats(filtered.diff), reason: 'forced by diagram=always' }
+        : isMaterialDiff(filtered.diff);
+      if (!material.material) {
+        log(`diagram (${diagramMode}): skipped (${material.reason})`);
+      } else {
+        const diagramTimeoutMs = computeDiagramBudgetMs(config, Date.now() - startedAt);
+        if (!diagramTimeoutMs) {
+          log(`diagram (${diagramMode}): skipped, insufficient remaining timeout budget`);
+        } else {
+          try {
+            const diagramModel = config.diagramModel || config.model;
+            const diagramPrompt = buildDiagramPrompt({
+              bot: config.bot, repo, pr, base, head,
+              mode: diagramMode,
+              stats: material.stats,
+              linkedIssues: linkedIssuesText,
+            });
+            const rawDiagram = await runClaude(run, diagramPrompt, config, DIAGRAM_SCHEMA, {
+              model: diagramModel,
+              timeoutMs: diagramTimeoutMs,
+            });
+            const diagramParsed = parseResult(rawDiagram);
+            const rendered = renderDiagramBundle(diagramParsed, {
+              repo, pr, base, head,
+              mode: diagramMode,
+              stats: material.stats,
+              model: diagramModel,
+            });
+            if (rendered.diagram) {
+              diagram = rendered.diagram;
+              log(`diagram (${diagramMode}): rendered ${diagram.assets.length} SVG(s) (${diagram.totalBytes} B)`);
+            } else {
+              log(`diagram (${diagramMode}): skipped (${rendered.skipped || 'empty'})`);
+            }
+          } catch (e) {
+            log('diagram failed, continuing without diagram:', e.message);
+          }
+        }
+      }
     }
+
+    return { diff: filtered.diff, ...finalResult, ...(diagram ? { diagram } : {}) };
   });
 }
 

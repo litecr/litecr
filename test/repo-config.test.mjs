@@ -26,6 +26,7 @@ test('parseRepoConfig handles empty, valid, normalized, and invalid YAML', () =>
       path_filters: [],
       path_instructions: [],
       verify: null,
+      diagram: null,
     });
   }
 

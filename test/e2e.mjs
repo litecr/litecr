@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BOT, makeGitRemote, startFakeGitHub, addComment, replyInThread } from './fake-github.mjs';
+import { DIAGRAM_MARKER, DIAGRAM_BRANCH_MARKER } from '../core/diagram-shared.js';
 import { startSelfHosted } from '../runner/self-hosted.js';
 import { loadConfig } from '../core/config.js';
 
@@ -357,6 +358,69 @@ try {
 
     delete gh.s.files[`${baseSha}:.github/review-bot.yml`];
     log('ok  .github/review-bot.yml and pause/resume');
+  }
+
+  // --- opt-in orphan-branch visual diagrams (DIAGRAMS=on + REVIEW_DIAGRAM=always)
+  {
+    stopWorker();
+    await until('port free', async () => { try { await fetch(BASE + '/'); return false; } catch { return true; } });
+    await startWorker([`PROVIDER='{"type":"self-hosted"}'`, 'DIAGRAMS=on', 'DIAGRAM_BRANCH=pr-review-bot-assets']);
+    const diagConfig = loadConfig({
+      BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd-diag'),
+      CLAUDE_BIN: path.join(here, 'fake-claude.mjs'), REVIEW_AUTHORS: 'alice',
+      REVIEW_DIAGRAM: 'always', REVIEWER_ENV: 'FAKE_DIAGRAM',
+    });
+    runner = startSelfHosted({ workerUrl: BASE, runnerToken: RUNNER_TOKEN, capacity: 1, name: 'e2e-diag', config: diagConfig, notify: t => notes.push(t), log: () => {} });
+    await until('diagram runner connected', async () => (await status()).runners.length === 1);
+
+    const head7 = newHead(7);
+    await hook('pull_request', prEvent());
+    await until('diagram comment created', () =>
+      Object.values(gh.s.comments).some(c => c.pr === 'acme/app#1' && c.body.includes(DIAGRAM_MARKER)));
+    await until('head7 task done', async () => (await status()).recent.find(t => t.head_sha === head7)?.state === 'done');
+    const ref1 = gh.s.git.refs['refs/heads/pr-review-bot-assets'];
+    assert.ok(ref1, 'orphan branch created');
+    const sha1 = ref1.object.sha;
+    const commit1 = gh.s.git.commits[sha1];
+    assert.deepEqual(commit1.parents, [], 'initial asset commit is an orphan root');
+    const rootTree1 = gh.s.git.trees[commit1.tree.sha];
+    assert.ok(rootTree1.some(e => e.path === DIAGRAM_BRANCH_MARKER), 'ownership marker present');
+    assert.ok(rootTree1.some(e => e.path === 'pr-1' && e.type === 'tree'), 'pr-1 asset folder present');
+    const sticky1 = Object.values(gh.s.comments).filter(c => c.pr === 'acme/app#1' && c.body.includes(DIAGRAM_MARKER));
+    assert.equal(sticky1.length, 1);
+    assert.match(sticky1[0].body, new RegExp(head7.slice(0, 7)));
+    assert.match(sticky1[0].body, /\/acme\/app\/raw\/pr-review-bot-assets\/pr-1\//);
+    // Runner tokens stay strictly contents: read; only Worker asset-publish tokens get contents: write.
+    assert.ok(gh.s.tokenPermissions.filter(pm => pm.pull_requests === 'write' && pm.issues === 'write').every(pm => pm.contents === 'read'));
+
+    // Second push with an updated diagram advances the orphan branch and updates the sticky comment in place.
+    process.env.FAKE_DIAGRAM = JSON.stringify({
+      skip: false, skip_reason: null, title: 'App Architecture v2', summary: 'Updated module layout.',
+      lanes: [{ id: 'app', label: 'Application', subtitle: null }],
+      nodes: [
+        { id: 'app_js', label: 'app.js', kind: 'module', lane: 'app', delta: 'modified', subtitle: 'app.js', badges: [] },
+        { id: 'util_js', label: 'util.js', kind: 'module', lane: 'app', delta: 'added', subtitle: 'util.js', badges: ['new'] },
+      ],
+      edges: [{ id: 'e2', from: 'app_js', to: 'util_js', label: 'imports', kind: 'call', delta: 'added', emphasis: 'hero' }],
+      flows: [], data_model: null, walkthrough: [], chips: [],
+    });
+    const head8 = newHead(8);
+    await hook('pull_request', prEvent());
+    await until('diagram comment updated for head8', () =>
+      Object.values(gh.s.comments).some(c => c.pr === 'acme/app#1' && c.body.includes(DIAGRAM_MARKER) && c.body.includes(head8.slice(0, 7))));
+    await until('head8 task done', async () => (await status()).recent.find(t => t.head_sha === head8)?.state === 'done');
+    delete process.env.FAKE_DIAGRAM;
+    const ref2 = gh.s.git.refs['refs/heads/pr-review-bot-assets'];
+    assert.notEqual(ref2.object.sha, sha1, 'new SVG bundle advances orphan branch');
+    const commit2 = gh.s.git.commits[ref2.object.sha];
+    assert.deepEqual(commit2.parents, [{ sha: sha1 }]);
+    const sticky2 = Object.values(gh.s.comments).filter(c => c.pr === 'acme/app#1' && c.body.includes(DIAGRAM_MARKER));
+    assert.equal(sticky2.length, 1);
+    assert.equal(sticky2[0].id, sticky1[0].id);
+    assert.match(sticky2[0].body, /App Architecture v2/);
+
+    await runner.stop(); runner = null;
+    log('ok  opt-in orphan-branch visual diagrams');
   }
 
   console.log('e2e passed');

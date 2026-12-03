@@ -14,6 +14,39 @@ process.stdin.on('end', () => {
   if (!/^Bash,/.test(args[args.indexOf('--disallowedTools') + 1]) || !fs.readFileSync('.pr-review/changes.diff', 'utf8').includes('+++ b/app.js')) { console.error('no diff file or Bash allowed'); process.exit(7); }
   if (process.env.RUNNER_TOKEN || process.env.NOTIFY_WEBHOOK) { console.error('runner secrets leaked into the reviewer'); process.exit(6); }
   if (prompt.includes('.pr-review/since-last.diff') && !fs.existsSync('.pr-review/since-last.diff')) { console.error('since-last diff promised but missing'); process.exit(8); }
+  if (prompt.includes('visual architecture diagram')) {
+    if (process.env.FAKE_DIAGRAM_MODEL_LOG) {
+      const mIdx = args.indexOf('--model');
+      fs.appendFileSync(process.env.FAKE_DIAGRAM_MODEL_LOG, (mIdx >= 0 ? args[mIdx + 1] : '(default)') + '\n');
+    }
+    if (process.env.FAKE_DIAGRAM_FAIL === '1') { console.error('diagram model unavailable'); process.exit(3); }
+    const diagram = process.env.FAKE_DIAGRAM ? JSON.parse(process.env.FAKE_DIAGRAM) : {
+      skip: false,
+      skip_reason: null,
+      title: 'App Architecture',
+      summary: 'Adds app.js exporting b = a + 1.',
+      lanes: [
+        { id: 'docs', label: 'Docs', subtitle: null },
+        { id: 'app', label: 'Application', subtitle: null },
+      ],
+      nodes: [
+        { id: 'readme', label: 'README', kind: 'module', lane: 'docs', delta: 'unchanged', subtitle: 'README.md', badges: [] },
+        { id: 'app_js', label: 'app.js', kind: 'module', lane: 'app', delta: 'added', subtitle: 'app.js', badges: ['new'] },
+      ],
+      edges: [
+        { id: 'e1', from: 'readme', to: 'app_js', label: 'documents', kind: 'dependency', delta: 'added', emphasis: 'hero' },
+      ],
+      flows: [],
+      data_model: null,
+      walkthrough: [
+        { id: 's1', heading: 'Overview', body: 'Adds app.js to the application lane.', stage_kind: 'architecture', stage_id: null, focus_nodes: ['app_js'], focus_messages: [] },
+        { id: 's2', heading: 'Documentation link', body: 'Connects README to app.js.', stage_kind: 'architecture', stage_id: null, focus_nodes: ['readme', 'app_js'], focus_messages: [] },
+      ],
+      chips: [{ label: 'New', value: '1 module', tone: 'added' }],
+    };
+    process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '', structured_output: diagram }));
+    return;
+  }
   if (prompt.includes('verifying candidate findings')) {
     if (process.env.FAKE_VERIFY_MODEL_LOG) {
       const mIdx = args.indexOf('--model');
