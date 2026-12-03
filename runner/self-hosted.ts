@@ -106,7 +106,7 @@ export function startSelfHosted({
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         res = { status: 'failed', reason: msg };
-        await notify(`review of ${m.task.repo}#${m.task.pr} failed: ${msg}`);
+        void notify(`review of ${m.task.repo}#${m.task.pr} failed: ${msg}`);
       }
       log('task', m.id, res.status, res.reason || res.reviewId || '');
       // If the socket is down, the Worker reassigns the task after reconnecting; the review core
