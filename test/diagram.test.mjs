@@ -269,8 +269,46 @@ test('stageArchifySchemas stages schema files inside checkout and diagram prompt
       assert.ok(prompt.includes(ARCHIFY_SCHEMAS_DIR), 'prompt should reference relative .pr-review/archify-schemas');
       assert.ok(!prompt.includes('node_modules'), 'prompt must not point outside checkout into node_modules');
     }
+
+    // Decoy schema files planted in `.pr-review/archify-schemas` must be wiped on staging.
+    const decoy = path.join(tmp, ARCHIFY_SCHEMAS_DIR, 'evil.schema.json');
+    fs.writeFileSync(decoy, '{"evil":true}');
+    stageArchifySchemas(tmp);
+    assert.equal(fs.existsSync(decoy), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('stageArchifySchemas replaces PR-controlled symlinks without writing outside checkout', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-review-bot-symlink-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-review-bot-outside-'));
+  try {
+    fs.mkdirSync(path.join(tmp, '.pr-review'), { recursive: true });
+    const linkPath = path.join(tmp, ARCHIFY_SCHEMAS_DIR);
+    try {
+      fs.symlinkSync(outside, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch (e) {
+      t.skip(`symlink creation unavailable: ${e.code || e.message}`);
+      return;
+    }
+
+    const count = stageArchifySchemas(tmp);
+    assert.ok(count >= 10);
+    assert.deepEqual(fs.readdirSync(outside), [], 'outside target directory must remain untouched');
+    assert.equal(fs.lstatSync(linkPath).isSymbolicLink(), false, 'staged directory must not be a symlink');
+    assert.ok(fs.existsSync(path.join(linkPath, 'architecture.schema.json')));
+
+    // Also test a symlinked `.pr-review` parent directory.
+    fs.rmSync(path.join(tmp, '.pr-review'), { recursive: true, force: true });
+    fs.symlinkSync(outside, path.join(tmp, '.pr-review'), process.platform === 'win32' ? 'junction' : 'dir');
+    const count2 = stageArchifySchemas(tmp);
+    assert.ok(count2 >= 10);
+    assert.deepEqual(fs.readdirSync(outside), [], 'outside target must remain untouched when .pr-review is a symlink');
+    assert.equal(fs.lstatSync(path.join(tmp, '.pr-review')).isSymbolicLink(), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });
 

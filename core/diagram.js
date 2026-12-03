@@ -40,7 +40,15 @@ export const ARCHIFY_SCHEMAS_DIR = '.pr-review/archify-schemas';
 export function stageArchifySchemas(repoRoot) {
   if (!repoRoot) return 0;
   try {
+    const parent = path.join(repoRoot, path.dirname(ARCHIFY_SCHEMAS_DIR));
+    try {
+      const st = fs.lstatSync(parent);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        fs.rmSync(parent, { recursive: true, force: true });
+      }
+    } catch {}
     const dest = path.join(repoRoot, ARCHIFY_SCHEMAS_DIR);
+    fs.rmSync(dest, { recursive: true, force: true });
     fs.mkdirSync(dest, { recursive: true });
     let count = 0;
     for (const name of fs.readdirSync(SCHEMAS_DIR)) {

@@ -108,7 +108,11 @@ async function withCheckout(repo, pr, token, config, log, fn) {
     const diff = git(run, ['diff', '--no-color', '-U3', `${base}...${head}`]);
     if (Buffer.byteLength(diff) > config.maxDiffBytes) log('large diff', Buffer.byteLength(diff), 'bytes');
     // The reviewer has no git: it gets the diff and the commit list as files in the (throwaway) checkout.
-    fs.mkdirSync(path.join(run, path.dirname(DIFF_FILE)), { recursive: true });
+    // Remove any PR-controlled `.pr-review` path (directory, file, or symlink) first so bot-written files
+    // never follow untrusted symlinks or pick up PR-planted files.
+    const scratchDir = path.join(run, path.dirname(DIFF_FILE));
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+    fs.mkdirSync(scratchDir, { recursive: true });
     fs.writeFileSync(path.join(run, DIFF_FILE), diff);
     fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
     return await fn({ run, base, head, diff });
