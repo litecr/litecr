@@ -11,14 +11,16 @@
   "type": "module",
   "private": true,
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "bin": {
-    "pr-review-bot": "cli.js"
+    "pr-review-bot": "cli.ts"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "runner": "node cli.js runner"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p worker/tsconfig.json",
+    "test": "node --test test/*.test.ts",
+    "test:e2e": "node test/e2e.ts",
+    "runner": "node cli.ts runner"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.107",
@@ -28,5 +30,11 @@
     "@webfuse/archify": "^3.3.4",
     "ai": "^7.0.181",
     "js-yaml": "^5.5.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
   }
 }

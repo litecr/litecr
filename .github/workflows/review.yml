@@ -34,6 +34,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install dependencies
+        run: npm ci --omit=dev --prefix .pr-review-bot
       - name: Install Claude Code
         run: npm install -g @anthropic-ai/claude-code
       - name: Review
@@ -49,4 +51,4 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
           WORK_DIR: ${{ runner.temp }}/pr-review-bot
-        run: node .pr-review-bot/cli.js run-task "$TASK_ID"
+        run: node .pr-review-bot/cli.ts run-task "$TASK_ID"

@@ -153,7 +153,7 @@ docker run -d --restart unless-stopped \
   -e BOT_SLUG=my-litecr-bot -e ANTHROPIC_API_KEY=... litecr
 ```
 
-or, with Node 22+, git 2.31+ and Claude Code installed: `node cli.js runner` with the same environment.
+or, with Node 22.18+, git 2.31+ and Claude Code installed: `node cli.ts runner` with the same environment.
 
 | Variable | Meaning |
 |---|---|
@@ -190,8 +190,9 @@ into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and `REVIEW_AUTH
 ## Development
 
 ```sh
+npm run typecheck     # strict TypeScript checks (Node + Cloudflare Worker, zero-build)
 npm test              # unit tests: the review core against a fake GitHub and a local git remote
-node test/e2e.mjs     # the Worker under wrangler dev, a runner, and the Actions path, end to end
+npm run test:e2e      # the Worker under wrangler dev, a runner, and the Actions path, end to end
 ```
 
 ## License
