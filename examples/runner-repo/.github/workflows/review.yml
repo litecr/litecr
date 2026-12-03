@@ -1,19 +1,48 @@
-# Put this in your (private) runner repository as .github/workflows/review.yml.
+# Put this in your runner repository as .github/workflows/review.yml.
+# Use a private runner repository if you review private repos (public Actions logs are visible to everyone).
+# For public-only review workloads, you can pair a public runner repo (`visibility: "public"`) with a
+# private runner repo (`visibility: "private"`) inside a cascade.
 # Repository variables: WORKER_URL, BOT_SLUG, REVIEW_AUTHORS (optional).
 # Repository secrets: RUNNER_TOKEN, ANTHROPIC_API_KEY.
 name: review
-run-name: review task ${{ inputs.task_id }}
+run-name: ${{ inputs.mode == 'pool' && format('review pool ({0})', inputs.pool_group) || format('review task {0}', inputs.task_id) }}
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Execution mode (task or pool)
+        required: false
+        default: task
       task_id:
-        description: Task id given by the Worker
-        required: true
+        description: Task id given by the Worker (one-shot task mode)
+        required: false
+        default: ''
+      pool_group:
+        description: Warm pool group name (pool mode)
+        required: false
+        default: ''
+      boot_id:
+        description: Warm pool boot id (pool mode)
+        required: false
+        default: ''
+      idle_timeout:
+        description: Idle timeout in seconds before draining (pool mode)
+        required: false
+        default: '300'
+      max_runtime:
+        description: Maximum worker runtime in seconds before draining (pool mode)
+        required: false
+        default: '2700'
 jobs:
   review:
     uses: litecr/litecr/.github/workflows/review.yml@main
     with:
+      mode: ${{ inputs.mode }}
       task_id: ${{ inputs.task_id }}
+      pool_group: ${{ inputs.pool_group }}
+      boot_id: ${{ inputs.boot_id }}
+      idle_timeout: ${{ inputs.idle_timeout }}
+      max_runtime: ${{ inputs.max_runtime }}
       worker_url: ${{ vars.WORKER_URL }}
       bot_slug: ${{ vars.BOT_SLUG }}
       review_authors: ${{ vars.REVIEW_AUTHORS }}

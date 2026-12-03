@@ -79,9 +79,11 @@ GitHub delivery id 另存一张表，同一投递重发直接忽略。
 | type | 说明 | 参数 |
 |---|---|---|
 | `self-hosted` | 推给在线且有空位的 runner（WebSocket）。没有 runner 连着超过 `offlineAfter` 秒就是 unavailable，否则 wait | `offlineAfter`（默认 60） |
-| `github-actions` | 在 runner 仓库 dispatch workflow；在途数达到上限就 wait，dispatch 出错就 unavailable | `repo`（必填）、`workflow`（默认 review.yml）、`ref`（默认 main）、`maxConcurrency`（默认 2） |
-| `worker` | **默认**。在 Worker 里用 GitHub API 取 diff、直接调模型 API（强制 tool 输出结构化结果）后发 review；只看得到 diff。没配 `ANTHROPIC_API_KEY` 时 unavailable | `model`（默认 claude-sonnet-5-5）、`maxConcurrency`（默认 2）、`maxDiffKB`（默认 300，超出截断并在 summary 里说明） |
-| `cascade` | 按顺序尝试子 provider：当前级 unavailable，或 wait 超过 `after` 秒，就降到下一级；某级接下后执行失败，重试从下一级开始。本身也是 provider，可嵌套 | `providers`（列表）、`after`（默认 180） |
+| `github-actions` | 在 runner 仓库 dispatch workflow。默认 one-shot（每任务起一次）；开启 `pool` 后改为按需扩缩容的 **warm pool**（scale-to-zero）：空闲池化 runner 直接 WebSocket 复用，无空闲时按需求补起新 VM（不超过 `maxConcurrency`），空闲超过 `idleTimeoutSec` 或运行时长达到 `maxRuntimeSec` 时通过两阶段 `draining` / `drain_ack` 优雅退出，超出 `minIdle` 的多余空闲 VM 会立即回收 | `repo`（必填）、`workflow`（默认 review.yml）、`ref`（默认 main）、`maxConcurrency`（默认 2）、`visibility`（可选 `"public"` / `"private"`）、`pool`（可选 `true` 或 `{ idleTimeoutSec, maxRuntimeSec, minIdle, startupTimeoutSec }`） |
+| `worker` | **默认**。在 Worker 里用 GitHub API 取 diff、直接调模型 API（强制 tool 输出结构化结果）后发 review；只看得到 diff。没配 `ANTHROPIC_API_KEY` 时 unavailable | `model`（默认 claude-sonnet-5-5）、`maxConcurrency`（默认 2）、`maxDiffKB`（默认 300，超出截断并在 summary 里说明）、`visibility`（可选） |
+| `cascade` | 按顺序尝试与任务 `visibility` 匹配的子 provider：当前级 unavailable，或 wait 超过 `after` 秒，就降到下一匹配级；某级接下后执行失败，重试从下一匹配级开始。本身也是 provider，可嵌套 | `providers`（列表）、`after`（默认 180）、`visibility`（可选） |
+
+> `visibility` 采用 fail-closed 策略：`"public"` 只接受明确为公开仓库的任务（`repo_private === 0`），未知可见性一律按私有处理，避免私有仓库任务落到公开 Actions 仓库并暴露运行日志。可将公开仓库与私有仓库分别路由到公开/私有 Actions 池化 runner。
 
 例：self-hosted 优先、3 分钟没接就交给 Actions：
 

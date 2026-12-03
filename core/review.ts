@@ -1,6 +1,7 @@
 // The checkout reviewer used by the self-hosted and GitHub Actions providers: clones the PR, runs
 // Claude Code on it with read-only tools, and posts the result through the shared task logic.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { github } from './github.ts';
@@ -383,26 +384,54 @@ function runClaude(
       '--allowedTools', ALLOWED_TOOLS, '--disallowedTools', DISALLOWED_TOOLS];
     if (model) args.push('--model', model);
     const env = reviewerEnv(process.env, config.reviewerEnv);
+    let isolatedConfigDir: string | null = null;
+    if (config.isolateClaudeConfig && !env.CLAUDE_CONFIG_DIR) {
+      // Create outside the untrusted PR worktree so a PR cannot pre-populate settings/hooks.
+      isolatedConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-cfg-'));
+      env.CLAUDE_CONFIG_DIR = isolatedConfigDir;
+    }
+    const cleanupConfigDir = (): void => {
+      if (!isolatedConfigDir) return;
+      const dir = isolatedConfigDir;
+      isolatedConfigDir = null;
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    };
     // A .js/.mjs/.ts reviewer (a stand-in, in tests) runs under this Node; a .cmd shim needs a shell.
     const js = /\.[cm]?[jt]s$/i.test(config.claudeBin);
-    const p = spawn(js ? process.execPath : config.claudeBin, js ? [config.claudeBin, ...args] : args,
-      { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: /\.(cmd|bat)$/i.test(config.claudeBin) });
+    let p: ReturnType<typeof spawn>;
+    try {
+      p = spawn(js ? process.execPath : config.claudeBin, js ? [config.claudeBin, ...args] : args,
+        { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: /\.(cmd|bat)$/i.test(config.claudeBin) });
+    } catch (e) {
+      cleanupConfigDir();
+      reject(e);
+      return;
+    }
     let out = '';
     let err = '';
-    const t = setTimeout(() => { p.kill(); reject(new Error('reviewer timed out')); }, timeoutMs);
-    p.stdout.on('data', (d: Buffer | string) => { out += d; });
-    p.stderr.on('data', (d: Buffer | string) => { err += d; });
-    p.on('error', e => { clearTimeout(t); reject(e); });
-    p.on('exit', code => {
+    let settled = false;
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
       clearTimeout(t);
-      if (code !== 0) return reject(new Error(`reviewer exited ${code}: ${(err || out).slice(-500)}`));
-      try {
-        const j = JSON.parse(out) as ClaudeEnvelope;
-        if (j.is_error) return reject(new Error('reviewer error: ' + String(j.result).slice(0, 300)));
-        resolve(j.structured_output || j.result || '');
-      } catch { resolve(out); }
+      fn();
+    };
+    const t = setTimeout(() => { p.kill(); finish(() => reject(new Error('reviewer timed out'))); }, timeoutMs);
+    p.stdout?.on('data', (d: Buffer | string) => { out += d; });
+    p.stderr?.on('data', (d: Buffer | string) => { err += d; });
+    p.on('error', e => { cleanupConfigDir(); finish(() => reject(e)); });
+    p.on('close', code => {
+      cleanupConfigDir();
+      finish(() => {
+        if (code !== 0) return reject(new Error(`reviewer exited ${code}: ${(err || out).slice(-500)}`));
+        try {
+          const j = JSON.parse(out) as ClaudeEnvelope;
+          if (j.is_error) return reject(new Error('reviewer error: ' + String(j.result).slice(0, 300)));
+          resolve(j.structured_output || j.result || '');
+        } catch { resolve(out); }
+      });
     });
-    p.stdin.end(prompt);
+    p.stdin?.end(prompt);
   });
 }
 

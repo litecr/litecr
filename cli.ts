@@ -29,6 +29,10 @@ const runnerToken = need('RUNNER_TOKEN');
 
 if (cmd === 'runner') {
   checkGitVersion();
+  const idleTimeoutSec = Number(process.env.RUNNER_IDLE_TIMEOUT_SEC || 0);
+  const maxRuntimeSec = Number(process.env.RUNNER_MAX_RUNTIME_SEC || 0);
+  const jobDeadlineSec = Number(process.env.RUNNER_JOB_DEADLINE_SEC || 0);
+  const isolateClaudeConfig = /^(1|true|yes)$/i.test(String(process.env.RUNNER_ISOLATE_CLAUDE || ''));
   const r = startSelfHosted({
     workerUrl,
     runnerToken,
@@ -37,7 +41,15 @@ if (cmd === 'runner') {
     log,
     capacity: Number(process.env.RUNNER_CAPACITY || 1),
     name: process.env.RUNNER_NAME || '',
+    group: process.env.RUNNER_GROUP || '',
+    bootId: process.env.RUNNER_BOOT_ID || '',
+    via: process.env.RUNNER_VIA || 'self-hosted',
+    idleTimeoutMs: Number.isFinite(idleTimeoutSec) && idleTimeoutSec > 0 ? idleTimeoutSec * 1000 : 0,
+    maxRuntimeMs: Number.isFinite(maxRuntimeSec) && maxRuntimeSec > 0 ? maxRuntimeSec * 1000 : 0,
+    jobDeadlineMs: Number.isFinite(jobDeadlineSec) && jobDeadlineSec > 0 ? jobDeadlineSec * 1000 : 0,
+    isolateClaudeConfig,
   });
+  void r.done.then(() => { log('runner exited'); process.exit(0); });
   for (const s of ['SIGINT', 'SIGTERM'] as const) {
     process.on(s, async () => { log('stopping'); await r.stop(); process.exit(0); });
   }

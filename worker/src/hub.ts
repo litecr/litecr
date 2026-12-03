@@ -4,8 +4,8 @@ import { DurableObject } from 'cloudflare:workers';
 import { GitHubApp } from './github.ts';
 import {
   buildProvider,
+  GitHubActions,
   type CascadeStage,
-  type GitHubActions,
   type InWorker,
   type ProviderNode,
   type SchedulableTask,
@@ -44,7 +44,8 @@ export interface WorkerEnv extends WorkerEnvVars {
 const MAX_ATTEMPTS = 3;
 const LEASE_MS = 60 * 60 * 1000;        // no result this long after it started (claimed / assigned) = retried; > the 45-minute job timeout
 const CLAIM_MS = 10 * 60 * 1000;        // a dispatched workflow that never claimed its task by then is retried
-const ORPHAN_MS = 2 * 60 * 1000;        // a task whose runner dropped and did not come back is re-offered
+const ORPHAN_MS = 2 * 60 * 1000;        // a task whose self-hosted runner dropped and did not come back is re-offered
+const POOL_ORPHAN_MS = 30 * 1000;       // ephemeral Actions pool VMs rarely reconnect after dropping
 const TICK_MS = 15 * 1000;              // alarm cadence while tasks are pending or assigned
 const KEEP_MS = 14 * 24 * 3600 * 1000;  // finished tasks are kept this long
 const TERMINAL: readonly TaskState[] = ['done', 'skipped', 'failed'];
@@ -85,6 +86,7 @@ type TaskRow = {
   requester: string | null;
   retry_at: number | null;
   reopens: number;
+  repo_private: number | null;
 };
 
 type LoadedTask = Omit<TaskRow, 'sched' | 'trigger' | 'state'> & SchedulableTask & {
@@ -111,12 +113,25 @@ type RecentTaskRow = {
   updated_at: number;
 };
 
+type PoolBootRow = {
+  id: string;
+  provider: string;
+  started_at: number;
+};
+
+interface PoolBootBackoff {
+  fails: number;
+  until: number;
+}
+
 interface RunnerAttachment {
   authed: boolean;
   id?: string;
   name?: string;
   capacity?: number;
   at?: number;
+  group?: string;
+  draining?: boolean;
 }
 
 interface AuthedRunnerAttachment {
@@ -125,6 +140,8 @@ interface AuthedRunnerAttachment {
   name: string;
   capacity: number;
   at: number;
+  group: string;
+  draining: boolean;
 }
 
 interface ConnectedRunner {
@@ -139,6 +156,7 @@ interface FreeRunner extends ConnectedRunner {
 interface HubEventPayload {
   trigger: TaskTrigger;
   repo: string;
+  repoPrivate?: boolean;
   pr: number;
   headSha?: string;
   commentId?: number;
@@ -150,6 +168,7 @@ interface HubEventPayload {
 
 interface UpsertTaskInput {
   repo: string;
+  repoPrivate?: boolean;
   pr: number;
   headSha?: string;
   trigger: TaskTrigger;
@@ -178,6 +197,9 @@ interface RunnerWsMessage extends ResultPayload {
   token?: string;
   name?: string;
   capacity?: number;
+  group?: string;
+  bootId?: string;
+  draining?: boolean;
   running?: unknown[];
   id?: number;
 }
@@ -209,7 +231,7 @@ interface ReconcileSearchPr {
   number: number;
   headRefOid: string;
   author?: { login?: string } | null;
-  repository?: { nameWithOwner: string } | null;
+  repository?: { nameWithOwner: string; isPrivate?: boolean } | null;
   reviews: {
     nodes: Array<{
       author?: { login?: string } | null;
@@ -259,6 +281,7 @@ export class Hub extends DurableObject<WorkerEnv> {
   provider: ProviderNode<LoadedTask>;
   dispatching = false;
   redispatch = false;
+  poolDemandMap = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -273,12 +296,13 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.sql.exec('CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state)');
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN pending_since INTEGER'); } catch {} // since it last became pending
     try { this.sql.exec('ALTER TABLE tasks ADD COLUMN again INTEGER NOT NULL DEFAULT 0'); } catch {} // run once more when it ends
-    for (const col of ['check_id INTEGER', 'check_state TEXT', 'verdict TEXT', 'review_url TEXT', 'requester TEXT', 'retry_at INTEGER', 'reopens INTEGER NOT NULL DEFAULT 0']) {
-      try { this.sql.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch {} // the task's Check Run, and what it reports
+    for (const col of ['check_id INTEGER', 'check_state TEXT', 'verdict TEXT', 'review_url TEXT', 'requester TEXT', 'retry_at INTEGER', 'reopens INTEGER NOT NULL DEFAULT 0', 'repo_private INTEGER']) {
+      try { this.sql.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch {} // the task's Check Run, visibility, and what it reports
     }
     this.checkChains = new Map();
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS pool_boots (id TEXT PRIMARY KEY, provider TEXT NOT NULL, started_at INTEGER NOT NULL)');
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
     this.app = new GitHubApp({
       appId: env.GITHUB_APP_ID || '',
@@ -315,8 +339,10 @@ export class Hub extends DurableObject<WorkerEnv> {
       const body = await req.json<ResultPayload>();
       const ok = await this.result(Number(m[1]), body, row => {
         const kind = row.provider && this.kindOf(row.provider);
-        if (kind === 'github-actions') return true;
-        return kind === 'self-hosted' && typeof body.runnerId === 'string' && body.runnerId.length > 0 && (row.runner === body.runnerId || row.orphan_at != null);
+        if (kind === 'github-actions' && !row.runner) return true;
+        return (kind === 'self-hosted' || (kind === 'github-actions' && !!row.runner))
+          && typeof body.runnerId === 'string' && body.runnerId.length > 0
+          && (row.runner === body.runnerId || row.orphan_at != null);
       });
       return new Response(ok ? 'ok' : 'unknown task', { status: ok ? 200 : 404 });
     }
@@ -356,8 +382,9 @@ export class Hub extends DurableObject<WorkerEnv> {
   }
 
   /** Creates or re-opens the task for an event; returns its id, or null when nothing is to be done. */
-  upsertTask({ repo, pr, headSha, trigger, commentId, rootId, requester, installationId, source, force }: UpsertTaskInput): number | null {
+  upsertTask({ repo, repoPrivate, pr, headSha, trigger, commentId, rootId, requester, installationId, source, force }: UpsertTaskInput): number | null {
     const now = Date.now();
+    const repoPrivateVal = typeof repoPrivate === 'boolean' ? (repoPrivate ? 1 : 0) : null;
     // One task per review thread: follow-ups of one thread never run side by side.
     const key = trigger === 'command' ? `cmd:${repo}:${commentId}` : trigger === 'thread' ? `thread:${repo}:${rootId || commentId}`
       : trigger === 'rerun' ? `rerun:${repo}:${commentId}` : `${repo}#${pr}@${headSha}`;
@@ -369,13 +396,16 @@ export class Hub extends DurableObject<WorkerEnv> {
     }
     const old = this.sql.exec<TaskRow>('SELECT * FROM tasks WHERE key = ?', key).toArray()[0];
     if (!old) {
-      const id = this.sql.exec<IdRow>(`INSERT INTO tasks (key, repo, pr, head_sha, trigger, comment_id, requester, installation_id, state, source, created_at, updated_at, pending_since)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) RETURNING id`, key, repo, pr, headSha || null, trigger, commentId || null, requester || null,
-        installationId || null, source, now, now, now).one().id;
+      const id = this.sql.exec<IdRow>(`INSERT INTO tasks (key, repo, pr, head_sha, trigger, comment_id, requester, installation_id, repo_private, state, source, created_at, updated_at, pending_since)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) RETURNING id`, key, repo, pr, headSha || null, trigger, commentId || null, requester || null,
+        installationId || null, repoPrivateVal, source, now, now, now).one().id;
       this.syncCheckLater(id);
       return id;
     }
     if (!TERMINAL.includes(old.state as TaskState)) {
+      if (repoPrivateVal !== null && repoPrivateVal !== old.repo_private) {
+        this.sql.exec('UPDATE tasks SET repo_private = ? WHERE id = ?', repoPrivateVal, old.id);
+      }
       if (trigger === 'thread' && commentId && commentId !== old.comment_id) {
         // A new reply in a thread being followed up: a pending task picks it up anyway; a running one runs again.
         this.sql.exec('UPDATE tasks SET comment_id = ?, again = CASE WHEN state = ? THEN 1 ELSE again END WHERE id = ?', commentId, 'assigned', old.id);
@@ -391,8 +421,8 @@ export class Hub extends DurableObject<WorkerEnv> {
     const reopens = !reopenForce && old.state === 'failed' ? (old.reopens || 0) + 1 : 0;
     this.sql.exec(`UPDATE tasks SET state = 'pending', attempts = 0, reopens = ?, sched = '{}', provider = NULL, runner = NULL, assigned_at = NULL,
       claimed_at = NULL, orphan_at = NULL, detail = NULL, retry_at = NULL, pending_since = ?, source = ?, installation_id = COALESCE(?, installation_id),
-      comment_id = COALESCE(?, comment_id), again = 0, requester = COALESCE(?, requester), updated_at = ? WHERE id = ?`,
-      reopens, now, source, installationId || null, commentId || null, requester || null, now, old.id);
+      repo_private = COALESCE(?, repo_private), comment_id = COALESCE(?, comment_id), again = 0, requester = COALESCE(?, requester), updated_at = ? WHERE id = ?`,
+      reopens, now, source, installationId || null, repoPrivateVal, commentId || null, requester || null, now, old.id);
     // A re-run asked for again, or a task that ended without a review (skipped, failed) and now runs
     // again, gets a Check of its own; a reviewed task keeps its completed Check, so a redelivered event
     // cannot turn a finished verdict back into "queued".
@@ -447,6 +477,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     try {
       do {
         this.redispatch = false;
+        this.poolDemandMap.clear();
         const pending = this.sql
           .exec<TaskRow>(`SELECT * FROM tasks WHERE state = 'pending' AND (retry_at IS NULL OR retry_at <= ?) ORDER BY id LIMIT 50`, Date.now())
           .toArray()
@@ -459,41 +490,47 @@ export class Hub extends DurableObject<WorkerEnv> {
           } catch (e) { this.notify(`dispatching ${t.repo}#${t.pr} failed: ${e instanceof Error ? e.message : String(e)}`, 'dispatch-error'); }
         }
       } while (this.redispatch);
+      this.shrinkExcessPoolRunners();
     } finally { this.dispatching = false; }
     await this.schedule();
   }
 
-  // ---------- self-hosted runners ----------
-  runners(): ConnectedRunner[] {
+  // ---------- self-hosted and pooled WebSocket runners ----------
+  runners(group?: string, includeDraining = false): ConnectedRunner[] {
     const out: ConnectedRunner[] = [];
     for (const ws of this.ctx.getWebSockets()) {
       const st = ws.deserializeAttachment() as RunnerAttachment | null;
-      if (st?.authed && st.id) {
-        out.push({
-          ws,
-          st: {
-            authed: true,
-            id: st.id,
-            name: st.name || '',
-            capacity: st.capacity || 1,
-            at: st.at || 0,
-          },
-        });
-      }
+      if (!st?.authed || !st.id) continue;
+      const g = st.group || '';
+      const draining = Boolean(st.draining);
+      if (group !== undefined && g !== group) continue;
+      if (!includeDraining && draining) continue;
+      out.push({
+        ws,
+        st: {
+          authed: true,
+          id: st.id,
+          name: st.name || '',
+          capacity: st.capacity || 1,
+          at: st.at || 0,
+          group: g,
+          draining,
+        },
+      });
     }
     return out;
   }
 
-  runnerCount(): number { return this.runners().length; }
+  runnerCount(group = ''): number { return this.runners(group).length; }
 
   lastRunnerSeen(): number {
-    if (this.runnerCount()) return Date.now();
+    if (this.runnerCount('')) return Date.now();
     return Number(this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'runner_seen'`).toArray()[0]?.v || 0);
   }
 
-  freeRunner(): FreeRunner | null {
+  freeRunner(group = ''): FreeRunner | null {
     let best: FreeRunner | null = null;
-    for (const r of this.runners()) {
+    for (const r of this.runners(group)) {
       const busy = this.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'assigned' AND runner = ?`, r.st.id).one().n;
       const free = r.st.capacity - busy;
       if (free > 0 && (!best || free > best.free)) best = { ...r, free };
@@ -503,7 +540,8 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   async assignToRunner(t: LoadedTask, path: string, runner: FreeRunner): Promise<void> {
     const token = await this.tokenFor(t);
-    this.save(t, { state: 'assigned', provider: path, runner: runner.st.id, assigned_at: Date.now(), orphan_at: null });
+    const now = Date.now();
+    this.save(t, { state: 'assigned', provider: path, runner: runner.st.id, assigned_at: now, claimed_at: now, orphan_at: null });
     runner.ws.send(JSON.stringify({ type: 'task', id: t.id, attempt: t.attempts, task: this.taskBody(t), token }));
   }
 
@@ -531,20 +569,40 @@ export class Hub extends DurableObject<WorkerEnv> {
         return;
       }
       const id = crypto.randomUUID();
+      const group = String(m.group || '').slice(0, 64);
       const att: AuthedRunnerAttachment = {
         authed: true,
         id,
         name: String(m.name || '').slice(0, 64),
         capacity: Math.max(1, Math.min(16, Number(m.capacity) || 1)),
         at: Date.now(),
+        group,
+        draining: Boolean(m.draining),
       };
       ws.serializeAttachment(att);
       ws.send(JSON.stringify({ type: 'ready', runnerId: id }));
+      if (att.draining) ws.send(JSON.stringify({ type: 'drain_ack' }));
       // Tasks this runner was already working on before a reconnect stay with it.
       for (const tid of Array.isArray(m.running) ? m.running : []) {
         this.sql.exec(`UPDATE tasks SET runner = ?, orphan_at = NULL WHERE id = ? AND state = 'assigned'`, id, Number(tid));
       }
-      this.touchRunner();
+      if (group.startsWith('pool:')) {
+        const providerPath = group.slice('pool:'.length);
+        if (typeof m.bootId === 'string' && m.bootId) {
+          this.sql.exec('DELETE FROM pool_boots WHERE id = ? AND provider = ?', m.bootId, providerPath);
+        } else {
+          this.sql.exec('DELETE FROM pool_boots WHERE id = (SELECT id FROM pool_boots WHERE provider = ? ORDER BY started_at ASC LIMIT 1)', providerPath);
+        }
+        this.sql.exec('DELETE FROM kv WHERE k = ?', `boot_backoff:${providerPath}`);
+      } else {
+        this.touchRunner();
+      }
+      await this.dispatch();
+      return;
+    }
+    if (m.type === 'draining') {
+      ws.serializeAttachment({ ...st, draining: true });
+      try { ws.send(JSON.stringify({ type: 'drain_ack' })); } catch {}
       await this.dispatch();
       return;
     }
@@ -561,10 +619,11 @@ export class Hub extends DurableObject<WorkerEnv> {
     const st = ws.deserializeAttachment() as RunnerAttachment | null;
     try { ws.close(1000, 'closing'); } catch {}
     if (!st?.authed || !st.id) return;
-    this.touchRunner();
+    if (!st.group) this.touchRunner();
     // Its tasks wait a little for it to come back (it reports them as running), then are re-offered.
     this.sql.exec(`UPDATE tasks SET orphan_at = ? WHERE runner = ? AND state = 'assigned'`, Date.now(), st.id);
-    await this.schedule();
+    if (st.group?.startsWith('pool:')) await this.dispatch();
+    else await this.schedule();
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
@@ -580,9 +639,74 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: Date.now(), claimed_at: null, orphan_at: null });
   }
 
+  bootingWorkers(path: string): number {
+    return this.sql.exec<CountRow>('SELECT COUNT(*) AS n FROM pool_boots WHERE provider = ?', path).one().n;
+  }
+
+  notePoolDemand(path: string): number {
+    const n = (this.poolDemandMap.get(path) || 0) + 1;
+    this.poolDemandMap.set(path, n);
+    return n;
+  }
+
+  isPoolBootBackedOff(path: string): boolean {
+    const raw = this.sql.exec<KvRow>('SELECT v FROM kv WHERE k = ?', `boot_backoff:${path}`).toArray()[0]?.v;
+    if (!raw) return false;
+    try {
+      const b = JSON.parse(raw) as PoolBootBackoff;
+      return b.until > Date.now();
+    } catch { return false; }
+  }
+
+  async dispatchPoolWorker(path: string, p: GitHubActions): Promise<void> {
+    if (!p.pool) throw new Error(`provider ${path} is not configured with a warm pool`);
+    const bootId = crypto.randomUUID();
+    const inst = await this.app.repoInstallation(p.repo);
+    const { token } = await this.app.installationToken(inst, p.repo, undefined, { actions: 'write', metadata: 'read' });
+    await this.app.request('POST', `/repos/${p.repo}/actions/workflows/${encodeURIComponent(p.workflow)}/dispatches`, {
+      token,
+      body: {
+        ref: p.ref,
+        inputs: {
+          mode: 'pool',
+          pool_group: p.group,
+          boot_id: bootId,
+          idle_timeout: String(p.pool.idleTimeoutSec),
+          max_runtime: String(p.pool.maxRuntimeSec),
+        },
+      },
+    });
+    this.sql.exec('INSERT INTO pool_boots (id, provider, started_at) VALUES (?, ?, ?)', bootId, path, Date.now());
+  }
+
+  /** Drains excess idle pool workers beyond minIdle (oldest first) so burst VMs exit immediately. */
+  shrinkExcessPoolRunners(): void {
+    const pools: GitHubActions<LoadedTask, FreeRunner>[] = [];
+    const walk = (node: ProviderNode<LoadedTask>): void => {
+      if (node instanceof GitHubActions && node.pool) pools.push(node as GitHubActions<LoadedTask, FreeRunner>);
+      for (const c of node.children || []) walk(c);
+    };
+    walk(this.provider);
+    for (const p of pools) {
+      if (!p.pool) continue;
+      const idle: ConnectedRunner[] = [];
+      for (const r of this.runners(p.group)) {
+        const busy = this.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'assigned' AND runner = ?`, r.st.id).one().n;
+        if (busy === 0) idle.push(r);
+      }
+      if (idle.length <= p.pool.minIdle) continue;
+      idle.sort((a, b) => a.st.at - b.st.at);
+      const excess = idle.slice(0, idle.length - p.pool.minIdle);
+      for (const r of excess) {
+        r.ws.serializeAttachment({ ...r.st, draining: true } satisfies AuthedRunnerAttachment);
+        try { r.ws.send(JSON.stringify({ type: 'drain', reason: 'excess-idle' })); } catch {}
+      }
+    }
+  }
+
   async claim(id: number): Promise<Response> {
     const t = this.load(this.row(id));
-    if (!t || t.state !== 'assigned' || this.kindOf(t.provider) !== 'github-actions') return new Response('no such task', { status: 404 });
+    if (!t || t.state !== 'assigned' || this.kindOf(t.provider) !== 'github-actions' || t.runner) return new Response('no such task', { status: 404 });
     if (t.claimed_at) return new Response('already claimed', { status: 409 }); // one run per dispatch
     const token = await this.tokenFor(t);
     this.save(t, { claimed_at: Date.now() });
@@ -870,13 +994,32 @@ export class Hub extends DurableObject<WorkerEnv> {
   // ---------- timers ----------
   async schedule(): Promise<void> {
     const busy = this.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'assigned')`).one().n;
-    const want = Date.now() + (busy ? TICK_MS : 24 * 3600 * 1000);
+    const booting = this.sql.exec<CountRow>('SELECT COUNT(*) AS n FROM pool_boots').one().n;
+    const want = Date.now() + (busy || booting ? TICK_MS : 24 * 3600 * 1000);
     const cur = await this.ctx.storage.getAlarm();
     if (!cur || cur > want) await this.ctx.storage.setAlarm(want);
   }
 
   override async alarm(): Promise<void> {
     const now = Date.now();
+    for (const boot of this.sql.exec<PoolBootRow>('SELECT id, provider, started_at FROM pool_boots').toArray()) {
+      const node = this.nodeAt(boot.provider);
+      if (!(node instanceof GitHubActions) || !node.pool) {
+        this.sql.exec('DELETE FROM pool_boots WHERE id = ?', boot.id);
+        continue;
+      }
+      if (now - boot.started_at > node.pool.startupTimeoutSec * 1000) {
+        this.sql.exec('DELETE FROM pool_boots WHERE id = ?', boot.id);
+        const k = `boot_backoff:${boot.provider}`;
+        let prevFails = 0;
+        const raw = this.sql.exec<KvRow>('SELECT v FROM kv WHERE k = ?', k).toArray()[0]?.v;
+        if (raw) { try { prevFails = (JSON.parse(raw) as PoolBootBackoff).fails || 0; } catch {} }
+        const fails = prevFails + 1;
+        const waitMs = Math.min(15 * 60 * 1000, 60 * 1000 * (2 ** (fails - 1)));
+        this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', k, JSON.stringify({ fails, until: now + waitMs } satisfies PoolBootBackoff));
+        this.notify(`pool workflow for ${node.repo} did not connect within ${node.pool.startupTimeoutSec}s`, `pool-boot:${boot.provider}`);
+      }
+    }
     for (const r of this.sql.exec<TaskRow>(`SELECT * FROM tasks WHERE state = 'assigned'`).toArray()) {
       const t = this.load(r);
       if (!t) continue;
@@ -889,10 +1032,10 @@ export class Hub extends DurableObject<WorkerEnv> {
         continue;
       }
       if (now - (t.claimed_at || t.assigned_at || 0) > (node?.leaseMs || LEASE_MS)) this.failed(t, 'no result before the lease ran out');
-      else if (kind === 'github-actions' && !t.claimed_at && now - (t.assigned_at || 0) > CLAIM_MS) this.failed(t, 'the workflow never claimed the task');
-      else if (kind === 'self-hosted' && t.orphan_at && now - t.orphan_at > ORPHAN_MS) {
+      else if (kind === 'github-actions' && !t.runner && !t.claimed_at && now - (t.assigned_at || 0) > CLAIM_MS) this.failed(t, 'the workflow never claimed the task');
+      else if ((kind === 'self-hosted' || (kind === 'github-actions' && !!t.runner)) && t.orphan_at && now - t.orphan_at > (kind === 'github-actions' ? POOL_ORPHAN_MS : ORPHAN_MS)) {
         // Not a failure of the review: offer it again (a cascade moves on if the runner stays away).
-        this.save(t, { state: 'pending', provider: null, runner: null, assigned_at: null, orphan_at: null });
+        this.save(t, { state: 'pending', provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });
       }
     }
     const last = Number(this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'cleaned'`).toArray()[0]?.v || 0);
@@ -975,6 +1118,7 @@ export class Hub extends DurableObject<WorkerEnv> {
       for (const pr of prs) {
         if (!pr?.repository) continue;
         const repo = pr.repository.nameWithOwner;
+        const repoPrivate = typeof pr.repository.isPrivate === 'boolean' ? pr.repository.isPrivate : undefined;
         // A thread reply is a review with an empty body on GitHub; only real reviews count.
         const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login) && String(r.body || '').trim());
         const validComments = pr.comments.nodes.filter((c): c is NonNullable<typeof c> => c !== null);
@@ -986,7 +1130,7 @@ export class Hub extends DurableObject<WorkerEnv> {
           const cmd = parseCommand(c.body, this.cfg.bot);
           if (cmd === 'review') {
             if (reviews.some(r => Date.parse(r.submittedAt) > Date.parse(c.createdAt))) continue;
-            if (this.upsertTask({ repo, pr: pr.number, trigger: 'command', commentId: c.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
+            if (this.upsertTask({ repo, ...(repoPrivate !== undefined ? { repoPrivate } : {}), pr: pr.number, trigger: 'command', commentId: c.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
           } else if (cmd === 'pause' || cmd === 'resume') {
             controls.push({ c, cmd });
           }
@@ -1005,14 +1149,14 @@ export class Hub extends DurableObject<WorkerEnv> {
         // author before an auto review (commands above work on any PR). GraphQL drops a bot's "[bot]".
         const authorOk = !this.cfg.authors.length || graphqlAuthorAllowed(this.cfg.authors, pr.author?.login);
         if (authorOk && !paused && !reviews.some(r => r.commit?.oid === pr.headRefOid)) {
-          if (this.upsertTask({ repo, pr: pr.number, headSha: pr.headRefOid, trigger: 'auto', installationId: inst.id, source: 'reconcile' })) created++;
+          if (this.upsertTask({ repo, ...(repoPrivate !== undefined ? { repoPrivate } : {}), pr: pr.number, headSha: pr.headRefOid, trigger: 'auto', installationId: inst.id, source: 'reconcile' })) created++;
         }
         // Replies in the bot's open threads that the bot has not answered (the reply is the thread's last word).
         for (const th of pr.reviewThreads?.nodes || []) {
           const last = th.latest.nodes[0];
           const opening = th.opening.nodes[0];
           if (th.isResolved || !isBot(opening?.author?.login) || !last || isBot(last.author?.login) || Date.parse(last.createdAt) < since) continue;
-          if (this.upsertTask({ repo, pr: pr.number, trigger: 'thread', commentId: last.databaseId, rootId: opening?.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
+          if (this.upsertTask({ repo, ...(repoPrivate !== undefined ? { repoPrivate } : {}), pr: pr.number, trigger: 'thread', commentId: last.databaseId, rootId: opening?.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
         }
       }
     }
@@ -1021,12 +1165,26 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   status(): {
     counts: Record<string, number>;
-    runners: Array<{ id: string; name: string; capacity: number; since: number }>;
+    runners: Array<{ id: string; name: string; capacity: number; since: number; group?: string; draining?: boolean }>;
+    booting: PoolBootRow[];
     recent: RecentTaskRow[];
   } {
     const counts = Object.fromEntries(this.sql.exec<StateCountRow>('SELECT state, COUNT(*) AS n FROM tasks GROUP BY state').toArray().map(r => [r.state, r.n]));
     const recent = this.sql.exec<RecentTaskRow>('SELECT id, repo, pr, head_sha, trigger, state, provider, attempts, detail, updated_at FROM tasks ORDER BY updated_at DESC LIMIT 20').toArray();
-    return { counts, runners: this.runners().map(r => ({ id: r.st.id, name: r.st.name, capacity: r.st.capacity, since: r.st.at })), recent };
+    const booting = this.sql.exec<PoolBootRow>('SELECT id, provider, started_at FROM pool_boots ORDER BY started_at').toArray();
+    return {
+      counts,
+      runners: this.runners(undefined, true).map(r => ({
+        id: r.st.id,
+        name: r.st.name,
+        capacity: r.st.capacity,
+        since: r.st.at,
+        ...(r.st.group ? { group: r.st.group } : {}),
+        ...(r.st.draining ? { draining: true } : {}),
+      })),
+      booting,
+      recent,
+    };
   }
 
   // ---------- notifications ----------
@@ -1040,7 +1198,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     }
     const msg = `${this.cfg.bot}: ${text}`;
     console.log('NOTIFY', msg);
-    for (const r of this.runners()) { try { r.ws.send(JSON.stringify({ type: 'notify', text: msg })); } catch {} }
+    for (const r of this.runners('')) { try { r.ws.send(JSON.stringify({ type: 'notify', text: msg })); } catch {} }
     if (this.env.NOTIFY_WEBHOOK) {
       this.ctx.waitUntil(fetch(this.env.NOTIFY_WEBHOOK, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: msg }) }).catch(() => {}));
     }
@@ -1051,7 +1209,7 @@ const RECONCILE_QUERY = `query($q: String!, $after: String) {
   search(query: $q, type: ISSUE, first: 50, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest {
-      number headRefOid author { login } repository { nameWithOwner }
+      number headRefOid author { login } repository { nameWithOwner isPrivate }
       reviews(last: 50) { nodes { author { login } commit { oid } submittedAt body } }
       comments(last: 30) { nodes { databaseId body createdAt author { login } } }
       reviewThreads(last: 50) { nodes { isResolved opening: comments(first: 1) { nodes { databaseId author { login } } } latest: comments(last: 1) { nodes { databaseId createdAt author { login } } } } }

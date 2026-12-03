@@ -10,7 +10,10 @@ GitHub's webhooks land on a Cloudflare Worker, which keeps every review as a tas
 
 - **self-hosted**: a long-running runner (Docker or plain Node) on any machine with outbound HTTPS. It
   holds a WebSocket to the Worker, so it needs no public address.
-- **github-actions**: a workflow in a private runner repository, started per task.
+- **github-actions**: a workflow in a runner repository, either started per task (one-shot) or kept warm as
+  a scale-to-zero **warm pool** (`pool: true`) that holds a WebSocket to the Worker across back-to-back PRs
+  and drains cleanly when idle. Combine with `visibility: "public" | "private"` to route public repos to a
+  public runner repo and private repos to a private runner repo.
 - **worker** (the default): reviews inside the Worker from the diff alone, calling the model API directly.
   Nothing else to run, but the model sees only the diff.
 - **cascade**: tries a list of providers in order, e.g. your own machine first, GitHub Actions when it is
@@ -135,14 +138,19 @@ npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider (or the
 { "type": "worker", "model": "google:gemini-2.5-flash", "maxConcurrency": 2, "maxDiffKB": 300 }
 { "type": "self-hosted" }
 { "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2 }
+{ "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2,
+  "pool": { "idleTimeoutSec": 300, "maxRuntimeSec": 2700, "minIdle": 1 } }
 { "type": "cascade", "after": 180,
   "providers": [ { "type": "self-hosted", "offlineAfter": 60 },
-                 { "type": "github-actions", "repo": "me/pr-review-runner" },
+                 { "type": "github-actions", "repo": "me/public-review-runner", "visibility": "public", "pool": true },
+                 { "type": "github-actions", "repo": "me/private-review-runner", "visibility": "private", "pool": true },
                  { "type": "worker" } ] }
 ```
 
 A cascade moves to its next provider when the current one is unavailable, has kept a task waiting
-for `after` seconds, or failed it. Cascades nest.
+for `after` seconds, or failed it. Cascades nest. Any provider accepts an optional `visibility`
+(`"public"` or `"private"`): `"public"` matches only repositories explicitly known to be public
+(fail-closed when unknown), so private PRs never land on a public runner repository.
 
 ### 3a. Self-hosted runner
 
@@ -172,11 +180,25 @@ or, with Node 22.18+, git 2.31+ and Claude Code installed: `node cli.ts runner` 
 | `CLAUDE_BIN` | path to the `claude` executable |
 | `NOTIFY_WEBHOOK`, `NOTIFY_COMMAND` | where to report problems (the command gets the message as its argument) |
 
-### 3b. GitHub Actions runner
+### 3b. GitHub Actions runner (one-shot or warm pool)
 
-Create a private repository, copy [examples/runner-repo/.github/workflows/review.yml](examples/runner-repo/.github/workflows/review.yml)
+Create a runner repository, copy [examples/runner-repo/.github/workflows/review.yml](examples/runner-repo/.github/workflows/review.yml)
 into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and `REVIEW_AUTHORS`) and the secrets
-`RUNNER_TOKEN` and `ANTHROPIC_API_KEY`. Keep it private: run logs can show code from the reviewed repositories.
+`RUNNER_TOKEN` and `ANTHROPIC_API_KEY`.
+
+- **Warm pool (`pool: true` or `{ idleTimeoutSec, maxRuntimeSec, minIdle }`)**: instead of booting a fresh VM
+  per review, the Worker dispatches the same workflow in `mode=pool`. The Actions VM connects back to the
+  Worker over WebSocket in an isolated pool group, reuses its Node/Claude setup and git bare mirrors across
+  bursts of PRs with per-task ephemeral Claude config directories, drains excess idle VMs above `minIdle`
+  (default `1`), and exits cleanly after `idleTimeoutSec` (default `300s`) or `maxRuntimeSec` (default `2700s`,
+  clamped to `3000s` and automatically capped below the 90-minute job timeout minus `REVIEW_TIMEOUT_MS` so
+  in-flight reviews are never cut off mid-run). When idle, the pool scales to zero.
+- **Public vs. private split**: GitHub Actions run logs on a **public** runner repository are publicly readable
+  (showing reviewed repo names, PR numbers, and any error output). Keep private-repo reviews on a **private**
+  runner repository. If you want free public Actions minutes for open-source repos, pair two `github-actions`
+  providers using `"visibility": "public"` (pointing to a public runner repo) and `"visibility": "private"`
+  (pointing to a private runner repo). Keep `idleTimeoutSec` modest (e.g. `180`–`300` seconds) so pooled
+  jobs scale to zero promptly when idle.
 
 ## Security
 
