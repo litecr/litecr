@@ -368,8 +368,10 @@ test('pause/resume control tasks toggle auto reviews statelessly and enforce wri
   assert.equal(cmdRes.status, 'done');
   assert.equal(gh.s.reviews['acme/app#1'].length, 1);
 
-  // Writer resumes the PR.
-  const resumeId = addComment(gh.s, { body: `@${BOT} resume`, login: 'alice' });
+  // Writer resumes the PR, even if the resume comment was posted before the pause confirmation landed.
+  const pauseBotConfirm = Object.values(gh.s.comments).find(c => c.user.login === BOT_LOGIN && c.body.includes(`comment=${pauseId}`));
+  const beforeConfirm = new Date(Date.parse(pauseBotConfirm.created_at) - 5000);
+  const resumeId = addComment(gh.s, { body: `@${BOT} resume`, login: 'alice', at: beforeConfirm });
   const rRes = await runTask({ repo: 'acme/app', pr: 1, trigger: 'resume', commentId: resumeId }, { token: 'inst-token', config });
   assert.equal(rRes.status, 'done');
   assert.equal(rRes.paused, false);

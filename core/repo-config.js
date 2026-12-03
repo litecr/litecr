@@ -405,7 +405,8 @@ export function lastPauseMarker(comments, isBot) {
 export function isControlSuperseded(comment, marker) {
   if (!comment || !marker) return false;
   const cid = Number(comment.databaseId ?? comment.id);
-  if (marker.commentId != null && Number.isFinite(cid) && marker.commentId > cid) return true;
+  // Comment ids are monotonic in user posting order; only fall back to timestamps when a legacy marker has no comment id.
+  if (marker.commentId != null && Number.isFinite(cid)) return marker.commentId > cid;
   const cAt = Date.parse(comment.createdAt ?? comment.created_at ?? '');
   const mAt = Date.parse(marker.createdAt ?? '');
   if (Number.isFinite(cAt) && Number.isFinite(mAt) && mAt > cAt) return true;

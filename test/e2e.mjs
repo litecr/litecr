@@ -304,6 +304,9 @@ try {
     const recPaused = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
     assert.equal(recPaused.created, 0);
 
+    // Simulate an unhandled pause comment whose webhook was dropped before the writer posted resume.
+    const oldPauseId = addComment(gh.s, { body: `@${BOT} pause`, login: 'alice', at: new Date(Date.now() + 700) });
+
     // Resume via webhook, then a new push is reviewed with path_instructions injected.
     const resumeCid = addComment(gh.s, { body: `@${BOT} resume`, login: 'alice', at: new Date(Date.now() + 1000) });
     const [rStatus, rBody] = await hook('issue_comment', {
@@ -318,9 +321,8 @@ try {
     await until('resumed review', () => reviews().at(-1).commit_id === head6);
     assert.match(gh.s.modelCalls.at(-1).prompt, /WORKER_RULE_MARKER/);
 
-    // Older unhandled pause comment + newer non-writer pause: reconcile must neither replay the old pause
+    // With oldPauseId (< resumeCid) and a newer non-writer pause: reconcile must neither replay the old pause
     // nor repeatedly mint control tokens for the non-writer on subsequent runs.
-    const oldPauseId = addComment(gh.s, { body: `@${BOT} pause`, login: 'alice', at: new Date(Date.now() - 10_000) });
     addComment(gh.s, { body: `@${BOT} pause`, login: 'mallory', at: new Date(Date.now() + 2000) });
     await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json();
     assert.ok(!Object.values(gh.s.comments).some(c => c.user.login === `${BOT}[bot]` && c.body.includes(`comment=${oldPauseId}`)));

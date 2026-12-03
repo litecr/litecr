@@ -553,8 +553,8 @@ export class Hub extends DurableObject {
               controls.push({ c, cmd });
             }
           }
-          // Only act on the newest unhandled control command; never replay an older pause/resume past a newer one.
-          controls.sort((a, b) => Date.parse(b.c.createdAt) - Date.parse(a.c.createdAt) || Number(b.c.databaseId) - Number(a.c.databaseId));
+          // Only act on the newest unhandled control command (by monotonic comment id); never replay an older pause/resume past a newer one.
+          controls.sort((a, b) => (Number(b.c.databaseId) - Number(a.c.databaseId)) || (Date.parse(b.c.createdAt) - Date.parse(a.c.createdAt)));
           for (const { c, cmd } of controls) {
             if (controlHandledInComments(pr.comments.nodes, c.databaseId, isBot)) break;
             if (isControlSuperseded(c, latestMarker)) break;
