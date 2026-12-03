@@ -2,13 +2,18 @@
 // whether a task still needs a review, anchoring findings to the diff, and posting the COMMENT review.
 // Stateless: whether a head or a command was handled is read from GitHub itself.
 import { loadPrevious } from './history.js';
+import {
+  loadRepoConfig, autoReviewSkipReason, parseCommand,
+  pauseMarker, lastPauseMarker, lastPauseMarkerInfo, controlHandledInComments, isControlSuperseded,
+} from './repo-config.js';
 
 const MARKER = 'pr-review-bot:v1';
 
 /**
- * Runs one task. `produce(pr, previous)` does the actual reviewing and returns the model's answer with the
- * diff it reviewed: {diff, summary, comments, previous, validation}. `previous` is what the bot said in
- * earlier rounds (core/history.js), or null. `attempt` (e.g. "12.0") goes into the hidden marker.
+ * Runs one task. `produce(pr, previous, repoConfig)` does the actual reviewing and returns the model's
+ * answer with the diff it reviewed: {diff, summary, comments, previous, validation} (or {skipped: reason}).
+ * `previous` is what the bot said in earlier rounds (core/history.js), or null.
+ * `attempt` (e.g. "12.0") goes into the hidden marker.
  * @returns {Promise<{status: 'done'|'skipped', reason?: string, reviewId?: number, head?: string, findings?: number}>}
  */
 export async function runReviewTask(task, { gh, config, log = () => {}, produce, attempt = '' }) {
@@ -25,7 +30,7 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
     if (!(await canCommand(gh, task.repo, { login: task.requester, type: 'User' }))) return { status: 'skipped', reason: `re-run by ${task.requester} without write access`, head };
   } else if (task.trigger === 'command') {
     const c = await gh('GET', `/repos/${task.repo}/issues/comments/${task.commentId}`);
-    if (!String(c.body || '').toLowerCase().includes(config.command.toLowerCase())) return { status: 'skipped', reason: 'not a review command', head };
+    if (parseCommand(c.body, config.bot) !== 'review') return { status: 'skipped', reason: 'not a review command', head };
     // A command is answered once the bot has posted any review after it.
     if (await reviewedSince(gh, task.repo, task.pr, c.created_at, config.botLogin)) return { status: 'skipped', reason: 'command already answered', head };
     if (!(await canCommand(gh, task.repo, c.user))) return { status: 'skipped', reason: `command from ${c.user?.login} without write access`, head };
@@ -40,13 +45,40 @@ export async function runReviewTask(task, { gh, config, log = () => {}, produce,
     if (await reviewedHead(gh, task.repo, task.pr, head, config.botLogin)) return { status: 'skipped', reason: 'head already reviewed', head };
   }
 
-  log('reviewing', `${task.repo}#${task.pr}@${head.slice(0, 7)}`, task.trigger);
+  // Load repo config from the base commit (never the untrusted PR head).
+  const repoConfig = await loadRepoConfig(gh, task.repo, pr.base?.sha || pr.base?.ref, log);
+  if (task.trigger === 'auto') {
+    const skip = autoReviewSkipReason(pr, repoConfig);
+    if (skip) return { status: 'skipped', reason: skip, head };
+  }
+
   // Without the previous round the review would drop the findings it carries, so a failed read fails the
   // task (it is retried) instead of posting.
   let previous;
   try { previous = await loadPrevious(gh, config, task.repo, task.pr); }
   catch (e) { throw new Error('could not read the previous round: ' + e.message); }
-  const out = await produce(pr, previous);
+  if (task.trigger === 'auto' && await isPaused(gh, config, task.repo, task.pr)) {
+    return { status: 'skipped', reason: 'paused', head };
+  }
+
+  log('reviewing', `${task.repo}#${task.pr}@${head.slice(0, 7)}`, task.trigger);
+  let out = await produce(pr, previous, repoConfig);
+  if (out?.skipped) {
+    // Auto reviews skip quietly when path_filters exclude everything; explicit commands/re-runs post a
+    // short review so the requester gets a visible answer and reconciliation does not re-queue the command.
+    if (out.allExcluded && task.trigger !== 'auto') {
+      const n = Number(out.allExcluded);
+      out = {
+        diff: '',
+        summary: `All ${n} changed ${n === 1 ? 'file is' : 'files are'} excluded by \`.github/review-bot.yml\` \`path_filters\`.`,
+        comments: [],
+        previous: [],
+        validation: 'No files remained after applying path_filters from .github/review-bot.yml on the base branch.',
+      };
+    } else {
+      return { status: 'skipped', reason: String(out.skipped), head };
+    }
+  }
 
   // Revision fence: a push during an auto review makes it stale; the new head has its own task.
   const now = await gh('GET', `/repos/${task.repo}/pulls/${task.pr}`);
@@ -107,6 +139,87 @@ async function botReviews(gh, repo, pr, botLogin, pred) {
 }
 export const reviewedHead = (gh, repo, pr, head, botLogin) => botReviews(gh, repo, pr, botLogin, r => r.commit_id === head);
 export const reviewedSince = (gh, repo, pr, at, botLogin) => botReviews(gh, repo, pr, botLogin, r => Date.parse(r.submitted_at) > Date.parse(at));
+
+const COMMENTS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $before: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(last: 100, before: $before) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes { author { login } body createdAt }
+      }
+    }
+  }
+}`;
+
+function isBotLogin(bot) {
+  const b = String(bot || '').toLowerCase();
+  return login => { const l = String(login || '').toLowerCase(); return l === b || l === `${b}[bot]`; };
+}
+
+async function scanPrComments(gh, config, repo, number, maxPages, check) {
+  const [owner, name] = repo.split('/');
+  const url = config.api.replace(/\/$/, '') + '/graphql';
+  let before = null;
+  for (let page = 0; page < maxPages; page++) {
+    const r = await gh('POST', url, { body: { query: COMMENTS_QUERY, variables: { owner, name, number, before } } });
+    if (r?.errors?.length) throw new Error('graphql: ' + r.errors.map(e => e.message).join('; '));
+    const conn = r?.data?.repository?.pullRequest?.comments;
+    if (!conn) return null;
+    const hit = check(conn.nodes || []);
+    if (hit !== null) return hit;
+    if (!conn.pageInfo?.hasPreviousPage) return null;
+    before = conn.pageInfo.startCursor;
+  }
+  return null;
+}
+
+/** Whether automatic reviews are currently paused on this PR (read from the bot's own marker comments). */
+export async function isPaused(gh, config, repo, prNumber) {
+  const isBot = isBotLogin(config.bot);
+  const hit = await scanPrComments(gh, config, repo, prNumber, 10, nodes => lastPauseMarker(nodes, isBot));
+  return hit === true;
+}
+
+async function controlState(gh, config, repo, prNumber, commentId) {
+  const isBot = isBotLogin(config.bot);
+  let latest = null;
+  let handled = false;
+  await scanPrComments(gh, config, repo, prNumber, 3, nodes => {
+    if (!latest) latest = lastPauseMarkerInfo(nodes, isBot);
+    if (controlHandledInComments(nodes, commentId, isBot)) { handled = true; return true; }
+    // Once we have seen a newer marker, no older page can change the outcome.
+    if (latest) return true;
+    return null;
+  });
+  return { handled, latest };
+}
+
+/** Handles `@<bot> pause` and `@<bot> resume` comments statelessly (authorized writers only). */
+export async function runControlTask(task, { gh, config, log = () => {} }) {
+  const want = task.trigger;
+  if (want !== 'pause' && want !== 'resume') return { status: 'skipped', reason: `unknown control trigger ${want}` };
+  const pr = await gh('GET', `/repos/${task.repo}/pulls/${task.pr}`);
+  if (pr.state !== 'open') return { status: 'skipped', reason: 'closed' };
+  const c = await gh('GET', `/repos/${task.repo}/issues/comments/${task.commentId}`);
+  if (parseCommand(c.body, config.bot) !== want) return { status: 'skipped', reason: `not a ${want} command` };
+  if (!(await canCommand(gh, task.repo, c.user))) return { status: 'skipped', reason: `command from ${c.user?.login} without write access` };
+  const { handled, latest } = await controlState(gh, config, task.repo, task.pr, task.commentId);
+  if (handled) return { status: 'skipped', reason: 'command already handled' };
+  if (isControlSuperseded(c, latest)) return { status: 'skipped', reason: 'superseded by a newer pause/resume' };
+
+  const eyes = await gh('GET', `/repos/${task.repo}/issues/comments/${task.commentId}/reactions?content=eyes&per_page=100`);
+  if (!eyes.some(r => r.user?.login === config.botLogin)) {
+    await gh('POST', `/repos/${task.repo}/issues/comments/${task.commentId}/reactions`, { body: { content: 'eyes' } })
+      .catch(e => log('reaction failed', e.message));
+  }
+  const paused = want === 'pause';
+  const msg = paused
+    ? `Automatic reviews are paused on this PR. Comment \`@${config.bot} review\` for a one-off review, or \`@${config.bot} resume\` to resume.\n${pauseMarker(true, task.commentId)}`
+    : `Automatic reviews resumed on this PR. Comment \`@${config.bot} review\` to review the current head now.\n${pauseMarker(false, task.commentId)}`;
+  await gh('POST', `/repos/${task.repo}/issues/${task.pr}/comments`, { body: { body: msg } });
+  log(paused ? 'paused' : 'resumed', `${task.repo}#${task.pr}`);
+  return { status: 'done', paused };
+}
 
 // Lines (new-file numbering) a review comment may anchor to: added and context lines inside hunks.
 export function diffLines(diff) {

@@ -6,10 +6,11 @@ import { buildProvider } from './providers.js';
 import { safeEqual, settings, graphqlAuthorAllowed, reopenWaitMs } from './util.js';
 import { reviewWithModel } from './llm.js';
 import { github } from '../../core/github.js';
-import { runReviewTask } from '../../core/task.js';
+import { runReviewTask, runControlTask } from '../../core/task.js';
 import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.js';
 import { runThreadTask, threadText } from '../../core/thread.js';
 import { previousSection, BASE_MERGED_NOTE } from '../../core/history.js';
+import { filterDiff, matchPathInstructions, formatPathInstructions, parseCommand, lastPauseMarkerInfo, controlHandledInComments, isControlSuperseded } from '../../core/repo-config.js';
 
 const MAX_ATTEMPTS = 3;
 const LEASE_MS = 60 * 60 * 1000;        // no result this long after it started (claimed / assigned) = retried; > the 45-minute job timeout
@@ -58,6 +59,10 @@ export class Hub extends DurableObject {
       if (ev.delivery) {
         const fresh = this.sql.exec('INSERT OR IGNORE INTO deliveries (delivery, at) VALUES (?, ?) RETURNING delivery', ev.delivery, Date.now()).toArray().length;
         if (!fresh) return new Response('duplicate delivery', { status: 202 });
+      }
+      if (ev.trigger === 'pause' || ev.trigger === 'resume') {
+        const r = await this.handleControl(ev);
+        return new Response(r?.status === 'done' ? (r.paused ? 'paused' : 'resumed') : (r?.reason || 'ignored'), { status: 202 });
       }
       const t = this.upsertTask({ ...ev, source: 'webhook', force: true });
       await this.dispatch();
@@ -284,13 +289,18 @@ export class Hub extends DurableObject {
                 thread: threadText(ctx), file: file == null ? null : file.slice(0, p.maxDiffBytes / 2), diff }) });
           } });
         } else
-        res = await runReviewTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async (pr, previous) => {
-          let diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true }));
+        res = await runReviewTask({ ...this.taskBody(t), id: t.id }, { gh, config, attempt: `${t.id}.${attempt}`, produce: async (pr, previous, repoConfig) => {
+          const rawDiff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true }));
+          const filtered = filterDiff(rawDiff, repoConfig?.path_filters);
+          if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
+            return { skipped: 'all changed files excluded by path_filters', allExcluded: filtered.excludedFiles.length };
+          }
+          let diff = filtered.diff;
           const truncated = diff.length > p.maxDiffBytes;
           if (truncated) diff = diff.slice(0, p.maxDiffBytes);
           // What changed since the bot's previous review, only when that commit is still an ancestor of the head
           // (after a rebase, compare would diff from the old fork point instead).
-          let since = null, rewritten = false, baseMerged = false;
+          let since = null, rewritten = false, baseMerged = false, sinceFilteredOut = false;
           if (previous?.lastSha && previous.lastSha !== pr.head.sha) {
             const url = `/repos/${t.repo}/compare/${previous.lastSha}...${pr.head.sha}`;
             const cmp = await gh('GET', url).catch(() => null);
@@ -300,12 +310,20 @@ export class Hub extends DurableObject {
               const mb = sha => gh('GET', `/repos/${t.repo}/compare/${pr.base.sha}...${sha}`).then(c => c?.merge_base_commit?.sha, () => undefined);
               const [oldBase, newBase] = await Promise.all([mb(previous.lastSha), mb(pr.head.sha)]);
               if (oldBase && newBase && oldBase !== newBase) baseMerged = true;
-              else if (oldBase && newBase) since = await gh('GET', url, { accept: 'application/vnd.github.diff', raw: true }).then(asText, () => null);
+              else if (oldBase && newBase) {
+                const rawSince = await gh('GET', url, { accept: 'application/vnd.github.diff', raw: true }).then(asText, () => null);
+                if (rawSince != null) {
+                  const fs = filterDiff(rawSince, repoConfig?.path_filters);
+                  if (rawSince.trim() && !fs.diff.trim() && fs.excludedFiles.length) sinceFilteredOut = true;
+                  else since = fs.diff;
+                }
+              }
             }
           }
           // Both diffs share one budget: the since-last diff gets what the full diff left, and the model is
           // told when it was cut (it is left out when nothing is left).
-          let sinceCut = false, sinceNote = baseMerged ? BASE_MERGED_NOTE : null;
+          let sinceCut = false, sinceNote = baseMerged ? BASE_MERGED_NOTE
+            : sinceFilteredOut ? 'Changes since the last review only touched files excluded by path_filters.' : null;
           if (since && since.length > p.maxDiffBytes - diff.length) {
             const room = p.maxDiffBytes - diff.length;
             if (room < 2048) { since = null; sinceNote = 'The diff since then did not fit in this prompt; judge earlier findings against the full diff.'; }
@@ -313,8 +331,9 @@ export class Hub extends DurableObject {
           }
           const prev = previousSection(previous, { head: pr.head.sha, sinceNote, rewritten,
             sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null });
+          const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
           const out = await reviewWithModel({ env: this.env,
-            model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated, previous: prev, since }) });
+            model: p.model, prompt: buildDiffPrompt({ bot: this.cfg.bot, repo: t.repo, pr, diff, truncated, previous: prev, since, pathInstructions, excludedFiles: filtered.excludedFiles.length }) });
           return { diff, ...out };
         } });
       } catch (e) { res = { status: 'failed', reason: e.message }; }
@@ -458,6 +477,29 @@ export class Hub extends DurableObject {
     await this.dispatch();
   }
 
+  /** Handles `@<bot> pause` / `@<bot> resume` immediately without queuing a review provider. */
+  async handleControl(ev) {
+    try {
+      const inst = ev.installationId || await this.app.repoInstallation(ev.repo);
+      const { token } = await this.app.installationToken(inst, ev.repo, undefined, { issues: 'write', pull_requests: 'read', metadata: 'read' });
+      const gh = github({ token, api: this.cfg.api, userAgent: this.cfg.bot });
+      const config = { bot: this.cfg.bot, botLogin: `${this.cfg.bot}[bot]`, command: this.cfg.command, api: this.cfg.api };
+      const r = await runControlTask(ev, { gh, config });
+      if (r.status === 'done' && r.paused) {
+        const gone = this.sql.exec(`UPDATE tasks SET state = 'skipped', detail = 'paused', updated_at = ?
+          WHERE repo = ? AND pr = ? AND trigger = 'auto' AND state = 'pending' RETURNING id`, Date.now(), ev.repo, ev.pr).toArray();
+        for (const g of gone) this.syncCheckLater(g.id);
+      } else if (r.status === 'skipped' && ev.commentId) {
+        // Remember permanently skipped control comments (e.g. non-writer) so reconciliation does not re-check them every 15 min.
+        this.sql.exec('INSERT OR IGNORE INTO deliveries (delivery, at) VALUES (?, ?)', `control-skip:${ev.repo}:${ev.commentId}`, Date.now());
+      }
+      return r;
+    } catch (e) {
+      this.notify(`handling ${ev.trigger} on ${ev.repo}#${ev.pr} failed: ${e.message}`, `control:${ev.repo}:${ev.commentId}`);
+      return { status: 'failed', reason: e.message };
+    }
+  }
+
   // ---------- reconciliation ----------
   // Open, non-draft PRs (by REVIEW_AUTHORS when set) whose head has no review by the bot, and review
   // commands of the last day the bot has not answered with a review since.
@@ -465,12 +507,11 @@ export class Hub extends DurableObject {
     const since = Date.now() - 24 * 3600 * 1000;
     const bot = this.cfg.bot.toLowerCase();
     const isBot = login => { const l = String(login || '').toLowerCase(); return l === bot || l === `${bot}[bot]`; };
-    const cmd = this.cfg.command.toLowerCase();
     let created = 0;
     const installs = await this.app.request('GET', '/app/installations?per_page=100');
     for (const inst of installs) {
       if (inst.suspended_at) continue;
-      try { created += await this.reconcileInstallation(inst, { since, isBot, cmd }); }
+      try { created += await this.reconcileInstallation(inst, { since, isBot }); }
       catch (e) { this.notify(`reconciliation of ${inst.account?.login} failed: ${e.message}`, 'reconcile:' + inst.id); }
     }
     const stuck = this.sql.exec(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'pending' AND pending_since < ?`, Date.now() - 2 * 3600 * 1000).one().n;
@@ -479,7 +520,7 @@ export class Hub extends DurableObject {
     return created;
   }
 
-  async reconcileInstallation(inst, { since, isBot, cmd }) {
+  async reconcileInstallation(inst, { since, isBot }) {
     let created = 0;
     {
       const { token } = await this.app.installationToken(inst.id, undefined, undefined, READ_ONLY);
@@ -499,10 +540,33 @@ export class Hub extends DurableObject {
           const repo = pr.repository.nameWithOwner;
           // A thread reply is a review with an empty body on GitHub; only real reviews count.
           const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login) && String(r.body || '').trim());
+          const latestMarker = lastPauseMarkerInfo(pr.comments.nodes, isBot);
+          let paused = latestMarker?.paused === true;
+          const controls = [];
+          for (const c of pr.comments.nodes) {
+            if (!c || isBot(c.author?.login) || Date.parse(c.createdAt) < since) continue;
+            const cmd = parseCommand(c.body, this.cfg.bot);
+            if (cmd === 'review') {
+              if (reviews.some(r => Date.parse(r.submittedAt) > Date.parse(c.createdAt))) continue;
+              if (this.upsertTask({ repo, pr: pr.number, trigger: 'command', commentId: c.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
+            } else if (cmd === 'pause' || cmd === 'resume') {
+              controls.push({ c, cmd });
+            }
+          }
+          // Only act on the newest unhandled control command (by monotonic comment id); never replay an older pause/resume past a newer one.
+          controls.sort((a, b) => (Number(b.c.databaseId) - Number(a.c.databaseId)) || (Date.parse(b.c.createdAt) - Date.parse(a.c.createdAt)));
+          for (const { c, cmd } of controls) {
+            if (controlHandledInComments(pr.comments.nodes, c.databaseId, isBot)) break;
+            if (isControlSuperseded(c, latestMarker)) break;
+            if (this.sql.exec('SELECT 1 FROM deliveries WHERE delivery = ?', `control-skip:${repo}:${c.databaseId}`).toArray().length) continue;
+            const r = await this.handleControl({ trigger: cmd, repo, pr: pr.number, commentId: c.databaseId, installationId: inst.id });
+            if (r?.status === 'done') { paused = r.paused; break; }
+            if (r?.status === 'failed' || /superseded|already handled/.test(String(r?.reason || ''))) break;
+          }
           // Search's author: qualifier also matches PRs an agent opened for that user, so check the real
-          // author before an auto review (commands below work on any PR). GraphQL drops a bot's "[bot]".
+          // author before an auto review (commands above work on any PR). GraphQL drops a bot's "[bot]".
           const authorOk = !this.cfg.authors.length || graphqlAuthorAllowed(this.cfg.authors, pr.author?.login);
-          if (authorOk && !reviews.some(r => r.commit?.oid === pr.headRefOid)) {
+          if (authorOk && !paused && !reviews.some(r => r.commit?.oid === pr.headRefOid)) {
             if (this.upsertTask({ repo, pr: pr.number, headSha: pr.headRefOid, trigger: 'auto', installationId: inst.id, source: 'reconcile' })) created++;
           }
           // Replies in the bot's open threads that the bot has not answered (the reply is the thread's last word).
@@ -510,11 +574,6 @@ export class Hub extends DurableObject {
             const last = th.latest.nodes[0];
             if (th.isResolved || !isBot(th.opening.nodes[0]?.author?.login) || !last || isBot(last.author?.login) || Date.parse(last.createdAt) < since) continue;
             if (this.upsertTask({ repo, pr: pr.number, trigger: 'thread', commentId: last.databaseId, rootId: th.opening.nodes[0].databaseId, installationId: inst.id, source: 'reconcile' })) created++;
-          }
-          for (const c of pr.comments.nodes) {
-            if (!c || isBot(c.author?.login) || Date.parse(c.createdAt) < since || !String(c.body || '').toLowerCase().includes(cmd)) continue;
-            if (reviews.some(r => Date.parse(r.submittedAt) > Date.parse(c.createdAt))) continue;
-            if (this.upsertTask({ repo, pr: pr.number, trigger: 'command', commentId: c.databaseId, installationId: inst.id, source: 'reconcile' })) created++;
           }
         }
       }

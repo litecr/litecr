@@ -33,16 +33,17 @@ const OUTPUT = `Fields of the answer:
 - previous: one entry per earlier finding listed above (ref = its number); empty when there were none.
 - validation: one or two sentences on what you checked (files and paths read, what you compared) and that no code was run.`;
 
-export function buildPrompt({ bot, repo, pr, base, head, previous = '' }) {
+export function buildPrompt({ bot, repo, pr, base, head, previous = '', pathInstructions = '', excludedFiles = 0 }) {
+  const excludedNote = excludedFiles ? ` (${excludedFiles} file${excludedFiles === 1 ? '' : 's'} excluded by .github/review-bot.yml path_filters)` : '';
   return `You are ${bot}, an automated code reviewer for GitHub pull request ${repo}#${pr.number}: "${pr.title}".
 The working directory is a checkout of the PR head (${head}). The PR's changes (\`git diff ${base}...${head}\`) are in
-${DIFF_FILE} and its commits in ${LOG_FILE}; the files under .pr-review/ are not part of the PR.
+${DIFF_FILE}${excludedNote} and its commits in ${LOG_FILE}; the files under .pr-review/ are not part of the PR.
 
 PR description:
 ${(pr.body || '(none)').slice(0, 6000)}
-${previous ? '\n' + previous + '\n' : ''}
+${pathInstructions ? '\n' + pathInstructions + '\n' : ''}${previous ? '\n' + previous + '\n' : ''}
 Do this:
-1. Read the repository's AGENTS.md / CLAUDE.md / CONTRIBUTING.md / .github/copilot-instructions.md / .github/review-bot.md (root and in directories the PR touches) if present; their rules count.
+1. Read the repository's AGENTS.md / CLAUDE.md / CONTRIBUTING.md / .github/copilot-instructions.md / .github/review-bot.md (root and in directories the PR touches) if present; their rules count${pathInstructions ? ' alongside the path-specific instructions above' : ''}.
 2. Read the full diff (${DIFF_FILE})${previous ? ', focusing on what changed since your previous review,' : ''} then read the surrounding code as needed to understand it.
 3. ${STANDARDS}
 4. Verify every suspicion against the code before reporting it. Drop anything you cannot back with a concrete scenario.
@@ -53,16 +54,17 @@ ${OUTPUT}`;
 
 // For providers that only have the diff (the in-Worker reviewer): same standards, but it must not guess
 // about code it cannot see.
-export function buildDiffPrompt({ bot, repo, pr, diff, truncated, previous = '', since = null }) {
+export function buildDiffPrompt({ bot, repo, pr, diff, truncated, previous = '', since = null, pathInstructions = '', excludedFiles = 0 }) {
+  const excludedNote = excludedFiles ? ` ${excludedFiles} file${excludedFiles === 1 ? '' : 's'} were excluded by .github/review-bot.yml path_filters.` : '';
   return `You are ${bot}, an automated code reviewer for GitHub pull request ${repo}#${pr.number}: "${pr.title}".
 You only have the PR's unified diff below; you cannot open other files. Report only what the diff itself shows to be wrong, with a concrete failure scenario; do not speculate about code outside it.
 
 PR description:
 ${(pr.body || '(none)').slice(0, 6000)}
-${previous ? '\n' + previous + '\n' : ''}
+${pathInstructions ? '\n' + pathInstructions + '\n' : ''}${previous ? '\n' + previous + '\n' : ''}
 ${STANDARDS}
 
-Answer in the required JSON shape.${truncated ? ' The diff was too large and was cut; say so in the summary.' : ''}
+Answer in the required JSON shape.${truncated ? ' The diff was too large and was cut; say so in the summary.' : ''}${excludedNote}
 ${OUTPUT}
 
 <diff>
