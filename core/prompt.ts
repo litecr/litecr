@@ -38,12 +38,8 @@ export const RESULT_SCHEMA = {
   },
 } as const;
 
-// The reviewer reads code; it never changes it, runs anything or goes online. No Bash at all (even
-// "read-only" git commands take flags like --output=<file>): the diff and the commit list are handed to
-// it as files inside the checkout. Reads are limited to the checkout (anything else needs a permission
-// that print mode never grants); a few system paths are denied outright as well.
-export const ALLOWED_TOOLS = 'Read(./**),Grep,Glob,LS';
-export const DISALLOWED_TOOLS = 'Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(//sys/**),Read(//etc/**)';
+// The reviewer reads code through the AI SDK read-only tools confined to the checkout (no shell,
+// no writes, no network): the diff and commit list are handed to it as files inside .pr-review/.
 export const DIFF_FILE = '.pr-review/changes.diff';
 export const SINCE_FILE = '.pr-review/since-last.diff';
 export const LOG_FILE = '.pr-review/commits.txt';

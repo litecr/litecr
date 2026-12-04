@@ -3,15 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { diffLines, parseResult, reviewBody, runTask } from '../core/review.ts';
 import { loadConfig } from '../core/config.ts';
+import { extractModelEnv } from '../core/llm.ts';
 import type { GitHubClient, RunnerConfig, TaskExecutionResult, TaskPayload } from '../core/types.ts';
 import { BOT, makeGitRemote, startFakeGitHub, addComment, replyInThread, type FakeGitHubServer, type GitRemoteFixture } from './fake-github.ts';
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const FAKE_CLAUDE = path.join(here, 'fake-claude.ts');
 
 test('diffLines keeps added and context lines in new-file numbering', () => {
   const diff = [
@@ -23,10 +20,16 @@ test('diffLines keeps added and context lines in new-file numbering', () => {
   assert.equal(v['y.js'], undefined);
 });
 
-test('the reviewer gets a minimal environment', async () => {
-  const { reviewerEnv } = await import('../core/review.ts');
-  const env = reviewerEnv({ PATH: '/bin', RUNNER_TOKEN: 's', NOTIFY_WEBHOOK: 'u', ANTHROPIC_API_KEY: 'k', CLAUDE_CODE_SESSION_ID: 'x', EXTRA: '1' }, ['EXTRA']);
-  assert.deepEqual(Object.keys(env).sort(), ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'EXTRA', 'PATH']);
+test('modelEnv keeps only model credentials and drops runner secrets', () => {
+  const env = extractModelEnv({
+    PATH: '/bin',
+    RUNNER_TOKEN: 's',
+    NOTIFY_WEBHOOK: 'u',
+    ANTHROPIC_API_KEY: 'k',
+    OPENAI_API_KEY: 'o',
+    GITHUB_TOKEN: 'ghs_secret',
+  });
+  assert.deepEqual(env, { ANTHROPIC_API_KEY: 'k', OPENAI_API_KEY: 'o' });
 });
 
 test('parseResult takes structured output, plain JSON or the last fenced block', () => {
@@ -64,7 +67,7 @@ async function setup(t: TestContext, opts: { authors?: string; author?: string; 
   t.after(() => { gh.server.close(); fs.rmSync(git.root, { recursive: true, force: true }); });
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'work-dir'),
-    CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: opts.authors || '', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL,FAKE_THREAD_STATUS',
+    ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: opts.authors || '',
   });
   return { git, gh, config, run: task => runTask(task, { token: 'inst-token', config }) };
 }
@@ -121,9 +124,9 @@ test('a review command reacts 👀 and re-reviews, once; only from writers', asy
 
 test('a failing model is an error, and nothing is posted', async t => {
   const { gh, run } = await setup(t);
-  process.env.FAKE_CLAUDE_FAIL = '1';
-  t.after(() => delete process.env.FAKE_CLAUDE_FAIL);
-  await assert.rejects(run({ repo: 'acme/app', pr: 1, trigger: 'auto' }), /reviewer exited 3/);
+  process.env.FAKE_LLM_FAIL = '1';
+  t.after(() => delete process.env.FAKE_LLM_FAIL);
+  await assert.rejects(run({ repo: 'acme/app', pr: 1, trigger: 'auto' }), /model unavailable/);
   assert.equal(gh.s.reviews['acme/app#1']!.length, 0);
 });
 
@@ -144,10 +147,9 @@ test('a second round sees the earlier findings and the diff since then, and repo
   const log = path.join(git.root, 'prompts.txt');
   process.env.FAKE_PROMPT_LOG = log;
   t.after(() => delete process.env.FAKE_PROMPT_LOG);
-  const cfgEnv = 'FAKE_REVIEW,FAKE_CLAUDE_FAIL,FAKE_PROMPT_LOG';
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'work-dir'),
-    CLAUDE_BIN: FAKE_CLAUDE, REVIEWER_ENV: cfgEnv,
+    ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api,
   });
   const go = () => runTask({ repo: 'acme/app', pr: 1, trigger: 'auto' }, { token: 'inst-token', config });
   await go();
@@ -266,7 +268,7 @@ test('after a force-push the prompt says history was rewritten', async t => {
   t.after(() => delete process.env.FAKE_PROMPT_LOG);
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'work-dir'),
-    CLAUDE_BIN: FAKE_CLAUDE, REVIEWER_ENV: 'FAKE_PROMPT_LOG',
+    ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api,
   });
   const go = () => runTask({ repo: 'acme/app', pr: 1, trigger: 'auto' }, { token: 'inst-token', config });
   await go();
@@ -286,7 +288,7 @@ async function twoRounds(t: TestContext, between: (sh: (...a: string[]) => strin
   t.after(() => delete process.env.FAKE_PROMPT_LOG);
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'work-dir'),
-    CLAUDE_BIN: FAKE_CLAUDE, REVIEWER_ENV: 'FAKE_PROMPT_LOG',
+    ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api,
   });
   const go = () => runTask({ repo: 'acme/app', pr: 1, trigger: 'auto' }, { token: 'inst-token', config });
   await go();
@@ -662,7 +664,7 @@ test('a failing git command never shows the token', async t => {
   const { gh, git } = await setup(t);
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase + '/nope', WORK_DIR: path.join(git.root, 'wd2'),
-    CLAUDE_BIN: FAKE_CLAUDE,
+    ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api,
   });
   const token = 'ghs_supersecret123';
   const err = await runTask({ repo: 'acme/app', pr: 1, trigger: 'auto' }, { token, config }).then(() => null, (e: unknown) => e as Error);

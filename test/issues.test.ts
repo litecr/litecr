@@ -2,15 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { loadLinkedIssues, formatLinkedIssues } from '../core/issues.ts';
 import { loadConfig } from '../core/config.ts';
 import { runTask } from '../core/review.ts';
 import type { GitHubClient } from '../core/types.ts';
 import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.ts';
-
-const FAKE_CLAUDE = fileURLToPath(new URL('./fake-claude.ts', import.meta.url));
 
 test('loadLinkedIssues normalizes, deduplicates, handles partial GraphQL errors, and degrades cleanly on failure', async () => {
   const logs: string[] = [];
@@ -122,8 +119,8 @@ test('runTask injects linked issues into the reviewer prompt and omits the secti
   const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'wd'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEWER_ENV: 'FAKE_REVIEW,FAKE_PROMPT_LOG',
+    WORK_DIR: path.join(git.root, 'wd'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api,
+    REVIEW_AUTHORS: 'alice',
   });
   const promptFile = path.join(git.root, 'prompt.txt');
   process.env.FAKE_PROMPT_LOG = promptFile;

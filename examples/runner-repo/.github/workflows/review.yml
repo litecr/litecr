@@ -2,8 +2,8 @@
 # Use a private runner repository if you review private repos (public Actions logs are visible to everyone).
 # For public-only review workloads, you can pair a public runner repo (`visibility: "public"`) with a
 # private runner repo (`visibility: "private"`) inside a cascade.
-# Repository variables: WORKER_URL, BOT_SLUG, REVIEW_AUTHORS (optional).
-# Repository secrets: RUNNER_TOKEN, ANTHROPIC_API_KEY.
+# Repository variables: WORKER_URL, BOT_SLUG, REVIEW_AUTHORS (optional), REVIEW_MODEL (optional, e.g. anthropic:claude-sonnet-5-5 / openai:gpt-5 / google:gemini-2.5-pro / compatible:...).
+# Repository secrets: RUNNER_TOKEN, plus the API key(s) for the provider(s) you use (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or MODEL_API_KEY + MODEL_BASE_URL).
 name: review
 run-name: ${{ inputs.mode == 'pool' && format('review pool ({0})', inputs.pool_group) || format('review task {0}', inputs.task_id) }}
 on:
@@ -46,6 +46,11 @@ jobs:
       worker_url: ${{ vars.WORKER_URL }}
       bot_slug: ${{ vars.BOT_SLUG }}
       review_authors: ${{ vars.REVIEW_AUTHORS }}
+      review_model: ${{ vars.REVIEW_MODEL }}
     secrets:
       RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+      MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+      MODEL_BASE_URL: ${{ secrets.MODEL_BASE_URL }}

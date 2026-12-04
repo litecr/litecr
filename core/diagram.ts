@@ -48,7 +48,7 @@ export const ARCHIFY_VIEW_TYPES = [
 export type ArchifyViewType = (typeof ARCHIFY_VIEW_TYPES)[number];
 
 // Relative path inside the PR checkout where Archify JSON schemas are staged before the
-// diagram pass so Claude Code's `Read(./**)` sandbox can open any schema without `--add-dir`.
+// diagram pass so the agent's read_file sandbox can open any schema inside the checkout.
 export const ARCHIFY_SCHEMAS_DIR = '.pr-review/archify-schemas';
 
 export function stageArchifySchemas(repoRoot: string): number {

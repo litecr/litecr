@@ -36,7 +36,6 @@ export interface StartSelfHostedOptions {
   maxRuntimeMs?: number;
   jobDeadlineMs?: number;
   drainAckTimeoutMs?: number;
-  isolateClaudeConfig?: boolean;
   config: RunnerConfig;
   notify: NotifyFn;
   log?: LogFn;
@@ -80,7 +79,6 @@ export function startSelfHosted({
   maxRuntimeMs = 0,
   jobDeadlineMs = 0,
   drainAckTimeoutMs = 5000,
-  isolateClaudeConfig = false,
   config,
   notify,
   log = console.log,
@@ -191,7 +189,7 @@ export function startSelfHosted({
           { ...m.task, id: m.id },
           {
             token: m.token,
-            config: { ...config, via, ...(isolateClaudeConfig ? { isolateClaudeConfig: true } : {}) },
+            config: { ...config, via },
             log,
             attempt: `${m.id}.${m.attempt}`,
           },

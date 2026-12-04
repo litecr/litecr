@@ -487,7 +487,8 @@ export function startFakeGitHub({ head, author = 'alice', bare }: { head: string
         c.history.push(String(body?.status || ''));
         return json(res, 200, { id: c.id });
       }
-      // Model APIs for the in-Worker reviewer (through the AI SDK): Anthropic, Gemini and OpenAI-compatible.
+      // Model APIs for both the in-Worker reviewer and the checkout agent (through the AI SDK):
+      // Anthropic, Gemini, OpenAI, and OpenAI-compatible.
       const modelApi = p === '/v1/messages' ? 'anthropic' : /^\/v1beta\/models\/[^/]+:generateContent$/.test(p) ? 'google' : p === '/chat/completions' ? 'compatible' : null;
       if (modelApi && req.method === 'POST' && body) {
         const key = req.headers['x-api-key'] || req.headers['x-goog-api-key'] || String(req.headers.authorization || '').replace(/^Bearer /, '');
@@ -495,7 +496,9 @@ export function startFakeGitHub({ head, author = 'alice', bare }: { head: string
         const textOf = (c: unknown): string => (typeof c === 'string' ? c : Array.isArray(c) ? c.map(x => String(asObj(x).text || '')).join('') : '');
         const prompt = modelApi === 'google'
           ? (Array.isArray(body.contents) ? body.contents : []).map(c => (Array.isArray(asObj(c).parts) ? asObj(c).parts as unknown[] : []).map(x => String(asObj(x).text || '')).join('')).join('')
-          : (Array.isArray(body.messages) ? body.messages : []).map(msg => textOf(asObj(msg).content)).join('\n');
+          : (Array.isArray(body.messages) ? body.messages : [])
+              .filter(msg => asObj(msg).role !== 'system' && asObj(msg).role !== 'developer')
+              .map(msg => textOf(asObj(msg).content)).join('\n');
         s.modelCalls.push({ api: modelApi, prompt, body });
         // like OpenAI's strict structured outputs: every object closed and fully required
         const rf = asObj(asObj(body.response_format).json_schema);
@@ -516,6 +519,233 @@ export function startFakeGitHub({ head, author = 'alice', bare }: { head: string
           walk(rf.schema, 'root');
           if (bad.length) return json(res, 400, { error: { message: 'Invalid schema for response_format: ' + bad.join(', ') } });
         }
+
+        const rawTools = Array.isArray(body.tools) ? body.tools : [];
+        const toolNames = modelApi === 'google'
+          ? rawTools.flatMap(t => Array.isArray(asObj(t).functionDeclarations) ? (asObj(t).functionDeclarations as unknown[]).map(f => String(asObj(f).name || '')) : [])
+          : rawTools.map(t => String(asObj(t).name || asObj(asObj(t).function).name || ''));
+        const isCheckoutAgent = toolNames.includes('read_file');
+
+        const sendFinalAnswer = (answer: Record<string, unknown>): void => {
+          const usage = { input_tokens: 10, output_tokens: 10 };
+          if (modelApi === 'anthropic') {
+            const hasJsonTool = toolNames.includes('json');
+            const content = hasJsonTool
+              ? [{ type: 'tool_use', id: 'toolu_1', name: 'json', input: answer }]
+              : [{ type: 'text', text: JSON.stringify(answer) }];
+            return json(res, 200, { id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content, stop_reason: hasJsonTool ? 'tool_use' : 'end_turn', usage });
+          }
+          if (modelApi === 'google') {
+            const jsonTool = toolNames.find(n => n === 'json' || n.startsWith('json_response'));
+            const parts = jsonTool
+              ? [{ functionCall: { name: jsonTool, args: answer } }]
+              : [{ text: JSON.stringify(answer) }];
+            return json(res, 200, {
+              candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 },
+            });
+          }
+          return json(res, 200, {
+            id: 'c1', object: 'chat.completion', created: 1, model: body.model,
+            choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(answer) }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          });
+        };
+
+        if (isCheckoutAgent) {
+          // Verify read-only checkout toolset: must expose read_file/list_dir/glob_files/grep_files and no bash/write tools.
+          if (!toolNames.includes('list_dir') || !toolNames.includes('glob_files') || !toolNames.includes('grep_files') || toolNames.some(n => /bash|write|edit/i.test(n))) {
+            return json(res, 400, { error: { type: 'invalid_request_error', message: 'bad checkout toolset' } });
+          }
+          if (!prompt.includes('automated code reviewer')) {
+            return json(res, 400, { error: { type: 'invalid_request_error', message: 'bad prompt' } });
+          }
+
+          // Collect tool results from previous step (if any).
+          const toolResults: Array<{ path?: string; content?: string; error?: string }> = [];
+          const parseToolPayload = (raw: unknown): void => {
+            if (typeof raw === 'string') {
+              try { toolResults.push(asObj(JSON.parse(raw)) as { path?: string; content?: string; error?: string }); } catch {}
+            } else if (raw && typeof raw === 'object') {
+              toolResults.push(asObj(raw) as { path?: string; content?: string; error?: string });
+            }
+          };
+          if (modelApi === 'anthropic' && Array.isArray(body.messages)) {
+            for (const msg of body.messages) {
+              const content = asObj(msg).content;
+              if (Array.isArray(content)) {
+                for (const part of content) {
+                  if (asObj(part).type === 'tool_result') parseToolPayload(asObj(part).content);
+                }
+              }
+            }
+          } else if (modelApi === 'compatible' && Array.isArray(body.messages)) {
+            for (const msg of body.messages) {
+              if (asObj(msg).role === 'tool') parseToolPayload(asObj(msg).content);
+            }
+          } else if (modelApi === 'google' && Array.isArray(body.contents)) {
+            for (const c of body.contents) {
+              const parts = Array.isArray(asObj(c).parts) ? asObj(c).parts as unknown[] : [];
+              for (const part of parts) {
+                const fr = asObj(part).functionResponse;
+                if (fr) {
+                  const resp = asObj(asObj(fr).response);
+                  parseToolPayload(resp.content ?? resp.result ?? resp);
+                }
+              }
+            }
+          }
+
+          const modelName = modelApi === 'google'
+            ? (p.match(/^\/v1beta\/models\/([^/:]+)/)?.[1] || '(default)')
+            : String(body.model || '(default)');
+
+          // Step 1: log prompt, check injected failures, and issue real read_file tool call(s) into the checkout.
+          if (toolResults.length === 0) {
+            if (process.env.FAKE_PROMPT_LOG) fs.appendFileSync(process.env.FAKE_PROMPT_LOG, prompt + '\n=====\n');
+            if (process.env.FAKE_LLM_FAIL === '1') {
+              return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'model unavailable' } });
+            }
+            const filesToRead = ['.pr-review/changes.diff'];
+            if (prompt.includes('.pr-review/since-last.diff')) filesToRead.push('.pr-review/since-last.diff');
+            if (prompt.includes('visual architecture diagram')) {
+              if (!prompt.includes('.pr-review/archify-schemas') || prompt.includes('node_modules')) {
+                return json(res, 400, { error: { type: 'invalid_request_error', message: 'diagram prompt must reference relative .pr-review/archify-schemas path' } });
+              }
+              filesToRead.push('.pr-review/archify-schemas/erd.schema.json', '.pr-review/archify-schemas/pr-pack.schema.json');
+            }
+            const usage = { input_tokens: 10, output_tokens: 10 };
+            if (modelApi === 'anthropic') {
+              const content = filesToRead.map((fp, i) => ({ type: 'tool_use', id: `tu_${i + 1}`, name: 'read_file', input: { path: fp } }));
+              return json(res, 200, { id: 'msg_step1', type: 'message', role: 'assistant', model: body.model, content, stop_reason: 'tool_use', usage });
+            }
+            if (modelApi === 'google') {
+              const parts = filesToRead.map(fp => ({ functionCall: { name: 'read_file', args: { path: fp } } }));
+              return json(res, 200, { candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 } });
+            }
+            const tool_calls = filesToRead.map((fp, i) => ({
+              id: `call_${i + 1}`,
+              type: 'function',
+              function: { name: 'read_file', arguments: JSON.stringify({ path: fp }) },
+            }));
+            return json(res, 200, {
+              id: 'c_step1', object: 'chat.completion', created: 1, model: body.model,
+              choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls }, finish_reason: 'tool_calls' }],
+              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+            });
+          }
+
+          // Step 2: validate tool results returned by the real read-only sandbox, then produce structured JSON.
+          const stripLineNumbers = (numbered: string): string => numbered.split('\n').map(l => l.replace(/^\d+ \| /, '')).join('\n');
+          const failedRead = toolResults.find(r => r.error);
+          if (failedRead) {
+            return json(res, 400, { error: { type: 'invalid_request_error', message: `checkout read failed: ${failedRead.error}` } });
+          }
+          const diffRead = toolResults.find(r => r.path === '.pr-review/changes.diff');
+          const diffText = diffRead?.content ? stripLineNumbers(diffRead.content) : '';
+          if (process.env.FAKE_DIFF_LOG && diffText) fs.writeFileSync(process.env.FAKE_DIFF_LOG, diffText);
+          if (!diffText.includes('+++ b/app.js')) {
+            return json(res, 400, { error: { type: 'invalid_request_error', message: 'no diff file content' } });
+          }
+
+          if (prompt.includes('visual architecture diagram')) {
+            if (process.env.FAKE_DIAGRAM_MODEL_LOG) fs.appendFileSync(process.env.FAKE_DIAGRAM_MODEL_LOG, modelName + '\n');
+            if (process.env.FAKE_DIAGRAM_FAIL === '1') {
+              return json(res, 400, { error: { type: 'invalid_request_error', message: 'diagram model unavailable' } });
+            }
+            if (process.env.FAKE_DIAGRAM_REPAIR === '1' && !prompt.includes('Validation diagnostics:')) {
+              return sendFinalAnswer({
+                skip: false,
+                skip_reason: null,
+                title: 'App Architecture',
+                summary: 'Adds app.js exporting b = a + 1.',
+                views: [{
+                  id: 'architecture',
+                  title: 'Architecture',
+                  caption: null,
+                  type: 'architecture',
+                  collapsed: false,
+                  story_only: false,
+                  diagram_json: JSON.stringify({
+                    schema_version: 1,
+                    diagram_type: 'architecture',
+                    meta: { title: 'App Architecture', output: 'architecture.html' },
+                    components: [],
+                  }),
+                }],
+                story_json: null,
+              });
+            }
+            const diagram = (process.env.FAKE_DIAGRAM ? JSON.parse(process.env.FAKE_DIAGRAM) : {
+              skip: false,
+              skip_reason: null,
+              title: 'App Architecture',
+              summary: 'Adds app.js exporting b = a + 1.',
+              views: [{
+                id: 'architecture',
+                title: 'Architecture',
+                caption: 'Shows README and the new app.js module.',
+                type: 'architecture',
+                collapsed: false,
+                story_only: false,
+                diagram_json: JSON.stringify({
+                  schema_version: 1,
+                  diagram_type: 'architecture',
+                  meta: { title: 'App Architecture', output: 'architecture.html' },
+                  layout: { mode: 'auto' },
+                  components: [
+                    { id: 'readme', type: 'external', label: 'README', sublabel: 'README.md', change: 'unchanged' },
+                    { id: 'app_js', type: 'backend', label: 'app.js', sublabel: 'app.js', change: 'added' },
+                  ],
+                  connections: [
+                    { from: 'readme', to: 'app_js', label: 'documents', change: 'added' },
+                  ],
+                }),
+              }],
+              story_json: null,
+            }) as Record<string, unknown>;
+            return sendFinalAnswer(diagram);
+          }
+
+          if (prompt.includes('verifying candidate findings')) {
+            if (process.env.FAKE_VERIFY_MODEL_LOG) fs.appendFileSync(process.env.FAKE_VERIFY_MODEL_LOG, modelName + '\n');
+            if (process.env.FAKE_VERIFY_FAIL === '1') {
+              return json(res, 400, { error: { type: 'invalid_request_error', message: 'verifier unavailable' } });
+            }
+            const ids = [...prompt.matchAll(/^### Candidate #(\d+)$/gm)].map(mm => Number(mm[1]));
+            const verified = (process.env.FAKE_VERIFY ? JSON.parse(process.env.FAKE_VERIFY) : {
+              decisions: ids.map(id => ({ id, verdict: 'keep', drop_suggestion: false, reason: 'confirmed against app.js' })),
+              validation: 'Checked candidate files in checkout. No code was run.',
+            }) as Record<string, unknown>;
+            return sendFinalAnswer(verified);
+          }
+
+          if (prompt.includes('following up one of your review threads')) {
+            if (!/LATEST REPLY by/.test(prompt)) {
+              return json(res, 400, { error: { type: 'invalid_request_error', message: 'no latest reply in the thread prompt' } });
+            }
+            const status = process.env.FAKE_THREAD_STATUS || 'fixed';
+            return sendFinalAnswer({ status, reply: `Checked app.js:2 (${status}).` });
+          }
+
+          const refs = [...prompt.matchAll(/^- Finding #(\d+) /gm)].map(mm => Number(mm[1]));
+          const review = (process.env.FAKE_REVIEW ? JSON.parse(process.env.FAKE_REVIEW) : {
+            summary: 'Adds app.js.',
+            comments: [
+              { path: 'app.js', start_line: null, line: 2, severity: 'blocking', body: '**[P2] off by one**\n\ndetails', suggestion: null, agent_prompt: null },
+              { path: 'other.js', start_line: null, line: 9, severity: 'note', body: 'outside', suggestion: null, agent_prompt: null },
+            ],
+            previous: refs.map(ref => ({ ref, status: 'fixed', note: 'the line changed' })),
+            validation: 'Read app.js and the diff.',
+          }) as Record<string, unknown>;
+          const delayMs = Number(process.env.FAKE_FIRST_PASS_DELAY_MS) || 0;
+          if (delayMs > 0) {
+            setTimeout(() => sendFinalAnswer(review), delayMs);
+            return;
+          }
+          return sendFinalAnswer(review);
+        }
+
         if (!prompt.includes('<diff>')) return json(res, 400, { error: 'bad request' });
         let answer: Record<string, unknown>;
         if (prompt.includes('following up one of your review threads')) {
@@ -530,24 +760,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }: { head: string
             validation: 'Diff only.',
           };
         }
-        const usage = { input_tokens: 10, output_tokens: 10 };
-        if (modelApi === 'anthropic') {
-          const tools = Array.isArray(body.tools) ? body.tools : [];
-          const tool = tools.length ? String(asObj(tools[0]).name || '') : '';
-          const content = tool ? [{ type: 'tool_use', id: 'toolu_1', name: tool, input: answer }] : [{ type: 'text', text: JSON.stringify(answer) }];
-          return json(res, 200, { id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content, stop_reason: tool ? 'tool_use' : 'end_turn', usage });
-        }
-        if (modelApi === 'google') {
-          return json(res, 200, {
-            candidates: [{ content: { role: 'model', parts: [{ text: JSON.stringify(answer) }] }, finishReason: 'STOP' }],
-            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 },
-          });
-        }
-        return json(res, 200, {
-          id: 'c1', object: 'chat.completion', created: 1, model: body.model,
-          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(answer) }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
-        });
+        return sendFinalAnswer(answer);
       }
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/)) && bare) {
         if (!String(req.headers.accept).includes('diff')) {

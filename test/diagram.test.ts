@@ -5,7 +5,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   DIAGRAM_MARKER,
   DIAGRAM_BRANCH_MARKER,
@@ -41,9 +40,6 @@ import { GitHubApp } from '../worker/src/github.ts';
 import { publishDiagram } from '../worker/src/assets.ts';
 import { startSelfHosted, type SelfHostedHandle } from '../runner/self-hosted.ts';
 import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.ts';
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const FAKE_CLAUDE = path.join(here, 'fake-claude.ts');
 
 const SAMPLE_HEAD = 'a'.repeat(40);
 const SAMPLE_HEAD_2 = 'b'.repeat(40);
@@ -520,11 +516,11 @@ test('runTask checkout integration: honors flags, repo override, repair loop, cu
     GITHUB_API: gh.api,
     GITHUB_GIT_BASE: git.gitBase,
     WORK_DIR: path.join(git.root, 'wd'),
-    CLAUDE_BIN: FAKE_CLAUDE,
+    ANTHROPIC_API_KEY: 'test-model-key',
+    ANTHROPIC_BASE_URL: gh.api,
     REVIEW_AUTHORS: 'alice',
     REVIEW_DIAGRAM: 'always',
     REVIEW_DIAGRAM_MODEL: 'claude-diagram-test',
-    REVIEWER_ENV: 'FAKE_DIAGRAM_FAIL,FAKE_DIAGRAM_REPAIR,FAKE_DIAGRAM_MODEL_LOG',
   });
 
   try {
@@ -642,7 +638,8 @@ test('self-hosted runner delivers oversized results via HTTP POST /tasks/:id/res
       GITHUB_API: gh.api,
       GITHUB_GIT_BASE: git.gitBase,
       WORK_DIR: path.join(git.root, 'wd'),
-      CLAUDE_BIN: FAKE_CLAUDE,
+      ANTHROPIC_API_KEY: 'test-model-key',
+      ANTHROPIC_BASE_URL: gh.api,
       REVIEW_AUTHORS: 'alice',
       REVIEW_DIAGRAM: 'always',
     });

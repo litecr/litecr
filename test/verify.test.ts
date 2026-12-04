@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 
 import {
   parseVerifyMode, resolveVerifyMode, selectVerifyCandidates,
@@ -14,8 +13,6 @@ import { runTask } from '../core/review.ts';
 import { loadConfig } from '../core/config.ts';
 import type { ModelComment, ModelReviewOutput } from '../core/types.ts';
 import { BOT, makeGitRemote, startFakeGitHub, addComment } from './fake-github.ts';
-
-const FAKE_CLAUDE = fileURLToPath(new URL('./fake-claude.ts', import.meta.url));
 
 test('parseVerifyMode and resolveVerifyMode handle booleans, strings, and repo-config precedence', () => {
   assert.equal(parseVerifyMode(true), 'all');
@@ -125,12 +122,12 @@ test('runTask runs independent read-only verifier, applies decisions, uses REVIE
     GITHUB_API: gh.api,
     GITHUB_GIT_BASE: git.gitBase,
     WORK_DIR: path.join(git.root, 'work'),
-    CLAUDE_BIN: FAKE_CLAUDE,
+    ANTHROPIC_API_KEY: 'test-model-key',
+    ANTHROPIC_BASE_URL: gh.api,
     REVIEW_AUTHORS: 'alice',
     REVIEW_MODEL: 'claude-main',
     REVIEW_VERIFY: 'all',
     REVIEW_VERIFY_MODEL: 'claude-verifier',
-    REVIEWER_ENV: 'FAKE_REVIEW,FAKE_VERIFY,FAKE_PROMPT_LOG,FAKE_VERIFY_MODEL_LOG',
   });
 
   process.env.FAKE_PROMPT_LOG = promptLog;
@@ -195,8 +192,8 @@ test('runTask posts clean "No issues found" when verifier drops all first-pass f
   t.after(() => { gh.server.close(); fs.rmSync(git.root, { recursive: true, force: true }); });
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'work'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEW_VERIFY: 'all', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_VERIFY',
+    WORK_DIR: path.join(git.root, 'work'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'all',
   });
   process.env.FAKE_REVIEW = JSON.stringify({
     summary: 'Found 1 blocking bug in app.js.',
@@ -226,8 +223,8 @@ test('runTask fails safe to first-pass findings when verifier fails', async t =>
   t.after(() => { gh.server.close(); fs.rmSync(git.root, { recursive: true, force: true }); });
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'work'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEW_VERIFY: 'all', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_VERIFY_FAIL',
+    WORK_DIR: path.join(git.root, 'work'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'all',
   });
   process.env.FAKE_REVIEW = JSON.stringify({
     summary: 'Initial finding.',
@@ -266,8 +263,8 @@ test('repo config verify toggle overrides runner REVIEW_VERIFY from base commit'
   gh.s.files[`${baseSha}:.github/review-bot.yml`] = 'verify: false\n';
   const cfgOn = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'w1'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEW_VERIFY: 'all', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_PROMPT_LOG',
+    WORK_DIR: path.join(git.root, 'w1'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'all',
   });
   await runTask({ id: 1, repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head }, { token: 'inst-token', config: cfgOn });
   assert.equal(fs.readFileSync(promptLog, 'utf8').split('\n=====\n').filter(Boolean).length, 1);
@@ -276,8 +273,8 @@ test('repo config verify toggle overrides runner REVIEW_VERIFY from base commit'
   gh.s.files[`${baseSha}:.github/review-bot.yml`] = 'verify: true\n';
   const cfgOff = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'w2'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEW_VERIFY: 'off', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_PROMPT_LOG',
+    WORK_DIR: path.join(git.root, 'w2'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'off',
   });
   const cmtId = addComment(gh.s, { body: `@${BOT} review` });
   await runTask({ id: 2, repo: 'acme/app', pr: 1, trigger: 'command', commentId: cmtId, headSha: git.head }, { token: 'inst-token', config: cfgOff });
@@ -334,8 +331,8 @@ test('runTask keeps summary when follow-up has open previous finding and skips v
 
   const cfgNoVerify = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'w1'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEW_VERIFY: 'off', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_PROMPT_LOG',
+    WORK_DIR: path.join(git.root, 'w1'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'off',
   });
   process.env.FAKE_REVIEW = JSON.stringify({
     summary: 'Initial bug found.',
@@ -347,8 +344,8 @@ test('runTask keeps summary when follow-up has open previous finding and skips v
 
   const cfgVerify = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'w2'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEW_VERIFY: 'all', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_VERIFY,FAKE_PROMPT_LOG,FAKE_FIRST_PASS_DELAY_MS',
+    WORK_DIR: path.join(git.root, 'w2'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'all',
   });
   process.env.FAKE_REVIEW = JSON.stringify({
     summary: 'The earlier real bug is still present on app.js:2.',
@@ -379,9 +376,8 @@ test('runTask keeps summary when follow-up has open previous finding and skips v
   });
   const cfgTight = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'w3'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
+    WORK_DIR: path.join(git.root, 'w3'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
     REVIEW_VERIFY: 'all', REVIEW_TIMEOUT_MS: '5000', REVIEW_VERIFY_TIMEOUT_MS: '5000',
-    REVIEWER_ENV: 'FAKE_REVIEW,FAKE_VERIFY,FAKE_PROMPT_LOG,FAKE_FIRST_PASS_DELAY_MS',
   });
   const cmt3 = addComment(gh.s, { body: `@${BOT} review` });
   const out3 = await runTask(

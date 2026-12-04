@@ -45,7 +45,7 @@ litecr/                   （公开，MIT）
   cli.ts                  `runner`（self-hosted 常驻）/ `run-task <id>`（Actions 里跑一个任务）
   .github/workflows/review.yml   GitHub Actions provider：可复用 workflow（workflow_call）
   examples/runner-repo/   runner 仓库的 workflow 示例
-  Dockerfile              core + runner + git + claude CLI
+  Dockerfile              core + runner + git（无需外部 CLI）
   test/                   单元测试 + 端到端（wrangler dev + 假 GitHub）
 pr-review-runner/         （你自己的私有仓库）
   .github/workflows/review.yml   on: workflow_dispatch → uses: litecr/litecr/.github/workflows/review.yml@main
@@ -110,11 +110,11 @@ GitHub 本身就是“是否审过”的真相来源（review 的 `commit_id`、
 
 1. 用任务附带的 installation token 取 PR；已关闭、draft、作者不在名单、该 head 已有 bot review（自动任务）→ `skipped`。命令任务：命令之后 bot 已发过 review → `skipped`；否则校验评论者权限、点 👀。
 2. 浅 clone PR head 和 base，算 merge-base，取 diff。
-3. 调 LLM：默认 `claude -p`，结构化输出（`--json-schema`），只允许读 checkout 内的文件（Read/Grep/Glob），不给任何 Bash（git 的 `--output` 之类参数也能写文件），diff 和提交列表以文件形式放进 checkout；不能改文件、不能联网，环境变量只留最小集合。提示词与现在相同（读仓库的 AGENTS.md / CLAUDE.md 等规则，只报经过验证的 P1/P2/P3 真问题）。仓库里可放 `.github/review-bot.md` 追加审查规则。
+3. 调 LLM：Worker 与 checkout runner 共用基于 Vercel AI SDK 的 `core/llm.ts`（统一 `<provider>:<model>` 语法：`anthropic:` / `openai:` / `google:` / `compatible:`，无前缀默认 `anthropic:`）。checkout 路径使用内置纯 Node 只读 agent（`core/agent.ts`），仅暴露 4 个 worktree 沙箱工具（`read_file`、`list_dir`、`glob_files`、`grep_files`，`realpath` 校验路径不越界且屏蔽 `.git`），通过 `Output.object` 输出结构化 JSON；不暴露任何 Bash 或写工具，diff 和提交列表以文件形式放进 `.pr-review/`。提示词与之前相同（读仓库的 AGENTS.md / CLAUDE.md 等规则，只报经过验证的 P1/P2/P3 真问题）。仓库里可放 `.github/review-bot.md` 追加审查规则。
 4. inline comment 只落在 diff 内的行；落不上的写进正文的 “Findings outside the diff”；422 时退化为全部写正文。
 5. 回报 `done`（带 review id）或 `failed`（带原因）。
 
-模型配置：`ANTHROPIC_API_KEY` 或 `ANTHROPIC_BASE_URL`（兼容网关；devbox1 上接 station 的本地模型代理，免费）、`REVIEW_MODEL`。以后可加 Gemini 等其他后端。
+模型配置：部署级环境变量 `REVIEW_MODEL`（默认 `anthropic:claude-sonnet-5-5`）、`REVIEW_VERIFY_MODEL`、`REVIEW_DIAGRAM_MODEL`、`REVIEW_MAX_STEPS`、`REVIEW_MAX_TOKENS`，按所用 provider 配置对应 API Key / Base URL（`ANTHROPIC_API_KEY` + `ANTHROPIC_BASE_URL`、`OPENAI_API_KEY` + `OPENAI_BASE_URL`、`GOOGLE_GENERATIVE_AI_API_KEY` + `GOOGLE_BASE_URL`、`MODEL_API_KEY` + `MODEL_BASE_URL`）。devbox1 上走 station 的本地模型代理 `http://localhost:5120`。
 
 build / test：默认关闭（需要执行 PR 代码，安全与耗时都另说），作为以后的可选项。
 
