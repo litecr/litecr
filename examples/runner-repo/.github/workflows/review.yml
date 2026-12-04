@@ -2,8 +2,8 @@
 # Use a private runner repository if you review private repos (public Actions logs are visible to everyone).
 # For public-only review workloads, you can pair a public runner repo (`visibility: "public"`) with a
 # private runner repo (`visibility: "private"`) inside a cascade.
-# Repository variables: WORKER_URL, BOT_SLUG, REVIEW_AUTHORS (optional), REVIEW_MODEL (optional, e.g. anthropic:claude-sonnet-5-5 / openai:gpt-5 / google:gemini-2.5-pro / compatible:...).
-# Repository secrets: RUNNER_TOKEN, plus the API key(s) for the provider(s) you use (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or MODEL_API_KEY + MODEL_BASE_URL).
+# Repository variables: WORKER_URL, BOT_SLUG, and optionally REVIEW_AUTHORS, REVIEW_MODEL (e.g. anthropic:claude-sonnet-5-5 / openai:gpt-5 / google:gemini-2.5-pro / compatible:...), REVIEW_VERIFY, REVIEW_VERIFY_MODEL, REVIEW_DIAGRAM, REVIEW_DIAGRAM_MODEL, REVIEW_MAX_STEPS.
+# Repository secrets: RUNNER_TOKEN, plus the API key(s) and any custom *_BASE_URL for the provider(s) you use (ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL, OPENAI_API_KEY / OPENAI_BASE_URL, GOOGLE_GENERATIVE_AI_API_KEY / GOOGLE_BASE_URL, or MODEL_API_KEY / MODEL_BASE_URL).
 name: review
 run-name: ${{ inputs.mode == 'pool' && format('review pool ({0})', inputs.pool_group) || format('review task {0}', inputs.task_id) }}
 on:
@@ -47,10 +47,18 @@ jobs:
       bot_slug: ${{ vars.BOT_SLUG }}
       review_authors: ${{ vars.REVIEW_AUTHORS }}
       review_model: ${{ vars.REVIEW_MODEL }}
+      review_verify: ${{ vars.REVIEW_VERIFY }}
+      review_verify_model: ${{ vars.REVIEW_VERIFY_MODEL }}
+      review_diagram: ${{ vars.REVIEW_DIAGRAM }}
+      review_diagram_model: ${{ vars.REVIEW_DIAGRAM_MODEL }}
+      review_max_steps: ${{ vars.REVIEW_MAX_STEPS }}
     secrets:
       RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
       GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+      GOOGLE_BASE_URL: ${{ secrets.GOOGLE_BASE_URL }}
       MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
       MODEL_BASE_URL: ${{ secrets.MODEL_BASE_URL }}

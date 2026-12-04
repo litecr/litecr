@@ -167,7 +167,7 @@ or, with Node 22.18+ and git 2.31+ installed: `node cli.ts runner` with the same
 | Variable | Meaning |
 |---|---|
 | `WORKER_URL`, `RUNNER_TOKEN`, `BOT_SLUG` | required |
-| `REVIEW_MODEL` | `<provider>:<model>` via the Vercel AI SDK (`anthropic:…`, `openai:…`, `google:…`, `compatible:…`; unprefixed defaults to `anthropic:`; default `anthropic:claude-sonnet-5-5`) |
+| `REVIEW_MODEL` | `<provider>:<model>` via the Vercel AI SDK (`anthropic:…`, `openai:…`, `google:…`, `compatible:…`; unprefixed defaults to `anthropic:`; default `anthropic:claude-sonnet-5-5`). Full API model ID required: legacy Claude Code aliases like `sonnet`/`opus`/`haiku` or `[1m]` suffixes are rejected at startup |
 | model keys | match the provider(s) used: `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), or `MODEL_API_KEY` + `MODEL_BASE_URL` for `compatible:…` |
 | `REVIEW_MAX_STEPS` | max read-only agent tool steps per pass (default `40`) |
 | `REVIEW_MAX_TOKENS` | max output tokens per model call (default `16384`) |
@@ -186,9 +186,10 @@ or, with Node 22.18+ and git 2.31+ installed: `node cli.ts runner` with the same
 
 Create a runner repository, copy [examples/runner-repo/.github/workflows/review.yml](examples/runner-repo/.github/workflows/review.yml)
 into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and optionally `REVIEW_AUTHORS`, `REVIEW_MODEL`,
-`REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, plus any custom `*_BASE_URL`)
-and the secrets `RUNNER_TOKEN` plus the API key(s) matching your chosen model provider (`ANTHROPIC_API_KEY`,
-`OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, or `MODEL_API_KEY`).
+`REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS`)
+and the repository secrets `RUNNER_TOKEN` plus the API key(s) and any custom `*_BASE_URL` matching your chosen
+model provider (`ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL`, `OPENAI_API_KEY` / `OPENAI_BASE_URL`,
+`GOOGLE_GENERATIVE_AI_API_KEY` / `GOOGLE_BASE_URL`, or `MODEL_API_KEY` / `MODEL_BASE_URL`).
 
 - **Warm pool (`pool: true` or `{ idleTimeoutSec, maxRuntimeSec, minIdle }`)**: instead of booting a fresh VM
   per review, the Worker dispatches the same workflow in `mode=pool`. The Actions VM connects back to the

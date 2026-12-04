@@ -4,12 +4,14 @@
 // the structured JSON object for the requested schema.
 import fs from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { generateText, tool, jsonSchema, Output, stepCountIs, type ModelMessage } from 'ai';
 import { languageModel, type LanguageModelInstance, type ModelEnv } from './llm.ts';
 import { matchGlob } from './repo-config.ts';
 
-export const DEFAULT_MAX_STEPS = 30;
-export const DEFAULT_MAX_TOKENS = 16000;
+export const DEFAULT_MAX_STEPS = 40;
+export const DEFAULT_MAX_TOKENS = 16384;
+export const DEFAULT_REGEX_TIMEOUT_MS = 5_000;
 
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_GREP_FILE_BYTES = 1024 * 1024;
@@ -186,8 +188,127 @@ export interface GrepFilesInput {
   max_matches?: number;
 }
 
-export function createCheckoutTools(cwd: string, signal?: AbortSignal) {
+export interface CheckoutToolsOptions {
+  regexTimeoutMs?: number;
+  deadlineMs?: number;
+}
+
+const REGEX_WORKER_SCRIPT = `
+'use strict';
+const fs = require('node:fs');
+const { parentPort, workerData } = require('node:worker_threads');
+const { files, query, flags, maxMatches, maxScanBytes, maxLineChars, maxPreviewChars, binaryCheckBytes } = workerData;
+const regex = new RegExp(query, flags);
+const matches = [];
+let scannedBytes = 0;
+let truncated = false;
+for (const file of files) {
+  if (scannedBytes + file.size > maxScanBytes) {
+    truncated = true;
+    break;
+  }
+  let buf;
+  try {
+    buf = fs.readFileSync(file.real);
+  } catch {
+    continue;
+  }
+  scannedBytes += buf.length;
+  const limit = Math.min(buf.length, binaryCheckBytes);
+  let binary = false;
+  for (let i = 0; i < limit; i++) {
+    if (buf[i] === 0) {
+      binary = true;
+      break;
+    }
+  }
+  if (binary) continue;
+  const lines = buf.toString('utf8').split(/\\r?\\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const scanLine = rawLine.length > maxLineChars ? rawLine.slice(0, maxLineChars) : rawLine;
+    if (regex.test(scanLine)) {
+      matches.push({
+        path: file.rel,
+        line: i + 1,
+        text: rawLine.length > maxPreviewChars ? rawLine.slice(0, maxPreviewChars) + '\\u2026' : rawLine,
+      });
+      if (matches.length >= maxMatches) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+  if (matches.length >= maxMatches) break;
+}
+parentPort.postMessage({ matches, truncated });
+`;
+
+function runRegexInWorker({
+  files,
+  query,
+  flags,
+  maxMatches,
+  walkTruncated,
+  timeoutMs,
+  signal,
+}: {
+  files: Array<{ rel: string; real: string; size: number }>;
+  query: string;
+  flags: string;
+  maxMatches: number;
+  walkTruncated: boolean;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<Record<string, unknown>> {
+  return new Promise(resolve => {
+    if (signal?.aborted) {
+      resolve({ error: 'aborted' });
+      return;
+    }
+    let settled = false;
+    const worker = new Worker(REGEX_WORKER_SCRIPT, {
+      eval: true,
+      execArgv: [],
+      workerData: {
+        files,
+        query,
+        flags,
+        maxMatches,
+        maxScanBytes: MAX_GREP_SCAN_BYTES,
+        maxLineChars: 4000,
+        maxPreviewChars: MAX_LINE_PREVIEW_CHARS,
+        binaryCheckBytes: BINARY_CHECK_BYTES,
+      },
+    });
+    const finish = (result: Record<string, unknown>): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      void worker.terminate();
+      resolve(result);
+    };
+    const onAbort = (): void => finish({ error: 'aborted' });
+    const timer = setTimeout(() => finish({ error: 'regex search timed out' }), Math.max(50, timeoutMs));
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    worker.on('message', (msg: { matches?: unknown[]; truncated?: boolean }) => {
+      finish({ matches: msg.matches ?? [], truncated: Boolean(msg.truncated || walkTruncated) });
+    });
+    worker.on('error', err => {
+      finish({ error: `regex search failed: ${err.message}` });
+    });
+    worker.on('exit', code => {
+      if (!settled) finish({ error: `regex search exited unexpectedly (code ${code})` });
+    });
+  });
+}
+
+export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: CheckoutToolsOptions = {}) {
   const rootReal = fs.realpathSync(cwd);
+  const regexTimeoutMs = options.regexTimeoutMs ?? DEFAULT_REGEX_TIMEOUT_MS;
+  const deadlineMs = options.deadlineMs;
 
   const readFile = (input: ReadFileInput): Record<string, unknown> => {
     if (signal?.aborted) return { error: 'aborted' };
@@ -316,7 +437,7 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal) {
     return { pattern, files, truncated: capped || walkTruncated };
   };
 
-  const grepFiles = (input: GrepFilesInput): Record<string, unknown> => {
+  const grepFiles = async (input: GrepFilesInput): Promise<Record<string, unknown>> => {
     if (signal?.aborted) return { error: 'aborted' };
     const query = String(input.query || '');
     if (!query) return { error: 'query is required' };
@@ -324,12 +445,12 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal) {
     const caseSensitive = Boolean(input.case_sensitive);
     const maxMatches = clampInt(input.max_matches, 50, 1, 200);
     const globFilter = input.glob ? String(input.glob).trim() : '';
+    const flags = caseSensitive ? '' : 'i';
 
-    let regex: RegExp | null = null;
     if (isRegex) {
       if (query.length > MAX_REGEX_LENGTH) return { error: `regex too long (max ${MAX_REGEX_LENGTH} chars)` };
       try {
-        regex = new RegExp(query, caseSensitive ? '' : 'i');
+        new RegExp(query, flags);
       } catch (e) {
         return { error: `invalid regex: ${e instanceof Error ? e.message : String(e)}` };
       }
@@ -343,6 +464,53 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal) {
       stat = fs.statSync(resolved.real);
     } catch {
       return { error: `path not found: ${input.path || '.'}` };
+    }
+
+    if (isRegex) {
+      const files: Array<{ rel: string; real: string; size: number }> = [];
+      let walkTruncated = false;
+      const collectFile = (relPosix: string, realPath: string): boolean => {
+        if (signal?.aborted) return false;
+        if (globFilter && !matchGlob(globFilter, relPosix)) return true;
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(realPath);
+        } catch {
+          return true;
+        }
+        if (!st.isFile() || st.size > MAX_GREP_FILE_BYTES) return true;
+        files.push({ rel: relPosix, real: realPath, size: st.size });
+        return true;
+      };
+      if (stat.isFile()) {
+        collectFile(resolved.rel, resolved.real);
+      } else if (stat.isDirectory()) {
+        const includePrReview = resolved.rel === '.pr-review'
+          || resolved.rel.startsWith('.pr-review/')
+          || globFilter.startsWith('.pr-review');
+        const walk = walkCheckoutFiles({
+          rootReal,
+          startReal: resolved.real,
+          includePrReview,
+          signal,
+          onFile: collectFile,
+        });
+        if (walk.truncated) walkTruncated = true;
+      } else {
+        return { error: `unsupported path type: ${resolved.rel}` };
+      }
+      if (signal?.aborted) return { error: 'aborted' };
+      if (!files.length) return { matches: [], truncated: walkTruncated };
+      const remaining = deadlineMs !== undefined ? Math.max(50, deadlineMs - Date.now()) : regexTimeoutMs;
+      return runRegexInWorker({
+        files,
+        query,
+        flags,
+        maxMatches,
+        walkTruncated,
+        timeoutMs: Math.min(regexTimeoutMs, remaining),
+        signal,
+      });
     }
 
     const matches: Array<{ path: string; line: number; text: string }> = [];
@@ -376,9 +544,7 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal) {
       for (let i = 0; i < lines.length; i++) {
         const rawLine = lines[i]!;
         const scanLine = rawLine.length > 4000 ? rawLine.slice(0, 4000) : rawLine;
-        const matched = regex
-          ? regex.test(scanLine)
-          : (caseSensitive ? scanLine.includes(needle) : scanLine.toLowerCase().includes(needle));
+        const matched = caseSensitive ? scanLine.includes(needle) : scanLine.toLowerCase().includes(needle);
         if (matched) {
           matches.push({
             path: relPosix,
@@ -515,8 +681,9 @@ export async function runAgent<T = unknown>({
     controller.abort(new Error('reviewer timed out'));
   }, timeoutMs);
 
+  const deadlineMs = Date.now() + timeoutMs;
   const outputSpec = Output.object({ schema: jsonSchema<T>(schema as Parameters<typeof jsonSchema>[0]) });
-  const tools = createCheckoutTools(cwd, controller.signal);
+  const tools = createCheckoutTools(cwd, controller.signal, { deadlineMs });
 
   try {
     const res = await generateText({

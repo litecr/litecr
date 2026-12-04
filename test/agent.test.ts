@@ -111,6 +111,21 @@ test('checkout tools read, list, glob and grep safely inside the worktree', asyn
   assert.match(String(badRegex.error), /invalid regex/);
 });
 
+test('grep_files isolates regex matching in a worker and times out catastrophic backtracking', async t => {
+  const fx = makeFixtureRepo();
+  t.after(fx.cleanup);
+  fs.writeFileSync(path.join(fx.root, 'src', 'evil.txt'), `${'a'.repeat(40)}!\n`);
+  const tools = createCheckoutTools(fx.root, undefined, { regexTimeoutMs: 300 });
+  const execCtx = { toolCallId: 't-redos', messages: [], context: {} } as Parameters<NonNullable<typeof tools.grep_files.execute>>[1];
+
+  const started = Date.now();
+  const res = await tools.grep_files.execute!({ query: '^(a+)+$', is_regex: true, path: 'src/evil.txt' }, execCtx) as Record<string, unknown>;
+  const elapsed = Date.now() - started;
+
+  assert.match(String(res.error), /timed out/);
+  assert.ok(elapsed < 4000, `expected timeout in <4s, took ${elapsed}ms`);
+});
+
 test('runAgent fails fast when credentials for the configured provider are missing', async t => {
   const fx = makeFixtureRepo();
   t.after(fx.cleanup);

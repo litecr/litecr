@@ -61,11 +61,21 @@ export function parseModel(spec: unknown): ParsedModelSpec {
     : { provider: 'anthropic', id: s };
 }
 
+const LEGACY_CLAUDE_CODE_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'default', 'best', 'opusplan']);
+
+function isLegacyClaudeCodeAlias(id: string): boolean {
+  const lower = id.toLowerCase();
+  return LEGACY_CLAUDE_CODE_ALIASES.has(lower) || /\[[^\]]+\]$/.test(lower);
+}
+
 /** The env keys a model needs; returns null when required credentials are missing. */
 export function modelKeys(spec: unknown, env: ModelEnv): Record<string, never> | null {
   const { provider, id } = parseModel(spec);
   if (!id) return null;
-  if (provider === 'anthropic') return env.ANTHROPIC_API_KEY ? {} : null;
+  if (provider === 'anthropic') {
+    if (isLegacyClaudeCodeAlias(id)) return null;
+    return env.ANTHROPIC_API_KEY ? {} : null;
+  }
   if (provider === 'google') return env.GOOGLE_GENERATIVE_AI_API_KEY ? {} : null;
   if (provider === 'openai') return env.OPENAI_API_KEY ? {} : null;
   if (provider === 'compatible') return env.MODEL_API_KEY && env.MODEL_BASE_URL ? {} : null;
@@ -77,6 +87,9 @@ export function missingModelKeyMessage(spec: unknown, env: ModelEnv): string | n
   if (!id) return `invalid model "${String(spec || '')}" (expected "<provider>:<model id>" or "<anthropic model id>")`;
   switch (provider) {
     case 'anthropic':
+      if (isLegacyClaudeCodeAlias(id)) {
+        return `legacy Claude Code alias "${id}" is not a valid API model id; specify a full model id such as "${DEFAULT_REVIEW_MODEL}" (or "openai:...", "google:...", "compatible:...")`;
+      }
       return env.ANTHROPIC_API_KEY ? null : `ANTHROPIC_API_KEY is required for model "${provider}:${id}"`;
     case 'google':
       return env.GOOGLE_GENERATIVE_AI_API_KEY ? null : `GOOGLE_GENERATIVE_AI_API_KEY is required for model "${provider}:${id}"`;

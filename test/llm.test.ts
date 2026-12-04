@@ -23,6 +23,10 @@ test('parseModel, modelKeys, extractModelEnv and missingModelKeyMessage', () => 
   assert.match(missingModelKeyMessage('compatible:qwen', {}) || '', /MODEL_API_KEY and MODEL_BASE_URL/);
   assert.match(missingModelKeyMessage('mystery:x', {}) || '', /unknown model provider/);
   assert.equal(missingModelKeyMessage('openai:gpt-5', { OPENAI_API_KEY: 'k' }), null);
+  for (const legacy of ['sonnet', 'opus', 'haiku', 'anthropic:sonnet', 'sonnet[1m]', 'claude-opus-5-5[1m]']) {
+    assert.equal(modelKeys(legacy, { ANTHROPIC_API_KEY: 'k' }), null, `${legacy} rejected by modelKeys`);
+    assert.match(missingModelKeyMessage(legacy, { ANTHROPIC_API_KEY: 'k' }) || '', /legacy Claude Code alias/);
+  }
 });
 
 const cases: ReadonlyArray<readonly [string, string, (api: string) => WorkerEnvVars]> = [
