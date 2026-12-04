@@ -80,7 +80,7 @@ function stopWorker(): void {
 
 const config = loadConfig({
   BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd'),
-  CLAUDE_BIN: path.join(here, 'fake-claude.ts'), REVIEW_AUTHORS: 'alice', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL,FAKE_THREAD_STATUS',
+  ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
 });
 const notes: string[] = [];
 let runner: SelfHostedHandle | null = null;
@@ -119,7 +119,7 @@ function runTaskCli(id: string | number): Promise<{ code: number | null; out: st
       env: {
         ...process.env, WORKER_URL: BASE, RUNNER_TOKEN,
         BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd-actions'),
-        CLAUDE_BIN: path.join(here, 'fake-claude.ts'), REVIEW_AUTHORS: 'alice', REVIEWER_ENV: 'FAKE_REVIEW,FAKE_CLAUDE_FAIL,FAKE_THREAD_STATUS',
+        ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -245,7 +245,7 @@ try {
   assert.equal(run1.code, 0, run1.out);
   assert.equal(reviews().at(-1)!.commit_id, head2);
   assert.ok(reviews().at(-1)!.body.includes('**Previous findings**\n- ✅ fixed · #1 `app.js:2`'), 'Actions run continues from the earlier round');
-  assert.match(reviews().at(-1)!.body, /· github-actions\. Comment/);
+  assert.match(reviews().at(-1)!.body, /· github-actions · anthropic:claude-sonnet-5-5\. Comment/);
   const st = await status();
   assert.equal(st.recent.find(t => String(t.id) === dInputs.task_id)?.state, 'done');
   assert.equal((await runTaskCli(dInputs.task_id)).code, 1);
@@ -274,10 +274,10 @@ try {
   const head3 = newHead(3);
   runner = startSelfHosted({ workerUrl: BASE, runnerToken: RUNNER_TOKEN, capacity: 1, name: 'e2e', config, notify: t => { notes.push(t); }, log: () => {} });
   await until('runner back', async () => (await status()).runners.length === 1);
-  process.env.FAKE_CLAUDE_FAIL = '1';
+  process.env.FAKE_LLM_FAIL = '1';
   await hook('pull_request', prEvent());
   const d3 = await until('retry dispatched to Actions after the runner failed', () => gh.s.dispatches[3], 90000);
-  delete process.env.FAKE_CLAUDE_FAIL;
+  delete process.env.FAKE_LLM_FAIL;
   assert.ok(notes.some(n => /failed/.test(n)), 'runner failure notified');
   assert.equal((await runTaskCli((d3.inputs as { task_id: string }).task_id)).code, 0);
   assert.equal(reviews().at(-1)!.commit_id, head3);
@@ -294,6 +294,7 @@ try {
     `PROVIDER='{"type":"worker","model":"google:gemini-2.5-flash"}'`,
   ]);
   const head4 = newHead(4);
+  const workerCallsBefore = gh.s.modelCalls.length;
   await hook('pull_request', prEvent());
   await until('in-Worker review', () => reviews().at(-1)!.commit_id === head4);
   const w = reviews().at(-1)!;
@@ -302,11 +303,12 @@ try {
   assert.equal(w.event, 'REQUEST_CHANGES');
   { const c = await until('strict check', () => (gh.s.checks || []).find(x => x.head_sha === head4 && x.status === 'completed')); assert.equal(c.conclusion, 'failure'); }
   assert.match(w.body, /· worker · google:gemini-2\.5-flash\./);
-  assert.equal(gh.s.modelCalls.at(-1)!.api, 'google');
-  assert.match(gh.s.modelCalls[0]!.prompt, /<since-last-review>/);
+  const workerCalls = gh.s.modelCalls.slice(workerCallsBefore);
+  assert.equal(workerCalls.length, 1);
+  assert.equal(workerCalls[0]!.api, 'google');
+  assert.match(workerCalls[0]!.prompt, /<since-last-review>/);
   assert.deepEqual(w.comments.map(c => [c.path, c.line]), [['app.js', 1]]);
-  assert.equal(gh.s.modelCalls.length, 1);
-  assert.match(gh.s.modelCalls[0]!.prompt, /const a = 4;/);
+  assert.match(workerCalls[0]!.prompt, /const a = 4;/);
   await until('task done', async () => (await status()).recent.find(t => t.head_sha === head4)?.state === 'done');
   log('ok  in-Worker (diff-only) review after a PROVIDER change');
 
@@ -410,8 +412,8 @@ try {
     await startWorker([`PROVIDER='{"type":"self-hosted"}'`, 'DIAGRAMS=on', 'DIAGRAM_BRANCH=pr-review-bot-assets']);
     const diagConfig = loadConfig({
       BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd-diag'),
-      CLAUDE_BIN: path.join(here, 'fake-claude.ts'), REVIEW_AUTHORS: 'alice',
-      REVIEW_DIAGRAM: 'always', REVIEWER_ENV: 'FAKE_DIAGRAM',
+      ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
+      REVIEW_DIAGRAM: 'always',
     });
     runner = startSelfHosted({ workerUrl: BASE, runnerToken: RUNNER_TOKEN, capacity: 1, name: 'e2e-diag', config: diagConfig, notify: t => { notes.push(t); }, log: () => {} });
     await until('diagram runner connected', async () => (await status()).runners.length === 1);
@@ -512,13 +514,12 @@ try {
       bootId: pubInputs.boot_id,
       via: 'github-actions',
       idleTimeoutMs: 2500,
-      isolateClaudeConfig: true,
       config,
       notify: () => {},
       log: () => {},
     });
     await until('head9 reviewed by warm pool', () => reviews().at(-1)!.commit_id === head9);
-    assert.match(reviews().at(-1)!.body, /· github-actions\. Comment/);
+    assert.match(reviews().at(-1)!.body, /· github-actions · anthropic:claude-sonnet-5-5\. Comment/);
     await until('head9 done & boot cleared', async () => {
       const st = await status();
       return st.recent.find(t => t.head_sha === head9)?.state === 'done' && (st.booting || []).length === 0;
@@ -539,7 +540,6 @@ try {
       group: pubInputs.pool_group,
       via: 'github-actions',
       idleTimeoutMs: 1200,
-      isolateClaudeConfig: true,
       config,
       notify: () => {},
       log: () => {},
@@ -573,7 +573,6 @@ try {
       bootId: privInputs.boot_id,
       via: 'github-actions',
       idleTimeoutMs: 500,
-      isolateClaudeConfig: true,
       config,
       notify: () => {},
       log: () => {},

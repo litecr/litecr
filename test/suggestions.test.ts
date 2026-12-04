@@ -2,14 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { diffHunks, formatSuggestion, anchor, postReview } from '../core/task.ts';
 import { runTask } from '../core/review.ts';
 import { loadConfig } from '../core/config.ts';
 import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.ts';
-
-const FAKE_CLAUDE = fileURLToPath(new URL('./fake-claude.ts', import.meta.url));
 
 const TWO_HUNK_DIFF = [
   'diff --git a/app.js b/app.js',
@@ -176,8 +173,8 @@ test('runTask posts committable single-line and multi-line suggestion blocks end
   t.after(() => { gh.server.close(); fs.rmSync(git.root, { recursive: true, force: true }); });
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'wd'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEWER_ENV: 'FAKE_REVIEW',
+    WORK_DIR: path.join(git.root, 'wd'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api,
+    REVIEW_AUTHORS: 'alice',
   });
   process.env.FAKE_REVIEW = JSON.stringify({
     summary: 'Found one multi-line fix.',

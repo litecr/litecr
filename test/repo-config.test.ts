@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import {
   parseRepoConfig, loadRepoConfig, matchGlob, pathAllowed, filterDiff,
   autoReviewSkipReason, matchPathInstructions, formatPathInstructions,
@@ -21,8 +20,6 @@ interface HttpError extends Error {
 }
 
 const BOT_LOGIN = `${BOT}[bot]`;
-const here = path.dirname(fileURLToPath(import.meta.url));
-const FAKE_CLAUDE = path.join(here, 'fake-claude.ts');
 
 test('parseRepoConfig handles empty, valid, normalized, and invalid YAML', () => {
   for (const blank of ['', '   \n# comment only\n']) {
@@ -261,8 +258,8 @@ async function withEnv(fn: (env: { git: GitRemoteFixture; gh: FakeGitHubServer; 
   const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
   const config = loadConfig({
     BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase,
-    WORK_DIR: path.join(git.root, 'wd'), CLAUDE_BIN: FAKE_CLAUDE, REVIEW_AUTHORS: 'alice',
-    REVIEWER_ENV: 'FAKE_REVIEW,FAKE_PROMPT_LOG,FAKE_DIFF_LOG',
+    WORK_DIR: path.join(git.root, 'wd'), ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api,
+    REVIEW_AUTHORS: 'alice',
   });
   try { await fn({ git, gh, config }); } finally { gh.server.close(); }
 }

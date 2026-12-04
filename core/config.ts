@@ -1,5 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
+import { DEFAULT_MAX_STEPS, DEFAULT_MAX_TOKENS } from './agent.ts';
+import { DEFAULT_REVIEW_MODEL, extractModelEnv } from './llm.ts';
 import { parseVerifyMode } from './verify.ts';
 import { parseDiagramMode } from './diagram-shared.ts';
 import type { RunnerConfig } from './types.ts';
@@ -13,6 +15,8 @@ export function loadConfig(env: NodeJS.ProcessEnv | Record<string, string | unde
   const timeoutMs = Number(env.REVIEW_TIMEOUT_MS || 40 * 60 * 1000);
   const rawVerifyTimeout = Number(env.REVIEW_VERIFY_TIMEOUT_MS);
   const rawDiagramTimeout = Number(env.REVIEW_DIAGRAM_TIMEOUT_MS);
+  const rawMaxSteps = Number(env.REVIEW_MAX_STEPS);
+  const rawMaxTokens = Number(env.REVIEW_MAX_TOKENS);
   return {
     bot,
     botLogin: `${bot}[bot]`,
@@ -22,8 +26,10 @@ export function loadConfig(env: NodeJS.ProcessEnv | Record<string, string | unde
     api: env.GITHUB_API || 'https://api.github.com',
     gitBase: env.GITHUB_GIT_BASE || 'https://github.com',
     workDir: env.WORK_DIR || path.join(os.tmpdir(), 'pr-review-bot'),
-    claudeBin: env.CLAUDE_BIN || 'claude',
-    model: env.REVIEW_MODEL || '',
+    model: env.REVIEW_MODEL || DEFAULT_REVIEW_MODEL,
+    modelEnv: extractModelEnv(env),
+    maxSteps: Number.isFinite(rawMaxSteps) && rawMaxSteps > 0 ? Math.floor(rawMaxSteps) : DEFAULT_MAX_STEPS,
+    maxTokens: Number.isFinite(rawMaxTokens) && rawMaxTokens > 0 ? Math.floor(rawMaxTokens) : DEFAULT_MAX_TOKENS,
     timeoutMs,
     // Optional independent read-only verification pass ('off' | 'blocking' | 'all').
     verify: parseVerifyMode(env.REVIEW_VERIFY) || 'off',
@@ -33,8 +39,6 @@ export function loadConfig(env: NodeJS.ProcessEnv | Record<string, string | unde
     diagram: parseDiagramMode(env.REVIEW_DIAGRAM) || 'off',
     diagramModel: env.REVIEW_DIAGRAM_MODEL || '',
     diagramTimeoutMs: Number.isFinite(rawDiagramTimeout) && rawDiagramTimeout > 0 ? rawDiagramTimeout : Math.min(timeoutMs, 5 * 60 * 1000),
-    // Extra environment variables the reviewer process may see (it gets a minimal environment).
-    reviewerEnv: list(env.REVIEWER_ENV),
     maxDiffBytes: Number(env.REVIEW_MAX_DIFF_BYTES || 2 * 1024 * 1024),
   };
 }

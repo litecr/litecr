@@ -55,8 +55,10 @@ What it does:
 - loses nothing: deliveries are stored before they are handled, unfinished tasks are retried, and a
   reconciliation every 15 minutes reviews any head or command that slipped through.
 
-The reviewer is [Claude Code](https://docs.claude.com/en/docs/claude-code) in non-interactive mode, run in a
-checkout of the PR with read-only tools: it reads code and git history, and it never changes or runs it.
+The reviewer is powered by the [Vercel AI SDK](https://ai-sdk.dev) across all providers (Worker,
+self-hosted runner, and GitHub Actions), with no external CLI dependency. Checkout runners run a
+built-in read-only tool loop (`read_file`, `list_dir`, `glob_files`, `grep_files`) confined to the PR
+worktree: it inspects code and git diffs without modifying files or executing shell commands.
 Repositories can add rules in `AGENTS.md`, `CLAUDE.md`, `.github/review-bot.md`, or `.github/review-bot.yml`.
 
 ## Repository configuration (`.github/review-bot.yml`)
@@ -125,8 +127,7 @@ npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider (or the
 | `GITHUB_APP_ID` | the App's id |
 | `REVIEW_AUTHORS` | comma-separated logins whose PRs are reviewed automatically; empty = everyone |
 | `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
-| model keys | for the in-Worker provider, whose `model` is `<provider>:<model id>` (through the [Vercel AI SDK](https://ai-sdk.dev)): `anthropic:…` uses `ANTHROPIC_API_KEY`, `google:…` (Gemini) `GOOGLE_GENERATIVE_AI_API_KEY`, `openai:…` `OPENAI_API_KEY`, `compatible:…` any OpenAI-compatible endpoint (OpenRouter, Cloudflare AI Gateway, Ollama, …) with `MODEL_BASE_URL` and `MODEL_API_KEY` |
-| `ANTHROPIC_BASE_URL` | optional: an Anthropic-compatible endpoint for the in-Worker provider |
+| model keys | for the in-Worker provider, whose `model` uses `<provider>:<model id>` (through the [Vercel AI SDK](https://ai-sdk.dev), default `anthropic:claude-sonnet-5-5`): `anthropic:…` uses `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `google:…` (Gemini) `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), `openai:…` `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `compatible:…` any OpenAI-compatible endpoint (OpenRouter, Cloudflare AI Gateway, Ollama, …) with `MODEL_BASE_URL` and `MODEL_API_KEY` |
 | `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
 | `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, otherwise `APPROVE`, with any minor notes kept in the review; an approval also lifts an earlier request for changes). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
 | `DIAGRAMS` | feature flag for orphan-branch PR visual diagrams: `off` (default) or `on`. When `on`, checkout runners may return validated SVGs that the Worker commits to `DIAGRAM_BRANCH` and embeds in a sticky PR comment. |
@@ -161,35 +162,39 @@ docker run -d --restart unless-stopped \
   -e BOT_SLUG=my-litecr-bot -e ANTHROPIC_API_KEY=... litecr
 ```
 
-or, with Node 22.18+, git 2.31+ and Claude Code installed: `node cli.ts runner` with the same environment.
+or, with Node 22.18+ and git 2.31+ installed: `node cli.ts runner` with the same environment.
 
 | Variable | Meaning |
 |---|---|
 | `WORKER_URL`, `RUNNER_TOKEN`, `BOT_SLUG` | required |
-| `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | the model (any Anthropic-compatible endpoint works) |
-| `REVIEW_MODEL` | model name passed to Claude Code |
+| `REVIEW_MODEL` | `<provider>:<model>` via the Vercel AI SDK (`anthropic:…`, `openai:…`, `google:…`, `compatible:…`; unprefixed defaults to `anthropic:`; default `anthropic:claude-sonnet-5-5`). Full API model ID required: legacy Claude Code aliases like `sonnet`/`opus`/`haiku` or `[1m]` suffixes are rejected at startup |
+| model keys | match the provider(s) used: `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), or `MODEL_API_KEY` + `MODEL_BASE_URL` for `compatible:…` |
+| `REVIEW_MAX_STEPS` | max read-only agent tool steps per pass (default `40`) |
+| `REVIEW_MAX_TOKENS` | max output tokens per model call (default `16384`) |
 | `REVIEW_VERIFY` | optional independent read-only verification pass: `off` (default), `blocking`, or `all` (`true`/`1`) |
-| `REVIEW_VERIFY_MODEL` | optional model override for the verifier pass (defaults to `REVIEW_MODEL`) |
+| `REVIEW_VERIFY_MODEL` | optional `<provider>:<model>` override for the verifier pass (defaults to `REVIEW_MODEL`; supports cross-family verification) |
 | `REVIEW_VERIFY_TIMEOUT_MS` | optional timeout cap in ms for the verifier pass (defaults to min(`REVIEW_TIMEOUT_MS`, 10 min); always capped to the time left in `REVIEW_TIMEOUT_MS`) |
 | `REVIEW_DIAGRAM` | optional visual PR diagram pass (checkout runners only; requires Worker `DIAGRAMS=on`): `off` (default), `auto` (`true`/`1`, skips trivial diffs), or `always` |
-| `REVIEW_DIAGRAM_MODEL` | optional model override for the diagram extraction pass (defaults to `REVIEW_MODEL`) |
+| `REVIEW_DIAGRAM_MODEL` | optional `<provider>:<model>` override for the diagram extraction pass (defaults to `REVIEW_MODEL`) |
 | `REVIEW_DIAGRAM_TIMEOUT_MS` | optional timeout cap in ms for the diagram pass (defaults to min(`REVIEW_TIMEOUT_MS`, 5 min); always capped to the time left in `REVIEW_TIMEOUT_MS`) |
 | `REVIEW_AUTHORS` | as for the Worker |
 | `RUNNER_CAPACITY` | reviews run at once (default 1) |
 | `WORK_DIR` | where repositories are cached and checked out |
-| `CLAUDE_BIN` | path to the `claude` executable |
 | `NOTIFY_WEBHOOK`, `NOTIFY_COMMAND` | where to report problems (the command gets the message as its argument) |
 
 ### 3b. GitHub Actions runner (one-shot or warm pool)
 
 Create a runner repository, copy [examples/runner-repo/.github/workflows/review.yml](examples/runner-repo/.github/workflows/review.yml)
-into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and `REVIEW_AUTHORS`) and the secrets
-`RUNNER_TOKEN` and `ANTHROPIC_API_KEY`.
+into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and optionally `REVIEW_AUTHORS`, `REVIEW_MODEL`,
+`REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS`)
+and the repository secrets `RUNNER_TOKEN` plus the API key(s) and any custom `*_BASE_URL` matching your chosen
+model provider (`ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL`, `OPENAI_API_KEY` / `OPENAI_BASE_URL`,
+`GOOGLE_GENERATIVE_AI_API_KEY` / `GOOGLE_BASE_URL`, or `MODEL_API_KEY` / `MODEL_BASE_URL`).
 
 - **Warm pool (`pool: true` or `{ idleTimeoutSec, maxRuntimeSec, minIdle }`)**: instead of booting a fresh VM
   per review, the Worker dispatches the same workflow in `mode=pool`. The Actions VM connects back to the
-  Worker over WebSocket in an isolated pool group, reuses its Node/Claude setup and git bare mirrors across
-  bursts of PRs with per-task ephemeral Claude config directories, drains excess idle VMs above `minIdle`
+  Worker over WebSocket in an isolated pool group, reuses its Node setup and git bare mirrors across
+  bursts of PRs with fresh in-memory agent runs per task, drains excess idle VMs above `minIdle`
   (default `1`), and exits cleanly after `idleTimeoutSec` (default `300s`) or `maxRuntimeSec` (default `2700s`,
   clamped to `3000s` and automatically capped below the 90-minute job timeout minus `REVIEW_TIMEOUT_MS` so
   in-flight reviews are never cut off mid-run). When idle, the pool scales to zero.
@@ -205,9 +210,11 @@ into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and `REVIEW_AUTH
 - The App's private key stays in the Worker. Runners receive, per task, an installation token that is
   limited to the repository under review and lasts an hour.
 - Webhooks are verified with `X-Hub-Signature-256`; runners authenticate with `RUNNER_TOKEN`.
-- The reviewer has no shell (the diff and commit list are given to it as files), cannot edit files, run
-  project code or use the network beyond the model; it reads only the
-  checkout and runs with a minimal environment (no `RUNNER_TOKEN` or notification settings).
+- The reviewer runs in-process via the Vercel AI SDK with only 4 read-only worktree tools (`read_file`,
+  `list_dir`, `glob_files`, `grep_files`); every path is canonicalized via `realpath` and rejected if it
+  escapes the PR worktree or enters `.git`. It has no shell (the diff and commit list are given to it as
+  files), cannot edit files, run project code, or make arbitrary network calls beyond the configured model
+  provider API.
 
 ## Development
 

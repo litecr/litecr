@@ -1,11 +1,12 @@
 // The checkout reviewer used by the self-hosted and GitHub Actions providers: clones the PR, runs
-// Claude Code on it with read-only tools, and posts the result through the shared task logic.
+// the unified Vercel AI SDK agent on it with read-only tools confined to the checkout, and posts
+// the result through the shared task logic.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { github } from './github.ts';
-import { buildPrompt, buildThreadPrompt, buildVerifyPrompt, RESULT_SCHEMA, THREAD_SCHEMA, VERIFY_SCHEMA, ALLOWED_TOOLS, DISALLOWED_TOOLS, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.ts';
+import { runAgent } from './agent.ts';
+import { buildPrompt, buildThreadPrompt, buildVerifyPrompt, RESULT_SCHEMA, THREAD_SCHEMA, VERIFY_SCHEMA, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.ts';
 import { runReviewTask, runControlTask, parseResult, previousStatus } from './task.ts';
 import { runThreadTask, threadText } from './thread.ts';
 import { previousSection, BASE_MERGED_NOTE } from './history.ts';
@@ -64,7 +65,7 @@ export function runTask(
       attempt,
       produce: ctx => withCheckout(task.repo, ctx.pr, token, config, log, async ({ run, head }) => {
         const prompt = buildThreadPrompt({ bot: config.bot, repo: task.repo, pr: ctx.pr, head, path: ctx.path, line: ctx.line, thread: threadText(ctx) });
-        return parseResult<ThreadModelOutput>(await runClaude(run, prompt, config, THREAD_SCHEMA));
+        return parseResult<ThreadModelOutput>(await runModel(run, prompt, config, THREAD_SCHEMA));
       }),
     });
   }
@@ -242,7 +243,7 @@ function review(
       previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }),
       pathInstructions, linkedIssues: linkedIssuesText, excludedFiles: filtered.excludedFiles.length,
     });
-    const parsed = parseResult<ModelReviewOutput>(await runClaude(run, prompt, config));
+    const parsed = parseResult<ModelReviewOutput>(await runModel(run, prompt, config));
     let finalResult = parsed;
 
     const verifyMode = resolveVerifyMode(config, repoConfig);
@@ -258,7 +259,7 @@ function review(
             candidatesText: formatVerifyCandidates(candidates),
             pathInstructions, linkedIssues: linkedIssuesText,
           });
-          const rawVerify = await runClaude(run, verifyPrompt, config, VERIFY_SCHEMA, {
+          const rawVerify = await runModel(run, verifyPrompt, config, VERIFY_SCHEMA, {
             model: config.verifyModel || config.model,
             timeoutMs: verifyTimeoutMs,
           });
@@ -313,7 +314,7 @@ function review(
                 log(`diagram (${diagramMode}): stopped before attempt ${attempt}, timeout budget exhausted`);
                 break;
               }
-              const rawDiagram = await runClaude(run, diagramPrompt, config, DIAGRAM_SCHEMA, {
+              const rawDiagram = await runModel(run, diagramPrompt, config, DIAGRAM_SCHEMA, {
                 model: diagramModel,
                 timeoutMs: budgetMs,
               });
@@ -366,89 +367,21 @@ function review(
   });
 }
 
-interface ClaudeEnvelope {
-  is_error?: boolean;
-  result?: unknown;
-  structured_output?: unknown;
-}
-
-function runClaude(
+function runModel(
   cwd: string,
   prompt: string,
   config: RunnerConfig,
   schema: Record<string, unknown> = RESULT_SCHEMA,
   { model = config.model, timeoutMs = config.timeoutMs }: { model?: string; timeoutMs?: number } = {},
 ): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const args = ['-p', '--output-format', 'json', '--json-schema', JSON.stringify(schema),
-      '--allowedTools', ALLOWED_TOOLS, '--disallowedTools', DISALLOWED_TOOLS];
-    if (model) args.push('--model', model);
-    const env = reviewerEnv(process.env, config.reviewerEnv);
-    let isolatedConfigDir: string | null = null;
-    if (config.isolateClaudeConfig && !env.CLAUDE_CONFIG_DIR) {
-      // Create outside the untrusted PR worktree so a PR cannot pre-populate settings/hooks.
-      isolatedConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-cfg-'));
-      env.CLAUDE_CONFIG_DIR = isolatedConfigDir;
-    }
-    const cleanupConfigDir = (): void => {
-      if (!isolatedConfigDir) return;
-      const dir = isolatedConfigDir;
-      isolatedConfigDir = null;
-      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
-    };
-    // A .js/.mjs/.ts reviewer (a stand-in, in tests) runs under this Node; a .cmd shim needs a shell.
-    const js = /\.[cm]?[jt]s$/i.test(config.claudeBin);
-    let p: ReturnType<typeof spawn>;
-    try {
-      p = spawn(js ? process.execPath : config.claudeBin, js ? [config.claudeBin, ...args] : args,
-        { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: /\.(cmd|bat)$/i.test(config.claudeBin) });
-    } catch (e) {
-      cleanupConfigDir();
-      reject(e);
-      return;
-    }
-    let out = '';
-    let err = '';
-    let settled = false;
-    const finish = (fn: () => void): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(t);
-      fn();
-    };
-    const t = setTimeout(() => { p.kill(); finish(() => reject(new Error('reviewer timed out'))); }, timeoutMs);
-    p.stdout?.on('data', (d: Buffer | string) => { out += d; });
-    p.stderr?.on('data', (d: Buffer | string) => { err += d; });
-    p.on('error', e => { cleanupConfigDir(); finish(() => reject(e)); });
-    p.on('close', code => {
-      cleanupConfigDir();
-      finish(() => {
-        if (code !== 0) return reject(new Error(`reviewer exited ${code}: ${(err || out).slice(-500)}`));
-        try {
-          const j = JSON.parse(out) as ClaudeEnvelope;
-          if (j.is_error) return reject(new Error('reviewer error: ' + String(j.result).slice(0, 300)));
-          resolve(j.structured_output || j.result || '');
-        } catch { resolve(out); }
-      });
-    });
-    p.stdin?.end(prompt);
+  return runAgent({
+    cwd,
+    prompt,
+    schema,
+    model,
+    env: config.modelEnv,
+    maxSteps: config.maxSteps,
+    maxTokens: config.maxTokens,
+    timeoutMs,
   });
-}
-
-// The reviewer reads untrusted text (the PR), so it gets only what it needs to run and reach the model:
-// never RUNNER_TOKEN, notification targets or anything else from the runner's environment.
-const KEEP_ENV = /^(PATH|PATHEXT|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|LANG|LC_[A-Z]+|TZ|TERM|HTTPS?_PROXY|NO_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR|ANTHROPIC_[A-Z_]+|CLAUDE_CONFIG_DIR|CLAUDE_CODE_[A-Z_]+|AWS_[A-Z_]+|GOOGLE_[A-Z_]+|CLOUD_ML_REGION)$/i;
-export function reviewerEnv(
-  src: NodeJS.ProcessEnv | Record<string, string | undefined>,
-  extra: readonly string[] = [],
-): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (!KEEP_ENV.test(k) && !extra.includes(k)) continue;
-    // A reviewer started from inside another Claude Code session must not attach to it.
-    if (/^CLAUDE_CODE_(SESSION|CHILD|MESSAGING|ENTRYPOINT)/i.test(k)) continue;
-    env[k] = v;
-  }
-  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-  return env;
 }

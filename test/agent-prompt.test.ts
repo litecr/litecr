@@ -2,14 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { formatAgentPrompt, anchor, postReview } from '../core/task.ts';
 import { runTask } from '../core/review.ts';
 import { loadConfig } from '../core/config.ts';
 import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.ts';
-
-const FAKE_CLAUDE = fileURLToPath(new URL('./fake-claude.ts', import.meta.url));
 
 const SAMPLE_DIFF = [
   'diff --git a/app.js b/app.js',
@@ -177,9 +174,9 @@ test('runTask posts collapsible Prompt for AI agents end to end', async t => {
     GITHUB_API: gh.api,
     GITHUB_GIT_BASE: git.gitBase,
     WORK_DIR: path.join(git.root, 'work'),
-    CLAUDE_BIN: FAKE_CLAUDE,
+    ANTHROPIC_API_KEY: 'test-model-key',
+    ANTHROPIC_BASE_URL: gh.api,
     REVIEW_AUTHORS: 'alice',
-    REVIEWER_ENV: 'FAKE_REVIEW',
   });
 
   process.env.FAKE_REVIEW = JSON.stringify({

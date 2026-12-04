@@ -17,12 +17,21 @@ on:
       review_model: { required: false, type: string, default: '' }
       review_verify: { required: false, type: string, default: '' }
       review_verify_model: { required: false, type: string, default: '' }
+      review_diagram: { required: false, type: string, default: '' }
+      review_diagram_model: { required: false, type: string, default: '' }
+      review_max_steps: { required: false, type: string, default: '' }
       bot_repo: { required: false, type: string, default: litecr/litecr }
       bot_ref: { required: false, type: string, default: main }
     secrets:
       RUNNER_TOKEN: { required: true }
       ANTHROPIC_API_KEY: { required: false }
       ANTHROPIC_BASE_URL: { required: false }
+      OPENAI_API_KEY: { required: false }
+      OPENAI_BASE_URL: { required: false }
+      GOOGLE_GENERATIVE_AI_API_KEY: { required: false }
+      GOOGLE_BASE_URL: { required: false }
+      MODEL_API_KEY: { required: false }
+      MODEL_BASE_URL: { required: false }
 
 permissions: {}
 
@@ -44,8 +53,6 @@ jobs:
           cache-dependency-path: .pr-review-bot/package-lock.json
       - name: Install dependencies
         run: npm ci --omit=dev --prefix .pr-review-bot
-      - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code
       - name: Review
         env:
           MODE: ${{ inputs.mode }}
@@ -58,16 +65,24 @@ jobs:
           RUNNER_CAPACITY: ${{ inputs.runner_capacity }}
           RUNNER_NAME: gha-${{ github.run_id }}
           RUNNER_VIA: github-actions
-          RUNNER_ISOLATE_CLAUDE: '1'
           WORKER_URL: ${{ inputs.worker_url }}
           BOT_SLUG: ${{ inputs.bot_slug }}
           REVIEW_AUTHORS: ${{ inputs.review_authors }}
           REVIEW_MODEL: ${{ inputs.review_model }}
           REVIEW_VERIFY: ${{ inputs.review_verify }}
           REVIEW_VERIFY_MODEL: ${{ inputs.review_verify_model }}
+          REVIEW_DIAGRAM: ${{ inputs.review_diagram }}
+          REVIEW_DIAGRAM_MODEL: ${{ inputs.review_diagram_model }}
+          REVIEW_MAX_STEPS: ${{ inputs.review_max_steps }}
           RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          GOOGLE_BASE_URL: ${{ secrets.GOOGLE_BASE_URL }}
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          MODEL_BASE_URL: ${{ secrets.MODEL_BASE_URL }}
           WORK_DIR: ${{ runner.temp }}/pr-review-bot
         run: |
           if [ "$MODE" = "pool" ]; then

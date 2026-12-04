@@ -356,8 +356,19 @@ export interface ControlConfig {
 export interface RunnerConfig extends TaskConfig {
   gitBase: string;
   workDir: string;
-  claudeBin: string;
   model: string;
+  modelEnv: {
+    ANTHROPIC_API_KEY?: string;
+    ANTHROPIC_BASE_URL?: string;
+    GOOGLE_GENERATIVE_AI_API_KEY?: string;
+    GOOGLE_BASE_URL?: string;
+    OPENAI_API_KEY?: string;
+    OPENAI_BASE_URL?: string;
+    MODEL_API_KEY?: string;
+    MODEL_BASE_URL?: string;
+  };
+  maxSteps: number;
+  maxTokens: number;
   timeoutMs: number;
   verify: VerifyMode;
   verifyModel: string;
@@ -365,9 +376,7 @@ export interface RunnerConfig extends TaskConfig {
   diagram: DiagramMode;
   diagramModel: string;
   diagramTimeoutMs: number;
-  reviewerEnv: string[];
   maxDiffBytes: number;
-  isolateClaudeConfig?: boolean;
 }
 
 export interface TaskExecutionResult {

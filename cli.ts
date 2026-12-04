@@ -3,6 +3,7 @@
 //   runner            self-hosted provider: connect to the Worker and review the tasks it pushes
 //   run-task <id>     one task (the GitHub Actions provider): claim it from the Worker, review, report
 import { loadConfig } from './core/config.ts';
+import { missingModelKeyMessage } from './core/llm.ts';
 import { runTask, checkGitVersion } from './core/review.ts';
 import { startSelfHosted } from './runner/self-hosted.ts';
 import { makeNotify } from './runner/notify.ts';
@@ -14,6 +15,19 @@ const need = (k: string): string => {
   if (!v) { console.error(`${k} is required`); process.exit(2); }
   return v;
 };
+
+function checkModelCredentials(config: ReturnType<typeof loadConfig>): void {
+  const checks: Array<[string, string]> = [['REVIEW_MODEL', config.model]];
+  if (config.verify !== 'off' && config.verifyModel) checks.push(['REVIEW_VERIFY_MODEL', config.verifyModel]);
+  if (config.diagram !== 'off' && config.diagramModel) checks.push(['REVIEW_DIAGRAM_MODEL', config.diagramModel]);
+  for (const [label, spec] of checks) {
+    const err = missingModelKeyMessage(spec, config.modelEnv);
+    if (err) {
+      console.error(`${label}: ${err}`);
+      process.exit(2);
+    }
+  }
+}
 
 interface ClaimResponse {
   task: TaskPayload;
@@ -29,10 +43,10 @@ const runnerToken = need('RUNNER_TOKEN');
 
 if (cmd === 'runner') {
   checkGitVersion();
+  checkModelCredentials(config);
   const idleTimeoutSec = Number(process.env.RUNNER_IDLE_TIMEOUT_SEC || 0);
   const maxRuntimeSec = Number(process.env.RUNNER_MAX_RUNTIME_SEC || 0);
   const jobDeadlineSec = Number(process.env.RUNNER_JOB_DEADLINE_SEC || 0);
-  const isolateClaudeConfig = /^(1|true|yes)$/i.test(String(process.env.RUNNER_ISOLATE_CLAUDE || ''));
   const r = startSelfHosted({
     workerUrl,
     runnerToken,
@@ -47,7 +61,6 @@ if (cmd === 'runner') {
     idleTimeoutMs: Number.isFinite(idleTimeoutSec) && idleTimeoutSec > 0 ? idleTimeoutSec * 1000 : 0,
     maxRuntimeMs: Number.isFinite(maxRuntimeSec) && maxRuntimeSec > 0 ? maxRuntimeSec * 1000 : 0,
     jobDeadlineMs: Number.isFinite(jobDeadlineSec) && jobDeadlineSec > 0 ? jobDeadlineSec * 1000 : 0,
-    isolateClaudeConfig,
   });
   void r.done.then(() => { log('runner exited'); process.exit(0); });
   for (const s of ['SIGINT', 'SIGTERM'] as const) {
@@ -55,6 +68,7 @@ if (cmd === 'runner') {
   }
 } else if (cmd === 'run-task' && arg) {
   checkGitVersion();
+  checkModelCredentials(config);
   const call = async <T = Record<string, unknown>>(reqPath: string, body?: Record<string, unknown>): Promise<T> => {
     const res = await fetch(workerUrl + reqPath, {
       method: 'POST',

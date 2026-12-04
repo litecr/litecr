@@ -2,16 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { buildProvider, GitHubActions, type CascadeStage, type ProviderHub, type SchedulableTask } from '../worker/src/providers.ts';
 import { graphqlAuthorAllowed, reopenWaitMs } from '../worker/src/util.ts';
 import { computeAdmissionDeadlineMs, startSelfHosted } from '../runner/self-hosted.ts';
 import { loadConfig } from '../core/config.ts';
-import { runTask } from '../core/review.ts';
 import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.ts';
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const FAKE_CLAUDE = path.join(here, 'fake-claude.ts');
 
 interface FakeSaved {
   where: string;
@@ -292,43 +287,6 @@ test('pool maxRuntimeSec is clamped and computeAdmissionDeadlineMs reserves room
   assert.ok(computeAdmissionDeadlineMs({ maxRuntimeMs: 2700e3, jobDeadlineMs: 5100e3, taskTimeoutMs: 99999e3 }) > 0);
 });
 
-test('isolateClaudeConfig creates CLAUDE_CONFIG_DIR outside the PR worktree and removes it after runTask', async () => {
-  const git = makeGitRemote();
-  const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
-  const cfgLog = path.join(git.root, 'claude-cfg-log.json');
-  const prevLog = process.env.FAKE_CLAUDE_CONFIG_LOG;
-  const prevDir = process.env.CLAUDE_CONFIG_DIR;
-  try {
-    delete process.env.CLAUDE_CONFIG_DIR;
-    process.env.FAKE_CLAUDE_CONFIG_LOG = cfgLog;
-    const cfg = loadConfig({
-      BOT_SLUG: BOT,
-      GITHUB_API: gh.api,
-      GITHUB_GIT_BASE: git.gitBase,
-      WORK_DIR: path.join(git.root, 'wd'),
-      CLAUDE_BIN: FAKE_CLAUDE,
-      REVIEW_AUTHORS: 'alice',
-      REVIEWER_ENV: 'FAKE_CLAUDE_CONFIG_LOG',
-    });
-    const res = await runTask(
-      { repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head },
-      { token: 'inst-token', config: { ...cfg, isolateClaudeConfig: true }, log: () => {} },
-    );
-    assert.equal(res.status, 'done');
-    const seen = JSON.parse(fs.readFileSync(cfgLog, 'utf8')) as { cwd: string; configDir: string; hasDotClaudeTaskConfig: boolean };
-    assert.ok(seen.configDir, 'CLAUDE_CONFIG_DIR should be populated');
-    assert.equal(seen.hasDotClaudeTaskConfig, false, 'no .claude-task-config inside PR worktree');
-    const rel = path.relative(seen.cwd, seen.configDir);
-    assert.ok(rel.startsWith('..') || path.isAbsolute(rel), `configDir (${seen.configDir}) must live outside checkout (${seen.cwd})`);
-    assert.equal(fs.existsSync(seen.configDir), false, 'ephemeral CLAUDE_CONFIG_DIR must be deleted after run');
-  } finally {
-    if (prevLog === undefined) delete process.env.FAKE_CLAUDE_CONFIG_LOG; else process.env.FAKE_CLAUDE_CONFIG_LOG = prevLog;
-    if (prevDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevDir;
-    gh.server.close();
-    fs.rmSync(git.root, { recursive: true, force: true });
-  }
-});
-
 test('draining runner with an in-flight task reconnects after socket drop with draining: true and running ids', async () => {
   const git = makeGitRemote();
   const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
@@ -390,9 +348,9 @@ test('draining runner with an in-flight task reconnects after socket drop with d
       GITHUB_API: gh.api,
       GITHUB_GIT_BASE: git.gitBase,
       WORK_DIR: path.join(git.root, 'wd'),
-      CLAUDE_BIN: FAKE_CLAUDE,
+      ANTHROPIC_API_KEY: 'test-model-key',
+      ANTHROPIC_BASE_URL: gh.api,
       REVIEW_AUTHORS: 'alice',
-      REVIEWER_ENV: 'FAKE_FIRST_PASS_DELAY_MS',
     });
     const handle = startSelfHosted({
       workerUrl: 'https://worker.test',
