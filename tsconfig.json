@@ -15,6 +15,7 @@
   },
   "include": [
     "cli.ts",
+    "action/**/*.ts",
     "core/**/*.ts",
     "runner/**/*.ts",
     "test/**/*.ts",

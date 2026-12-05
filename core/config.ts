@@ -12,6 +12,8 @@ const list = (v: string | undefined): string[] => String(v || '').split(',').map
 export function loadConfig(env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env): RunnerConfig {
   const bot = env.BOT_SLUG;
   if (!bot) throw new Error('BOT_SLUG is required (the GitHub App slug, e.g. my-review-bot)');
+  const commandBot = String(env.REVIEW_COMMAND_BOT || '').trim().replace(/^@+/, '');
+  const mention = commandBot || bot;
   const timeoutMs = Number(env.REVIEW_TIMEOUT_MS || 40 * 60 * 1000);
   const rawVerifyTimeout = Number(env.REVIEW_VERIFY_TIMEOUT_MS);
   const rawDiagramTimeout = Number(env.REVIEW_DIAGRAM_TIMEOUT_MS);
@@ -20,7 +22,8 @@ export function loadConfig(env: NodeJS.ProcessEnv | Record<string, string | unde
   return {
     bot,
     botLogin: `${bot}[bot]`,
-    command: `@${bot} review`,
+    command: `@${mention} review`,
+    ...(commandBot ? { commandBot } : {}),
     // Authors whose PRs are reviewed automatically; empty = everyone. Commands work for anyone with write access.
     authors: list(env.REVIEW_AUTHORS).map(s => s.toLowerCase()), // logins are case-insensitive
     api: env.GITHUB_API || 'https://api.github.com',

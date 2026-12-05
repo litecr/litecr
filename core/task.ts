@@ -57,6 +57,12 @@ function httpStatus(e: unknown): number | undefined {
   return undefined;
 }
 
+function commandHandles(config: Pick<TaskConfig, 'bot' | 'commandBot'>): string[] {
+  return config.commandBot && config.commandBot.toLowerCase() !== config.bot.toLowerCase()
+    ? [config.bot, config.commandBot]
+    : [config.bot];
+}
+
 export interface RunReviewTaskOptions {
   gh: GitHubClient;
   config: TaskConfig;
@@ -95,7 +101,7 @@ export async function runReviewTask(
     }
   } else if (task.trigger === 'command') {
     const c = await gh<GitHubCommentLike & { created_at: string }>('GET', `/repos/${task.repo}/issues/comments/${task.commentId}`);
-    if (parseCommand(c.body, config.bot) !== 'review') return { status: 'skipped', reason: 'not a review command', head };
+    if (parseCommand(c.body, commandHandles(config)) !== 'review') return { status: 'skipped', reason: 'not a review command', head };
     // A command is answered once the bot has posted any review after it.
     if (await reviewedSince(gh, task.repo, task.pr, c.created_at, config.botLogin)) return { status: 'skipped', reason: 'command already answered', head };
     if (!(await canCommand(gh, task.repo, c.user))) return { status: 'skipped', reason: `command from ${c.user?.login} without write access`, head };
@@ -333,7 +339,7 @@ export async function runControlTask(
   const pr = await gh<GitHubPullRequest>('GET', `/repos/${task.repo}/pulls/${task.pr}`);
   if (pr.state !== 'open') return { status: 'skipped', reason: 'closed' };
   const c = await gh<GitHubCommentLike>('GET', `/repos/${task.repo}/issues/comments/${task.commentId}`);
-  if (parseCommand(c.body, config.bot) !== want) return { status: 'skipped', reason: `not a ${want} command` };
+  if (parseCommand(c.body, commandHandles(config)) !== want) return { status: 'skipped', reason: `not a ${want} command` };
   if (!(await canCommand(gh, task.repo, c.user))) return { status: 'skipped', reason: `command from ${c.user?.login} without write access` };
   const { handled, latest } = await controlState(gh, config, task.repo, task.pr, task.commentId ?? 0);
   if (handled) return { status: 'skipped', reason: 'command already handled' };
@@ -345,9 +351,10 @@ export async function runControlTask(
       .catch(e => log('reaction failed', e instanceof Error ? e.message : String(e)));
   }
   const paused = want === 'pause';
+  const mention = config.commandBot || config.bot;
   const msg = paused
-    ? `Automatic reviews are paused on this PR. Comment \`@${config.bot} review\` for a one-off review, or \`@${config.bot} resume\` to resume.\n${pauseMarker(true, task.commentId)}`
-    : `Automatic reviews resumed on this PR. Comment \`@${config.bot} review\` to review the current head now.\n${pauseMarker(false, task.commentId)}`;
+    ? `Automatic reviews are paused on this PR. Comment \`@${mention} review\` for a one-off review, or \`@${mention} resume\` to resume.\n${pauseMarker(true, task.commentId)}`
+    : `Automatic reviews resumed on this PR. Comment \`@${mention} review\` to review the current head now.\n${pauseMarker(false, task.commentId)}`;
   await gh('POST', `/repos/${task.repo}/issues/${task.pr}/comments`, { body: { body: msg } });
   log(paused ? 'paused' : 'resumed', `${task.repo}#${task.pr}`);
   return { status: 'done', paused };

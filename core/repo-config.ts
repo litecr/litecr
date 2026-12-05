@@ -398,13 +398,18 @@ function stripQuotedAndCode(body: string | null | undefined): string {
 
 /**
  * Parses a PR comment for `@<bot> review|pause|resume`.
+ * Accepts a single bot handle or an array of handles (e.g. `['github-actions', 'litecr']`).
  * Returns the last matching command name ('review' | 'pause' | 'resume') or null.
  */
-export function parseCommand(body: string | null | undefined, bot: string | null | undefined): BotCommand | null {
-  if (!bot) return null;
+export function parseCommand(body: string | null | undefined, bot: string | readonly string[] | null | undefined): BotCommand | null {
+  const handles = (Array.isArray(bot) ? bot : [bot])
+    .map(h => String(h ?? '').trim().replace(/^@+/, ''))
+    .filter(Boolean);
+  if (!handles.length) return null;
+  const unique = [...new Set(handles.map(h => h.toLowerCase()))];
   const cleaned = stripQuotedAndCode(body);
-  const esc = String(bot).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const rx = new RegExp(`(?<![A-Za-z0-9_.-])@${esc}\\s+(review|pause|resume)(?![A-Za-z0-9_-])`, 'gi');
+  const alt = unique.map(h => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const rx = new RegExp(`(?<![A-Za-z0-9_.-])@(?:${alt})\\s+(review|pause|resume)(?![A-Za-z0-9_-])`, 'gi');
   let cmd: BotCommand | null = null;
   for (const m of cleaned.matchAll(rx)) {
     const val = m[1].toLowerCase();

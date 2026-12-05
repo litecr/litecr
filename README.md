@@ -4,14 +4,14 @@
 
 **Free-Tier, Zero-SaaS AI PR Reviewer**
 
-Deploy your own GitHub App on Cloudflare Workers with **Bring Your Own AI** — zero servers, zero third-party code access.
+Run full-repo AI code reviews with **Bring Your Own AI** — start in **30 seconds as a standalone GitHub Action** (zero domain, zero Cloudflare, zero GitHub App), or deploy the **Cloudflare Worker** in one click with a built-in `/admin` control panel.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Website & Docs](https://img.shields.io/badge/Docs-litecr.github.io-06b6d4.svg)](https://litecr.github.io/)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare%20Workers-$0%20Free%20Tier-f97316.svg)](https://litecr.github.io/guide/free-hosting.html)
 [![Live Dogfooding](https://img.shields.io/badge/Live%20PR%20Examples-PR%20%2324%20%7C%20%2325-6366f1.svg)](https://github.com/litecr/litecr/pull/24)
 
-[Documentation](https://litecr.github.io/) · [Quick Start](#-1-minute-quick-start-cloudflare-workers) · [Built-in `/admin` Panel](#built-in-admin-settings--status-panel) · [Design Notes (中文)](docs/DESIGN.md)
+[Documentation](https://litecr.github.io/) · [30s GitHub Action](#-option-a-30-second-github-action-zero-domain--zero-cloudflare) · [Cloudflare Worker](#-option-b-cloudflare-worker-one-click-deploy--admin-panel) · [Design Notes (中文)](docs/DESIGN.md)
 
 <img src="docs/assets/readme-showcase.png" alt="LiteCR showcase: prioritized inline comments, stateless auto-resolve to APPROVED, and private-repo-safe PR diagrams" width="100%" />
 
@@ -57,11 +57,73 @@ Checkout runners use a built-in read-only tool loop (`read_file`, `list_dir`, `g
 
 ---
 
-## ⚡ 1-Minute Quick Start (Cloudflare Workers)
+## ⚡ Choose Your Setup (No Domain Required)
 
-Deploy the Worker first, then create and wire your GitHub App in one click via the built-in **GitHub App Manifest** page (`/setup`) — zero manual permission checkboxes, zero third-party backend.
+| | Option A: Standalone GitHub Action | Option B: Cloudflare Worker (Full Control Plane) |
+|---|---|---|
+| **Domain / External Account** | **None** — only GitHub + 1 model API key | **No custom domain needed** (free `*.workers.dev` included) |
+| **Setup Time** | **~30 seconds** (copy 1 YAML file) | **~3 minutes** (1-click Deploy + `/setup` App Manifest) |
+| **Full-Repo Read-Only Tools, Verifier, Diagrams** | ✅ Built-in (runs on GitHub Actions) | ✅ Built-in via Actions Warm Pool or Self-Hosted Runner |
+| **Bot Identity & Control Plane** | Posts as `github-actions[bot]` (`@litecr review`) | Custom GitHub App identity + `/admin` panel + multi-repo queue |
+
+---
+
+## 🚀 Option A: 30-Second GitHub Action (Zero Domain / Zero Cloudflare)
+
+Drop [`.github/workflows/litecr.yml`](examples/github-action/litecr.yml) into your repository and add one model API key secret (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, or `MODEL_API_KEY`):
+
+```yaml
+name: LiteCR Review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  contents: read        # use `write` if enabling `diagram: auto` or auto thread resolution
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request && !endsWith(github.event.comment.user.login, '[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: litecr/litecr@main
+        with:
+          model: anthropic:claude-sonnet-5-5
+          # verify: blocking   # optional independent read-only verifier
+          # diagram: auto      # optional PR visual diagrams (needs contents: write)
+          # check: strict      # fail workflow job on blocking issues
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+```
+
+- **Commands work out of the box**: comment `@litecr review`, `@litecr pause`, or `@litecr resume` on any PR, or reply directly in a review thread to have LiteCR verify your fix and resolve the thread.
+- **Safe for public repos**: on fork `pull_request` events where GitHub hides repository secrets, LiteCR skips cleanly with exit code `0` instead of failing CI.
+- **Action inputs**: `model`, `verify` (`off|blocking|all`), `verify_model`, `diagram` (`off|auto|always`), `diagram_model`, `diagram_branch`, `check` (`off|info|strict|full`), `authors`, `mention` (default `litecr`), `bot_slug` (default `github-actions`), `resolve_threads`, `max_steps`, `timeout_sec`, `pr` (for `workflow_dispatch`).
+
+---
+
+## ☁️ Option B: Cloudflare Worker (One-Click Deploy + `/admin` Panel)
+
+Best for multi-repo setups, custom GitHub App branding, `/admin` live settings, 15-minute reconciliation, and zero-minute private-repo reviews via self-hosted runners. **No custom domain required** — every Cloudflare free account includes a free `https://<worker>.<subdomain>.workers.dev` URL (bind a custom domain only if you want one, or if you access `/admin` / runner WebSockets from regions where `workers.dev` is restricted).
 
 ### 1. Deploy the Worker
+
+**One-click in your browser (no CLI required):**
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/litecr/litecr)
+
+<details>
+<summary><strong>Or deploy from the CLI with Wrangler</strong></summary>
 
 ```sh
 git clone https://github.com/litecr/litecr.git
@@ -71,6 +133,8 @@ cp wrangler.example.jsonc wrangler.jsonc
 npx wrangler deploy
 ```
 
+</details>
+
 Note the deployed URL (e.g. `https://litecr.<your-subdomain>.workers.dev`).
 
 ### 2. One-Click GitHub App Setup (`/setup`)
@@ -79,8 +143,8 @@ Open **`https://<your-worker-url>/setup`** in your browser:
 
 1. Pick a name for your GitHub App (and optionally an Organization slug), then click **Create GitHub App on GitHub**.
 2. Confirm on GitHub — all required permissions (`pull_requests`, `issues`, `checks`, `contents`) and webhook events are pre-filled automatically.
-3. GitHub redirects back to your own Worker's `/setup/callback`, which displays ready-to-paste `wrangler secret put` commands and the `BOT_SLUG` / `GITHUB_APP_ID` snippet for `wrangler.jsonc`.
-4. Run the printed secret commands (plus your AI provider key, e.g. `npx wrangler secret put ANTHROPIC_API_KEY`), update `BOT_SLUG` & `GITHUB_APP_ID` in `wrangler.jsonc`, and run `npx wrangler deploy` once more.
+3. GitHub redirects back to your own Worker's `/setup/callback`, which displays your `GITHUB_APP_ID`, `BOT_SLUG`, and the secrets (`GITHUB_WEBHOOK_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `RUNNER_TOKEN`) — paste them into Cloudflare Dashboard (**Settings → Variables and Secrets**) or run the printed `wrangler secret put` commands, plus one AI provider key (e.g. `ANTHROPIC_API_KEY`).
+4. Open **`https://<your-worker-url>/admin`** (sign in with `RUNNER_TOKEN` or `ADMIN_TOKEN`) to configure `CHECK`, `REVIEW_AUTHORS`, `DIAGRAMS`, and `PROVIDER` live without redeploying.
 
 > **Auto-hardening:** `/setup` automatically disables itself (`404`) the moment `GITHUB_APP_PRIVATE_KEY` or `GITHUB_WEBHOOK_SECRET` is configured (or set `SETUP_ENABLED="off"` explicitly).
 
