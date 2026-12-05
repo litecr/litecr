@@ -636,12 +636,12 @@ function renderDashboardPage(payload: {
 
     <section class="card">
       <h2>AI Providers (Vercel AI SDK)</h2>
-      <p class="sub">Configure API keys and optional HTTPS Base URLs for in-Worker reviews (<code>anthropic:*</code>, <code>openai:*</code>, <code>google:*</code>, <code>compatible:*</code>). Keys saved here are encrypted at rest with AES-256-GCM in Durable Object SQLite and are write-only — never sent back to the browser.</p>
+      <p class="sub">Configure API keys and optional HTTPS Base URLs for in-Worker reviews (<code>anthropic:*</code>, <code>openai:*</code>, <code>google:*</code>, <code>compatible:*</code>). Keys saved here are encrypted at rest with AES-256-GCM in Durable Object SQLite and are write-only — never sent back to the browser. Custom Base URL overrides require an encrypted API key override for the same provider so Worker env secrets are never forwarded to overridden hosts.</p>
       <form id="ai-providers-form">
         <div class="ai-grid" id="ai-providers-grid"></div>
         <div class="form-footer">
           <button class="btn" type="submit" id="btn-save-ai">Save AI Providers</button>
-          <span class="hint">Leave a key input blank to keep its current value. Clearing an override falls back to any Cloudflare Worker secret.</span>
+          <span class="hint">Leave a key input blank to keep its current value. Clearing a key override also resets its custom Base URL override back to env defaults.</span>
         </div>
       </form>
     </section>

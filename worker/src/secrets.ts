@@ -6,8 +6,10 @@ import {
   AI_SECRET_KEYS,
   type AiBaseUrlKey,
   type AiSecretKey,
+  type RuntimeSettingsOverrides,
   type WorkerEnvVars,
 } from './util.ts';
+import { extractModelEnv, type ModelEnv } from './llm.ts';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -266,4 +268,61 @@ export function aiSecretStatus(
       overrideUnreadable,
     };
   });
+}
+
+// Prevent exfiltrating Cloudflare Worker env API keys to an admin-chosen Base URL host:
+// any active *_BASE_URL override in /admin requires an admin-saved encrypted API key override
+// for the same provider.
+export function assertBaseUrlOverridesHaveKeys(
+  overrides: RuntimeSettingsOverrides,
+  aiSecretValues: Partial<Record<AiSecretKey, string>>,
+): void {
+  for (const spec of AI_PROVIDER_SPECS) {
+    if (!Object.prototype.hasOwnProperty.call(overrides, spec.baseUrlKey)) continue;
+    const keyVal = (aiSecretValues[spec.keyName] || '').trim();
+    if (!keyVal) {
+      throw new Error(
+        `Cannot override ${spec.baseUrlKey} without saving an encrypted ${spec.keyName} override in /admin (Worker env API keys are never forwarded to overridden hosts).`,
+      );
+    }
+  }
+}
+
+// Build effective model credentials for in-Worker reviews.
+// Defense in depth: if a *_BASE_URL override exists without an admin-saved encrypted key
+// (e.g. after key rotation or from pre-existing storage), drop the env API key so a Worker
+// secret can never be sent to an overridden host.
+export function buildEffectiveModelEnv(
+  env: WorkerEnvVars,
+  overrides: RuntimeSettingsOverrides,
+  aiSecretValues: Partial<Record<AiSecretKey, string>>,
+): ModelEnv {
+  const out: ModelEnv = extractModelEnv({
+    ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY,
+    ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL,
+    OPENAI_API_KEY: env.OPENAI_API_KEY,
+    OPENAI_BASE_URL: env.OPENAI_BASE_URL,
+    GOOGLE_GENERATIVE_AI_API_KEY: env.GOOGLE_GENERATIVE_AI_API_KEY,
+    GOOGLE_BASE_URL: env.GOOGLE_BASE_URL,
+    MODEL_API_KEY: env.MODEL_API_KEY,
+    MODEL_BASE_URL: env.MODEL_BASE_URL,
+  });
+  for (const spec of AI_PROVIDER_SPECS) {
+    const overrideKey = (aiSecretValues[spec.keyName] || '').trim();
+    const hasBaseUrlOverride = Object.prototype.hasOwnProperty.call(overrides, spec.baseUrlKey);
+    if (overrideKey) {
+      out[spec.keyName] = overrideKey;
+      if (hasBaseUrlOverride) {
+        const urlVal = (overrides[spec.baseUrlKey] || '').trim();
+        if (urlVal) out[spec.baseUrlKey] = urlVal;
+        else delete out[spec.baseUrlKey];
+      }
+    } else if (hasBaseUrlOverride) {
+      delete out[spec.keyName];
+      const urlVal = (overrides[spec.baseUrlKey] || '').trim();
+      if (urlVal) out[spec.baseUrlKey] = urlVal;
+      else delete out[spec.baseUrlKey];
+    }
+  }
+  return out;
 }

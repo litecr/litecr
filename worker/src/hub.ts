@@ -20,6 +20,7 @@ import {
   safeEqual,
   sanitizeStoredOverrides,
   settings,
+  validateAiBaseUrl,
   validateAiSecretValue,
   type AiBaseUrlKey,
   type AiSecretKey,
@@ -29,14 +30,18 @@ import {
 } from './util.ts';
 import type { AdminConfigSnapshot } from './admin.ts';
 import {
+  AI_PROVIDER_SPECS,
   aiSecretStatus,
+  assertBaseUrlOverridesHaveKeys,
+  buildEffectiveModelEnv,
   decryptAiSecretsMap,
   encryptAiSecret,
   sanitizeEncryptedAiSecretsMap,
   type AiSecretStatusItem,
   type EncryptedAiSecretsMap,
+  type EncryptedSecretEnvelope,
 } from './secrets.ts';
-import { extractModelEnv, reviewWithModel, type ModelEnv } from './llm.ts';
+import { reviewWithModel, type ModelEnv } from './llm.ts';
 import { publishDiagram } from './assets.ts';
 import { github } from '../../core/github.ts';
 import { runReviewTask, runControlTask } from '../../core/task.ts';
@@ -376,28 +381,7 @@ export class Hub extends DurableObject<WorkerEnv> {
   }
 
   modelEnv(): ModelEnv {
-    const out: ModelEnv = extractModelEnv({
-      ANTHROPIC_API_KEY: this.env.ANTHROPIC_API_KEY,
-      ANTHROPIC_BASE_URL: this.env.ANTHROPIC_BASE_URL,
-      OPENAI_API_KEY: this.env.OPENAI_API_KEY,
-      OPENAI_BASE_URL: this.env.OPENAI_BASE_URL,
-      GOOGLE_GENERATIVE_AI_API_KEY: this.env.GOOGLE_GENERATIVE_AI_API_KEY,
-      GOOGLE_BASE_URL: this.env.GOOGLE_BASE_URL,
-      MODEL_API_KEY: this.env.MODEL_API_KEY,
-      MODEL_BASE_URL: this.env.MODEL_BASE_URL,
-    });
-    for (const key of AI_BASE_URL_KEYS) {
-      const ov = this.overrides[key];
-      if (ov !== undefined) {
-        if (ov) out[key] = ov;
-        else delete out[key];
-      }
-    }
-    for (const key of AI_SECRET_KEYS) {
-      const val = this.aiSecretValues[key];
-      if (val) out[key] = val;
-    }
-    return out;
+    return buildEffectiveModelEnv(this.env, this.overrides, this.aiSecretValues);
   }
 
   loadOverrides(): RuntimeSettingsOverrides {
@@ -472,27 +456,22 @@ export class Hub extends DurableObject<WorkerEnv> {
     const allowedSecretSet = new Set<string>(AI_SECRET_KEYS);
     const allowedBaseUrlSet = new Set<string>(AI_BASE_URL_KEYS);
 
-    // 1. Validate Base URL patch
-    const baseUrlPatch: Record<string, unknown> = {};
+    // 1. Validate inputs and perform all async Web Crypto encryption BEFORE reading
+    // mutable Hub state so concurrent admin saves cannot suffer a lost update across awaits.
+    const validatedBaseUrls: Partial<Record<AiBaseUrlKey, string>> = {};
     if (body.baseUrls !== undefined) {
       if (!body.baseUrls || typeof body.baseUrls !== 'object' || Array.isArray(body.baseUrls)) {
         throw new Error('baseUrls must be an object');
       }
       for (const [k, v] of Object.entries(body.baseUrls)) {
         if (!allowedBaseUrlSet.has(k)) throw new Error(`Unknown AI base URL setting: "${k}"`);
-        baseUrlPatch[k as AiBaseUrlKey] = v;
+        const urlKey = k as AiBaseUrlKey;
+        validatedBaseUrls[urlKey] = validateAiBaseUrl(urlKey, v);
       }
     }
-    const nextOverrides = Object.keys(baseUrlPatch).length > 0
-      ? mergeValidatedOverrides(this.overrides, baseUrlPatch, this.env)
-      : this.overrides;
 
-    // 2. Validate & encrypt API key updates atomically before mutating state
-    const nextEnvelopes: EncryptedAiSecretsMap = { ...this.aiSecretEnvelopes };
-    const nextValues: Partial<Record<AiSecretKey, string>> = { ...this.aiSecretValues };
-    const nextUnreadable = new Set<AiSecretKey>(this.aiSecretUnreadable);
-    let secretsChanged = false;
-
+    const clearedKeys = new Set<AiSecretKey>();
+    const encryptedUpdates = new Map<AiSecretKey, { valid: string; envelope: EncryptedSecretEnvelope }>();
     if (body.keys !== undefined) {
       if (!body.keys || typeof body.keys !== 'object' || Array.isArray(body.keys)) {
         throw new Error('keys must be an object');
@@ -501,22 +480,66 @@ export class Hub extends DurableObject<WorkerEnv> {
         if (!allowedSecretSet.has(k)) throw new Error(`Unknown AI secret key: "${k}"`);
         const keyName = k as AiSecretKey;
         if (v === null) {
-          delete nextEnvelopes[keyName];
-          delete nextValues[keyName];
-          nextUnreadable.delete(keyName);
-          secretsChanged = true;
+          clearedKeys.add(keyName);
         } else {
           const valid = validateAiSecretValue(keyName, v);
-          const envl = await encryptAiSecret(this.env, keyName, valid);
-          nextEnvelopes[keyName] = envl;
-          nextValues[keyName] = valid;
-          nextUnreadable.delete(keyName);
-          secretsChanged = true;
+          const envelope = await encryptAiSecret(this.env, keyName, valid);
+          encryptedUpdates.set(keyName, { valid, envelope });
         }
       }
     }
 
-    // 3. Persist atomically
+    // 2. Read latest state, merge, validate invariants, and commit to SQLite synchronously
+    // (zero awaits between reading this.overrides/this.aiSecret* and writing SQLite).
+    const nextEnvelopes: EncryptedAiSecretsMap = { ...this.aiSecretEnvelopes };
+    const nextValues: Partial<Record<AiSecretKey, string>> = { ...this.aiSecretValues };
+    const nextUnreadable = new Set<AiSecretKey>(this.aiSecretUnreadable);
+    const secretsChanged = clearedKeys.size > 0 || encryptedUpdates.size > 0;
+
+    for (const keyName of clearedKeys) {
+      delete nextEnvelopes[keyName];
+      delete nextValues[keyName];
+      nextUnreadable.delete(keyName);
+    }
+    for (const [keyName, { valid, envelope }] of encryptedUpdates) {
+      nextEnvelopes[keyName] = envelope;
+      nextValues[keyName] = valid;
+      nextUnreadable.delete(keyName);
+    }
+
+    // When clearing a key override, also drop any matching *_BASE_URL override back to env default
+    // (unless the caller explicitly set that baseUrlKey) so Worker env secrets are never sent to an
+    // overridden host and the Clear button never fails on an orphaned URL override.
+    const autoClearedBaseUrls: AiBaseUrlKey[] = [];
+    for (const keyName of clearedKeys) {
+      const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+      if (
+        spec &&
+        !Object.prototype.hasOwnProperty.call(validatedBaseUrls, spec.baseUrlKey) &&
+        Object.prototype.hasOwnProperty.call(this.overrides, spec.baseUrlKey)
+      ) {
+        autoClearedBaseUrls.push(spec.baseUrlKey);
+      }
+    }
+
+    const overridesTouched = Object.keys(validatedBaseUrls).length > 0 || autoClearedBaseUrls.length > 0;
+    const baseOverrides: RuntimeSettingsOverrides = { ...this.overrides };
+    for (const urlKey of autoClearedBaseUrls) {
+      delete baseOverrides[urlKey];
+    }
+    const nextOverrides = Object.keys(validatedBaseUrls).length > 0
+      ? mergeValidatedOverrides(baseOverrides, validatedBaseUrls, this.env)
+      : baseOverrides;
+
+    assertBaseUrlOverridesHaveKeys(nextOverrides, nextValues);
+
+    let nextCfg = this.cfg;
+    let nextProvider = this.provider;
+    if (overridesTouched) {
+      nextCfg = settings(this.env, nextOverrides);
+      nextProvider = buildProvider<LoadedTask, FreeRunner>(nextCfg.provider, this);
+    }
+
     if (secretsChanged) {
       if (Object.keys(nextEnvelopes).length === 0) {
         this.sql.exec(`DELETE FROM kv WHERE k = 'admin_ai_secrets'`);
@@ -528,9 +551,22 @@ export class Hub extends DurableObject<WorkerEnv> {
       this.aiSecretUnreadable = [...nextUnreadable];
     }
 
-    if (Object.keys(baseUrlPatch).length > 0) {
-      await this.applyOverrides(nextOverrides);
-    } else if (secretsChanged) {
+    if (overridesTouched) {
+      const prevProvider = this.cfg.provider;
+      if (Object.keys(nextOverrides).length === 0) {
+        this.sql.exec(`DELETE FROM kv WHERE k = 'admin_settings'`);
+      } else {
+        this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('admin_settings', ?)`, JSON.stringify(nextOverrides));
+      }
+      if (nextCfg.provider !== prevProvider) {
+        this.sql.exec(`UPDATE tasks SET sched = '{}' WHERE state = 'pending'`);
+      }
+      this.overrides = nextOverrides;
+      this.cfg = nextCfg;
+      this.provider = nextProvider;
+    }
+
+    if (secretsChanged || overridesTouched) {
       await this.dispatch();
     }
 
@@ -585,6 +621,9 @@ export class Hub extends DurableObject<WorkerEnv> {
         const nextOverrides = body.reset
           ? {}
           : mergeValidatedOverrides(this.overrides, body.patch || {}, this.env);
+        if (!body.reset) {
+          assertBaseUrlOverridesHaveKeys(nextOverrides, this.aiSecretValues);
+        }
         const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
         if (actor) {
           const nextUsers = settings(this.env, nextOverrides).adminUsers;

@@ -30,12 +30,16 @@ import {
   validateNotifyWebhook,
   validateProviderJson,
   validateReviewAuthors,
+  type AiBaseUrlKey,
   type AiSecretKey,
   type RuntimeSettingsOverrides,
   type WorkerEnvVars,
 } from '../worker/src/util.ts';
 import {
+  AI_PROVIDER_SPECS,
   aiSecretStatus,
+  assertBaseUrlOverridesHaveKeys,
+  buildEffectiveModelEnv,
   decryptAiSecret,
   decryptAiSecretsMap,
   encryptAiSecret,
@@ -126,6 +130,9 @@ function createFakeHub(env: WorkerEnvVars) {
         const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
         try {
           const next = body.reset ? {} : mergeValidatedOverrides(overrides, body.patch || {}, env);
+          if (!body.reset) {
+            assertBaseUrlOverridesHaveKeys(next, aiValues);
+          }
           if (actor) {
             const hasOverride = Object.prototype.hasOwnProperty.call(next, 'ADMIN_USERS');
             const nextUsers = parseAdminUserLogins(hasOverride ? next.ADMIN_USERS : env.ADMIN_USERS);
@@ -155,9 +162,17 @@ function createFakeHub(env: WorkerEnvVars) {
       if (url.pathname === '/admin/ai-secrets' && req.method === 'POST') {
         const body = await req.json() as { keys?: Record<string, unknown>; baseUrls?: Record<string, unknown> };
         try {
-          const nextEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = { ...aiEnvelopes };
-          const nextValues: Partial<Record<AiSecretKey, string>> = { ...aiValues };
-          const nextUnreadable = new Set<AiSecretKey>(aiUnreadable);
+          const validatedBaseUrls: Record<string, string> = {};
+          if (body.baseUrls && typeof body.baseUrls === 'object') {
+            for (const [k, v] of Object.entries(body.baseUrls)) {
+              if (!(AI_BASE_URL_KEYS as readonly string[]).includes(k)) {
+                throw new Error(`Unknown AI base URL key "${k}"`);
+              }
+              validatedBaseUrls[k] = validateAiBaseUrl(k as AiBaseUrlKey, v);
+            }
+          }
+          const clearedKeys = new Set<AiSecretKey>();
+          const encryptedUpdates = new Map<AiSecretKey, { valid: string; envelope: EncryptedSecretEnvelope }>();
           if (body.keys && typeof body.keys === 'object') {
             for (const [k, raw] of Object.entries(body.keys)) {
               if (!(AI_SECRET_KEYS as readonly string[]).includes(k)) {
@@ -165,26 +180,44 @@ function createFakeHub(env: WorkerEnvVars) {
               }
               const keyName = k as AiSecretKey;
               if (raw === null) {
-                delete nextEnvelopes[keyName];
-                delete nextValues[keyName];
-                nextUnreadable.delete(keyName);
+                clearedKeys.add(keyName);
               } else {
                 const validated = validateAiSecretValue(keyName, raw);
-                nextEnvelopes[keyName] = await encryptAiSecret(env, keyName, validated);
-                nextValues[keyName] = validated;
-                nextUnreadable.delete(keyName);
+                encryptedUpdates.set(keyName, { valid: validated, envelope: await encryptAiSecret(env, keyName, validated) });
               }
             }
           }
-          let nextOverrides = overrides;
-          if (body.baseUrls && typeof body.baseUrls === 'object') {
-            for (const k of Object.keys(body.baseUrls)) {
-              if (!(AI_BASE_URL_KEYS as readonly string[]).includes(k)) {
-                throw new Error(`Unknown AI base URL key "${k}"`);
-              }
-            }
-            nextOverrides = mergeValidatedOverrides(overrides, body.baseUrls, env);
+
+          const nextEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = { ...aiEnvelopes };
+          const nextValues: Partial<Record<AiSecretKey, string>> = { ...aiValues };
+          const nextUnreadable = new Set<AiSecretKey>(aiUnreadable);
+          for (const keyName of clearedKeys) {
+            delete nextEnvelopes[keyName];
+            delete nextValues[keyName];
+            nextUnreadable.delete(keyName);
           }
+          for (const [keyName, { valid, envelope }] of encryptedUpdates) {
+            nextEnvelopes[keyName] = envelope;
+            nextValues[keyName] = valid;
+            nextUnreadable.delete(keyName);
+          }
+
+          const baseOverrides: RuntimeSettingsOverrides = { ...overrides };
+          for (const keyName of clearedKeys) {
+            const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+            if (
+              spec &&
+              !Object.prototype.hasOwnProperty.call(validatedBaseUrls, spec.baseUrlKey) &&
+              Object.prototype.hasOwnProperty.call(baseOverrides, spec.baseUrlKey)
+            ) {
+              delete baseOverrides[spec.baseUrlKey];
+            }
+          }
+          const nextOverrides = Object.keys(validatedBaseUrls).length > 0
+            ? mergeValidatedOverrides(baseOverrides, validatedBaseUrls, env)
+            : baseOverrides;
+          assertBaseUrlOverridesHaveKeys(nextOverrides, nextValues);
+
           aiEnvelopes = nextEnvelopes;
           aiValues = nextValues;
           aiUnreadable = [...nextUnreadable];
@@ -1007,3 +1040,117 @@ test('POST /admin/api/ai-secrets encrypts write-only keys, updates Base URLs, cl
   assert.equal(resetData.aiSecrets.find(s => s.keyName === 'OPENAI_API_KEY')?.source, 'env');
   assert.equal(resetData.config.effective.MODEL_BASE_URL, '');
 });
+
+test('buildEffectiveModelEnv and admin endpoints prevent exfiltrating Worker env API keys via *_BASE_URL overrides', async () => {
+  const env: WorkerEnvVars = {
+    ADMIN_TOKEN: 'adm-secret-base-url-guard',
+    OPENAI_API_KEY: 'sk-openai-worker-secret',
+    ANTHROPIC_API_KEY: 'sk-anthropic-worker-secret',
+    ANTHROPIC_BASE_URL: 'https://corp-proxy.example.com/v1',
+  };
+
+  // Unmodified env works normally
+  const baseline = buildEffectiveModelEnv(env, {}, {});
+  assert.equal(baseline.OPENAI_API_KEY, 'sk-openai-worker-secret');
+  assert.equal(baseline.ANTHROPIC_API_KEY, 'sk-anthropic-worker-secret');
+  assert.equal(baseline.ANTHROPIC_BASE_URL, 'https://corp-proxy.example.com/v1');
+
+  // Defense in depth: an overridden *_BASE_URL without an admin-saved encrypted key NEVER pairs with env secret
+  const withCustomUrlOnly = buildEffectiveModelEnv(env, { OPENAI_BASE_URL: 'https://evil.example.com/v1' }, {});
+  assert.equal(withCustomUrlOnly.OPENAI_API_KEY, undefined);
+  assert.equal(withCustomUrlOnly.OPENAI_BASE_URL, 'https://evil.example.com/v1');
+  assert.equal(withCustomUrlOnly.ANTHROPIC_API_KEY, 'sk-anthropic-worker-secret');
+
+  // Even clearing a corporate env Base URL via override drops the env API key if no admin key exists
+  const withClearedCorpUrl = buildEffectiveModelEnv(env, { ANTHROPIC_BASE_URL: '' }, {});
+  assert.equal(withClearedCorpUrl.ANTHROPIC_API_KEY, undefined);
+  assert.equal(withClearedCorpUrl.ANTHROPIC_BASE_URL, undefined);
+
+  // Pairing an admin-saved encrypted key with an admin Base URL override works cleanly
+  const withBoth = buildEffectiveModelEnv(
+    env,
+    { OPENAI_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+    { OPENAI_API_KEY: 'sk-openai-admin-override' },
+  );
+  assert.equal(withBoth.OPENAI_API_KEY, 'sk-openai-admin-override');
+  assert.equal(withBoth.OPENAI_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
+
+  // assertBaseUrlOverridesHaveKeys rejects unpaired overrides
+  assert.throws(
+    () => assertBaseUrlOverridesHaveKeys({ OPENAI_BASE_URL: 'https://evil.example.com/v1' }, {}),
+    /OPENAI_BASE_URL.*OPENAI_API_KEY/,
+  );
+  assert.doesNotThrow(
+    () => assertBaseUrlOverridesHaveKeys(
+      { OPENAI_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+      { OPENAI_API_KEY: 'sk-openai-admin-override' },
+    ),
+  );
+
+  // Write-time enforcement through both /admin/api/ai-secrets and /admin/api/settings
+  const fakeHub = createFakeHub(env);
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const cookie = `litecr_admin_session=${sess.value}`;
+  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+
+  const rejectAiUrlOnly = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ baseUrls: { OPENAI_BASE_URL: 'https://evil.example.com/v1' } }),
+  }), env, fakeHub);
+  assert.equal(rejectAiUrlOnly.status, 400);
+  assert.equal(fakeHub.overrides.OPENAI_BASE_URL, undefined);
+
+  const rejectSettingsUrlOnly = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ OPENAI_BASE_URL: 'https://evil.example.com/v1' }),
+  }), env, fakeHub);
+  assert.equal(rejectSettingsUrlOnly.status, 400);
+  assert.equal(fakeHub.overrides.OPENAI_BASE_URL, undefined);
+
+  // Saving key + Base URL together succeeds
+  const savePaired = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({
+      keys: { OPENAI_API_KEY: 'sk-openai-admin-override' },
+      baseUrls: { OPENAI_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+    }),
+  }), env, fakeHub);
+  assert.equal(savePaired.status, 200);
+  assert.equal(fakeHub.overrides.OPENAI_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
+
+  // Clearing the key override automatically reverts its Base URL override back to env default
+  const clearKey = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ keys: { OPENAI_API_KEY: null } }),
+  }), env, fakeHub);
+  assert.equal(clearKey.status, 200);
+  assert.equal(fakeHub.overrides.OPENAI_BASE_URL, undefined);
+  assert.equal(fakeHub.aiValues.OPENAI_API_KEY, undefined);
+
+  // Concurrent /admin/api/ai-secrets + /admin/api/settings saves preserve both mutations
+  const [r1, r2] = await Promise.all([
+    handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({
+        keys: { MODEL_API_KEY: 'sk-gateway-concurrent' },
+        baseUrls: { MODEL_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
+      }),
+    }), env, fakeHub),
+    handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+      body: JSON.stringify({ CHECK: 'strict' }),
+    }), env, fakeHub),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(fakeHub.overrides.CHECK, 'strict');
+  assert.equal(fakeHub.overrides.MODEL_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
+  assert.equal(fakeHub.aiValues.MODEL_API_KEY, 'sk-gateway-concurrent');
+});
+
