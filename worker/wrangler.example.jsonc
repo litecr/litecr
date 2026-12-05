@@ -4,7 +4,8 @@
 // automatically disables /setup):
 //   GITHUB_WEBHOOK_SECRET   the App's webhook secret
 //   GITHUB_APP_PRIVATE_KEY  the App's private key (PEM as downloaded from GitHub)
-//   RUNNER_TOKEN            shared with your runners (any long random string)
+//   RUNNER_TOKEN            shared with your runners (any long random string; also unlocks /admin)
+//   ADMIN_TOKEN             (optional) dedicated password for the built-in /admin settings panel
 {
   "name": "litecr",
   "main": "src/index.ts",

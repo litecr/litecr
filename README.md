@@ -11,7 +11,7 @@ Deploy your own GitHub App on Cloudflare Workers with **Bring Your Own AI** — 
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare%20Workers-$0%20Free%20Tier-f97316.svg)](https://litecr.github.io/guide/free-hosting.html)
 [![Live Dogfooding](https://img.shields.io/badge/Live%20PR%20Examples-PR%20%2324%20%7C%20%2325-6366f1.svg)](https://github.com/litecr/litecr/pull/24)
 
-[Documentation](https://litecr.github.io/) · [Interactive Config Generator](https://litecr.github.io/tools/config-generator.html) · [Quick Start](#-1-minute-quick-start-cloudflare-workers) · [Design Notes (中文)](docs/DESIGN.md)
+[Documentation](https://litecr.github.io/) · [Quick Start](#-1-minute-quick-start-cloudflare-workers) · [Built-in `/admin` Panel](#built-in-admin-settings--status-panel) · [Design Notes (中文)](docs/DESIGN.md)
 
 <img src="docs/assets/readme-showcase.png" alt="LiteCR showcase: prioritized inline comments, stateless auto-resolve to APPROVED, and private-repo-safe PR diagrams" width="100%" />
 
@@ -42,7 +42,7 @@ Deploy your own GitHub App on Cloudflare Workers with **Bring Your Own AI** — 
 - **Adversarial verification (`REVIEW_VERIFY`)**: optional independent read-only second pass (even cross-model) that tries to disprove findings, downgrade overstated severities, and drop broken suggestions before posting.
 - **Private-repo-safe PR diagrams (`DIAGRAMS=on`)**: renders architecture and sequence-flow SVGs locally in light & dark themes and publishes them atomically to a guarded orphan branch (`pr-review-bot-assets`) in a single sticky PR comment — zero external image hosts.
 - **Commands & repo config**: `@<your-app> review` (reacts 👀), `@<your-app> pause` / `resume`, Check **Re-run**, linked issue context (`closingIssuesReferences`), and `.github/review-bot.yml` (always read from the PR **base** branch).
-- **Zero-loss durability**: Cloudflare Durable Object SQLite stores every delivery, retries failed tasks with backoff, and reconciles every 15 minutes.
+- **Zero-loss durability & built-in `/admin` panel**: Cloudflare Durable Object SQLite stores every delivery, retries failed tasks with backoff, reconciles every 15 minutes, and powers a built-in `/admin` Settings & Status Panel for live runtime configuration and runner monitoring.
 
 ### Flexible Compute Providers (Start on Workers, Scale Anytime)
 
@@ -126,6 +126,16 @@ npx wrangler deploy
 | `DIAGRAMS` | feature flag for orphan-branch PR visual diagrams: `off` (default) or `on`. When `on`, checkout runners may return validated SVGs that the Worker commits to `DIAGRAM_BRANCH` and embeds in a sticky PR comment. |
 | `DIAGRAM_BRANCH` | orphan branch name used to store PR diagram SVGs when `DIAGRAMS=on` (default `pr-review-bot-assets`). Must not be the repository's default branch; existing branches without a `.pr-review-bot-assets` root marker are never touched. |
 | `SETUP_ENABLED` | optional: set `"off"` to disable `/setup` even before secrets are configured. Automatically off once `GITHUB_APP_PRIVATE_KEY` or `GITHUB_WEBHOOK_SECRET` is set. |
+| `ADMIN_TOKEN` | optional Cloudflare Secret: dedicated password for the built-in `/admin` panel. When unset, `/admin` uses `RUNNER_TOKEN`. If neither is set, `/admin` returns `404`. |
+| `ADMIN_ENABLED` | optional: set `"off"` to disable `/admin` completely (returns `404`). |
+
+### Built-in `/admin` Settings & Status Panel
+
+Once `RUNNER_TOKEN` (or a dedicated `ADMIN_TOKEN` secret) is configured, open `https://<your-worker-url>/admin` to manage your deployment directly from the Worker:
+
+- **Live runtime settings (stored in Durable Object SQLite, no redeploy needed)**: change `CHECK`, `REVIEW_AUTHORS`, `DIAGRAMS`, `DIAGRAM_BRANCH`, `NOTIFY_WEBHOOK`, and `PROVIDER` (with presets & JSON validation), or reset back to `wrangler.jsonc` defaults anytime. Fields matching your env defaults remain inherited automatically.
+- **Live operations dashboard**: inspect task counts, connected WebSocket runners, booting warm-pool workers, recent review tasks, and trigger `Reconcile` in one click.
+- **Zero secret leakage**: GitHub App keys, webhook secrets, tokens, and AI API keys stay strictly in Cloudflare Secrets — `/admin` only displays configured/not-set indicators. Sessions use `HttpOnly; Secure; SameSite=Strict` HMAC cookies + CSRF tokens + CSP nonces; rotating the token secret invalidates all sessions immediately.
 
 `PROVIDER` examples:
 

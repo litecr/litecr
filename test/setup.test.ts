@@ -84,7 +84,7 @@ test('GET /setup returns form with security headers and 404 when disabled', asyn
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('cache-control'), 'no-store');
   assert.equal(res.headers.get('x-frame-options'), 'DENY');
-  assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(res.headers.get('referrer-policy'), 'same-origin');
   const html = await res.text();
   assert.match(html, /https:\/\/bot\.example\.com\/webhook/);
   assert.match(html, /form method="POST" action="\/setup"/);

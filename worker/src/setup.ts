@@ -131,7 +131,7 @@ function htmlResponse(
   const headers: Record<string, string> = {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
-    'referrer-policy': 'no-referrer',
+    'referrer-policy': 'same-origin',
     'x-content-type-options': 'nosniff',
     'x-frame-options': 'DENY',
     'content-security-policy':
@@ -266,7 +266,7 @@ function renderCallbackSuccess(app: ManifestConversion, runnerToken: string, non
         </div>
       </div>
       <textarea id="val-pem" readonly>${escapeHtml(app.pem)}</textarea>
-      <p class="note">Then re-deploy with <code>npx wrangler deploy</code> so the new <code>BOT_SLUG</code> and <code>GITHUB_APP_ID</code> vars take effect.</p>
+      <p class="note">Then re-deploy with <code>npx wrangler deploy</code> so the new <code>BOT_SLUG</code> and <code>GITHUB_APP_ID</code> vars take effect. Once <code>RUNNER_TOKEN</code> (or <code>ADMIN_TOKEN</code>) is set, open <code>/admin</code> on this Worker to manage runtime settings and monitor live reviews.</p>
     </div>
 
     <script nonce="${nonce}">

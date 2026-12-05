@@ -10,7 +10,19 @@ import {
   type ProviderNode,
   type SchedulableTask,
 } from './providers.ts';
-import { safeEqual, settings, graphqlAuthorAllowed, reopenWaitMs, type WorkerEnvVars, type WorkerSettings } from './util.ts';
+import {
+  envDefaultsSnapshot,
+  graphqlAuthorAllowed,
+  mergeValidatedOverrides,
+  reopenWaitMs,
+  safeEqual,
+  sanitizeStoredOverrides,
+  settings,
+  type RuntimeSettingsOverrides,
+  type WorkerEnvVars,
+  type WorkerSettings,
+} from './util.ts';
+import type { AdminConfigSnapshot } from './admin.ts';
 import { reviewWithModel } from './llm.ts';
 import { publishDiagram } from './assets.ts';
 import { github } from '../../core/github.ts';
@@ -158,6 +170,7 @@ interface HubEventPayload {
   repo: string;
   repoPrivate?: boolean;
   pr: number;
+  prAuthor?: string;
   headSha?: string;
   commentId?: number;
   rootId?: number;
@@ -275,6 +288,7 @@ interface CheckRunOutcome {
 export class Hub extends DurableObject<WorkerEnv> {
   declare env: WorkerEnv;
   sql: SqlStorage;
+  overrides: RuntimeSettingsOverrides;
   cfg: WorkerSettings;
   checkChains: Map<number, Promise<void>>;
   app: GitHubApp;
@@ -286,7 +300,6 @@ export class Hub extends DurableObject<WorkerEnv> {
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-    this.cfg = settings(env);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tasks (
       id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL,
       repo TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT, trigger TEXT NOT NULL, comment_id INTEGER,
@@ -303,6 +316,8 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS pool_boots (id TEXT PRIMARY KEY, provider TEXT NOT NULL, started_at INTEGER NOT NULL)');
+    this.overrides = this.loadOverrides();
+    this.cfg = settings(env, this.overrides);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
     this.app = new GitHubApp({
       appId: env.GITHUB_APP_ID || '',
@@ -313,6 +328,55 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.provider = buildProvider<LoadedTask, FreeRunner>(this.cfg.provider, this);
   }
 
+  loadOverrides(): RuntimeSettingsOverrides {
+    const raw = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'admin_settings'`).toArray()[0]?.v;
+    if (!raw) return {};
+    try {
+      return sanitizeStoredOverrides(JSON.parse(raw));
+    } catch {
+      return {};
+    }
+  }
+
+  configSnapshot(): AdminConfigSnapshot {
+    return {
+      effective: {
+        CHECK: this.cfg.check,
+        REVIEW_AUTHORS: this.cfg.authors.join(', '),
+        DIAGRAMS: this.cfg.diagrams ? 'on' : 'off',
+        DIAGRAM_BRANCH: this.cfg.diagramBranch,
+        PROVIDER: this.cfg.provider,
+        NOTIFY_WEBHOOK: this.cfg.notifyWebhook,
+      },
+      envDefaults: envDefaultsSnapshot(this.env),
+      overrides: { ...this.overrides },
+      readonly: {
+        botSlug: this.cfg.bot,
+        appId: this.cfg.appId,
+        githubApi: this.cfg.api,
+      },
+    };
+  }
+
+  async applyOverrides(nextOverrides: RuntimeSettingsOverrides): Promise<AdminConfigSnapshot> {
+    const prevProvider = this.cfg.provider;
+    const nextCfg = settings(this.env, nextOverrides);
+    const nextProvider = buildProvider<LoadedTask, FreeRunner>(nextCfg.provider, this);
+    if (Object.keys(nextOverrides).length === 0) {
+      this.sql.exec(`DELETE FROM kv WHERE k = 'admin_settings'`);
+    } else {
+      this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('admin_settings', ?)`, JSON.stringify(nextOverrides));
+    }
+    if (nextCfg.provider !== prevProvider) {
+      this.sql.exec(`UPDATE tasks SET sched = '{}' WHERE state = 'pending'`);
+    }
+    this.overrides = nextOverrides;
+    this.cfg = nextCfg;
+    this.provider = nextProvider;
+    await this.dispatch();
+    return this.configSnapshot();
+  }
+
   // ---------- HTTP from the Worker ----------
   override async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -320,6 +384,10 @@ export class Hub extends DurableObject<WorkerEnv> {
     if (p === '/connect') return this.accept();
     if (p === '/event') {
       const ev = await req.json<HubEventPayload>();
+      if (ev.trigger === 'auto' && ev.prAuthor !== undefined && this.cfg.authors.length &&
+          !this.cfg.authors.includes(String(ev.prAuthor).toLowerCase())) {
+        return new Response(null, { status: 204 });
+      }
       if (ev.delivery) {
         const fresh = this.sql.exec('INSERT OR IGNORE INTO deliveries (delivery, at) VALUES (?, ?) RETURNING delivery', ev.delivery, Date.now()).toArray().length;
         if (!fresh) return new Response('duplicate delivery', { status: 202 });
@@ -333,6 +401,26 @@ export class Hub extends DurableObject<WorkerEnv> {
       return new Response(t ? `task ${t}` : 'nothing to do', { status: 202 });
     }
     if (p === '/reconcile') { const n = await this.reconcile(); return Response.json({ created: n }); }
+    if (p === '/admin/state' && req.method === 'GET') {
+      return Response.json({ status: this.status(), config: this.configSnapshot() });
+    }
+    if (p === '/admin/settings' && req.method === 'POST') {
+      let body: { reset?: boolean; patch?: Record<string, unknown> };
+      try {
+        body = await req.json<{ reset?: boolean; patch?: Record<string, unknown> }>();
+      } catch {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      try {
+        const nextOverrides = body.reset
+          ? {}
+          : mergeValidatedOverrides(this.overrides, body.patch || {}, this.env);
+        const config = await this.applyOverrides(nextOverrides);
+        return Response.json({ ok: true, config });
+      } catch (err) {
+        return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+    }
     let m: RegExpMatchArray | null;
     if ((m = p.match(/^\/tasks\/(\d+)\/claim$/))) return this.claim(Number(m[1]));
     if ((m = p.match(/^\/tasks\/(\d+)\/result$/))) {
@@ -1199,8 +1287,8 @@ export class Hub extends DurableObject<WorkerEnv> {
     const msg = `${this.cfg.bot}: ${text}`;
     console.log('NOTIFY', msg);
     for (const r of this.runners('')) { try { r.ws.send(JSON.stringify({ type: 'notify', text: msg })); } catch {} }
-    if (this.env.NOTIFY_WEBHOOK) {
-      this.ctx.waitUntil(fetch(this.env.NOTIFY_WEBHOOK, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: msg }) }).catch(() => {}));
+    if (this.cfg.notifyWebhook) {
+      this.ctx.waitUntil(fetch(this.cfg.notifyWebhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: msg }) }).catch(() => {}));
     }
   }
 }
