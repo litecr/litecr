@@ -680,23 +680,41 @@ function renderDashboardPage(payload: {
         return data;
       }
 
+      function normProvider(raw) {
+        try { return JSON.stringify(JSON.parse(String(raw || ''))); } catch (_) { return String(raw || '').trim(); }
+      }
+
       document.getElementById('settings-form').addEventListener('submit', async function (ev) {
         ev.preventDefault();
-        if (!lintProvider()) {
-          showBanner('Please fix the PROVIDER JSON syntax before saving.', true);
+        var eff = state.config.effective || {};
+        var patch = {};
+        var vCheck = document.getElementById('f-check').value;
+        var vAuthors = document.getElementById('f-authors').value;
+        var vDiagrams = document.getElementById('f-diagrams').value;
+        var vBranch = document.getElementById('f-branch').value;
+        var vWebhook = document.getElementById('f-webhook').value;
+        var vProvider = document.getElementById('f-provider').value;
+
+        if (vCheck !== eff.CHECK) patch.CHECK = vCheck;
+        if (vAuthors.trim() !== String(eff.REVIEW_AUTHORS || '').trim()) patch.REVIEW_AUTHORS = vAuthors;
+        if (vDiagrams !== eff.DIAGRAMS) patch.DIAGRAMS = vDiagrams;
+        if (vBranch.trim() !== String(eff.DIAGRAM_BRANCH || '').trim()) patch.DIAGRAM_BRANCH = vBranch;
+        if (vWebhook.trim() !== String(eff.NOTIFY_WEBHOOK || '').trim()) patch.NOTIFY_WEBHOOK = vWebhook;
+        if (normProvider(vProvider) !== normProvider(eff.PROVIDER)) {
+          if (!lintProvider()) {
+            showBanner('Please fix the PROVIDER JSON syntax before saving.', true);
+            return;
+          }
+          patch.PROVIDER = vProvider;
+        }
+        if (Object.keys(patch).length === 0) {
+          showBanner('No changes to save.', false);
           return;
         }
         var btn = document.getElementById('btn-save');
         btn.disabled = true;
         try {
-          var data = await apiPost('/admin/api/settings', {
-            CHECK: document.getElementById('f-check').value,
-            REVIEW_AUTHORS: document.getElementById('f-authors').value,
-            DIAGRAMS: document.getElementById('f-diagrams').value,
-            DIAGRAM_BRANCH: document.getElementById('f-branch').value,
-            NOTIFY_WEBHOOK: document.getElementById('f-webhook').value,
-            PROVIDER: document.getElementById('f-provider').value
-          });
+          var data = await apiPost('/admin/api/settings', patch);
           if (data.config) state.config = data.config;
           renderConfigForm();
           showBanner('Settings saved and applied live.', false);

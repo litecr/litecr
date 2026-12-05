@@ -142,7 +142,7 @@ export function validateReviewAuthors(raw: unknown): string {
 function isBlockedWebhookHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  if (h === '::1' || h === '::' || h.startsWith('::ffff:') || h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) return true;
+  if (h.includes(':') && (h === '::1' || h === '::' || h.startsWith('::ffff:') || h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd'))) return true;
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (ipv4) {
     const a = Number(ipv4[1]);
@@ -333,18 +333,24 @@ export function mergeValidatedOverrides(
     if (patch.CHECK === null) delete next.CHECK;
     else {
       const v = String(patch.CHECK ?? '').trim().toLowerCase();
-      if (!isCheckLevel(v)) throw new Error(`CHECK must be one of ${CHECK_LEVELS.join(', ')}`);
       if (v === defaults.CHECK) delete next.CHECK;
-      else next.CHECK = v;
+      else {
+        if (!isCheckLevel(v)) throw new Error(`CHECK must be one of ${CHECK_LEVELS.join(', ')}`);
+        next.CHECK = v;
+      }
     }
   }
 
   if ('REVIEW_AUTHORS' in patch) {
     if (patch.REVIEW_AUTHORS === null) delete next.REVIEW_AUTHORS;
     else {
-      const v = validateReviewAuthors(patch.REVIEW_AUTHORS);
-      if (v === defaults.REVIEW_AUTHORS) delete next.REVIEW_AUTHORS;
-      else next.REVIEW_AUTHORS = v;
+      const rawNorm = logins(patch.REVIEW_AUTHORS).join(', ');
+      if (rawNorm === defaults.REVIEW_AUTHORS) delete next.REVIEW_AUTHORS;
+      else {
+        const v = validateReviewAuthors(patch.REVIEW_AUTHORS);
+        if (v === defaults.REVIEW_AUTHORS) delete next.REVIEW_AUTHORS;
+        else next.REVIEW_AUTHORS = v;
+      }
     }
   }
 
@@ -352,36 +358,50 @@ export function mergeValidatedOverrides(
     if (patch.DIAGRAMS === null) delete next.DIAGRAMS;
     else {
       const v = String(patch.DIAGRAMS ?? '').trim().toLowerCase();
-      if (v !== 'on' && v !== 'off') throw new Error('DIAGRAMS must be "on" or "off"');
       if (v === defaults.DIAGRAMS) delete next.DIAGRAMS;
-      else next.DIAGRAMS = v;
+      else {
+        if (v !== 'on' && v !== 'off') throw new Error('DIAGRAMS must be "on" or "off"');
+        next.DIAGRAMS = v;
+      }
     }
   }
 
   if ('DIAGRAM_BRANCH' in patch) {
     if (patch.DIAGRAM_BRANCH === null) delete next.DIAGRAM_BRANCH;
     else {
-      const v = validateDiagramBranch(String(patch.DIAGRAM_BRANCH ?? '').trim() || DEFAULT_DIAGRAM_BRANCH);
-      if (v === defaults.DIAGRAM_BRANCH) delete next.DIAGRAM_BRANCH;
-      else next.DIAGRAM_BRANCH = v;
+      const trimmed = String(patch.DIAGRAM_BRANCH ?? '').trim() || DEFAULT_DIAGRAM_BRANCH;
+      if (trimmed === defaults.DIAGRAM_BRANCH) delete next.DIAGRAM_BRANCH;
+      else {
+        const v = validateDiagramBranch(trimmed);
+        if (v === defaults.DIAGRAM_BRANCH) delete next.DIAGRAM_BRANCH;
+        else next.DIAGRAM_BRANCH = v;
+      }
     }
   }
 
   if ('PROVIDER' in patch) {
     if (patch.PROVIDER === null) delete next.PROVIDER;
     else {
-      const v = validateProviderJson(patch.PROVIDER);
-      if (v === defaults.PROVIDER) delete next.PROVIDER;
-      else next.PROVIDER = v;
+      const rawNorm = normalizeProviderForCompare(String(patch.PROVIDER ?? ''));
+      if (rawNorm === defaults.PROVIDER) delete next.PROVIDER;
+      else {
+        const v = validateProviderJson(patch.PROVIDER);
+        if (v === defaults.PROVIDER) delete next.PROVIDER;
+        else next.PROVIDER = v;
+      }
     }
   }
 
   if ('NOTIFY_WEBHOOK' in patch) {
     if (patch.NOTIFY_WEBHOOK === null) delete next.NOTIFY_WEBHOOK;
     else {
-      const v = validateNotifyWebhook(patch.NOTIFY_WEBHOOK);
-      if (v === defaults.NOTIFY_WEBHOOK) delete next.NOTIFY_WEBHOOK;
-      else next.NOTIFY_WEBHOOK = v;
+      const trimmed = String(patch.NOTIFY_WEBHOOK ?? '').trim();
+      if (trimmed === defaults.NOTIFY_WEBHOOK) delete next.NOTIFY_WEBHOOK;
+      else {
+        const v = validateNotifyWebhook(trimmed);
+        if (v === defaults.NOTIFY_WEBHOOK) delete next.NOTIFY_WEBHOOK;
+        else next.NOTIFY_WEBHOOK = v;
+      }
     }
   }
 

@@ -153,6 +153,12 @@ test('validators enforce strict bounds on authors, webhooks, and provider JSON',
   assert.throws(() => validateNotifyWebhook('https://169.254.169.254/latest/meta-data'), /localhost|private/);
   assert.throws(() => validateNotifyWebhook('https://localhost/hook'), /localhost|private/);
   assert.throws(() => validateNotifyWebhook('https://[::ffff:127.0.0.1]/hook'), /localhost|private/);
+  assert.throws(() => validateNotifyWebhook('https://[fc00::1]/hook'), /localhost|private/);
+  assert.throws(() => validateNotifyWebhook('https://[fd12::1]/hook'), /localhost|private/);
+  assert.throws(() => validateNotifyWebhook('https://[fe80::1]/hook'), /localhost|private/);
+  // Normal public domains starting with fc/fd must NOT be treated as IPv6 ULA literals
+  assert.equal(validateNotifyWebhook('https://fcm.googleapis.com/fcm/send'), 'https://fcm.googleapis.com/fcm/send');
+  assert.equal(validateNotifyWebhook('https://fdroid.example.com/hook'), 'https://fdroid.example.com/hook');
 
   assert.equal(validateProviderJson('{"type": "worker", "maxConcurrency": 2}'), '{"type":"worker","maxConcurrency":2}');
   assert.equal(
@@ -209,6 +215,38 @@ test('mergeValidatedOverrides drops fields equal to env defaults and settings() 
 
   // sanitizeStoredOverrides ignores corrupted entries instead of throwing
   assert.deepEqual(sanitizeStoredOverrides({ CHECK: 'strict', PROVIDER: '{broken', NOTIFY_WEBHOOK: 'http://bad' }), { CHECK: 'strict' });
+  assert.deepEqual(
+    sanitizeStoredOverrides({ NOTIFY_WEBHOOK: 'https://fcm.googleapis.com/hook' }),
+    { NOTIFY_WEBHOOK: 'https://fcm.googleapis.com/hook' },
+  );
+});
+
+test('mergeValidatedOverrides allows saving other fields when unchanged env defaults fail strict validators', () => {
+  const legacyEnv: WorkerEnvVars = {
+    BOT_SLUG: 'sayu-bot',
+    CHECK: 'info',
+    REVIEW_AUTHORS: 'alice_acme',
+    DIAGRAMS: 'off',
+    DIAGRAM_BRANCH: 'pr-review-bot-assets',
+    PROVIDER: '{"type":"worker","maxConcurrency":32}',
+    NOTIFY_WEBHOOK: 'http://internal/hook',
+  };
+
+  // Full form submission with only CHECK changed must succeed and store only CHECK
+  const merged = mergeValidatedOverrides({}, {
+    CHECK: 'full',
+    REVIEW_AUTHORS: 'alice_acme',
+    DIAGRAMS: 'off',
+    DIAGRAM_BRANCH: 'pr-review-bot-assets',
+    PROVIDER: '{\n  "type": "worker",\n  "maxConcurrency": 32\n}',
+    NOTIFY_WEBHOOK: 'http://internal/hook',
+  }, legacyEnv);
+  assert.deepEqual(merged, { CHECK: 'full' });
+
+  // Modifying a legacy field to a different invalid value still fails validation
+  assert.throws(() => mergeValidatedOverrides(merged, {
+    NOTIFY_WEBHOOK: 'http://other-internal/hook',
+  }, legacyEnv), /https/);
 });
 
 test('eventTask supports deferred author filtering for live Hub overrides without breaking default behavior', () => {
