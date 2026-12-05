@@ -83,6 +83,24 @@ export function isForkPullRequest(payload: ActionEventPayload): boolean {
   return headRepo.toLowerCase() !== baseRepo.toLowerCase();
 }
 
+/**
+ * Return a human-readable skip reason if GitHub Actions withholds repository secrets
+ * for this trigger (fork pull_request / pull_request_review_comment, or dependabot[bot] runs).
+ */
+export function withheldSecretsReason(
+  eventName: string,
+  payload: ActionEventPayload,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  if ((env.GITHUB_ACTOR || '').trim().toLowerCase() === 'dependabot[bot]') {
+    return 'no model API key available (GitHub does not expose repository Actions secrets to dependabot[bot] workflows)';
+  }
+  if ((eventName === 'pull_request' || eventName === 'pull_request_review_comment') && isForkPullRequest(payload)) {
+    return `no model API key available (GitHub does not expose repository secrets to fork ${eventName} workflows)`;
+  }
+  return null;
+}
+
 export interface ParsedActionEvent {
   task: TaskPayload | null;
   skipReason?: string;
@@ -418,11 +436,11 @@ export async function executeAction(
     for (const [label, spec] of checks) {
       const err = missingModelKeyMessage(spec, config.modelEnv);
       if (err) {
-        if (eventName === 'pull_request' && isForkPullRequest(payload)) {
-          const reason = 'no model API key available (GitHub does not expose repository secrets to fork pull_request workflows)';
-          const result: TaskExecutionResult = { status: 'skipped', reason };
-          log('skipped:', reason);
-          writeActionOutputs(env.GITHUB_OUTPUT, { status: 'skipped', verdict: '', review_url: '', reason });
+        const withheld = withheldSecretsReason(eventName, payload, env);
+        if (withheld) {
+          const result: TaskExecutionResult = { status: 'skipped', reason: withheld };
+          log('skipped:', withheld);
+          writeActionOutputs(env.GITHUB_OUTPUT, { status: 'skipped', verdict: '', review_url: '', reason: withheld });
           writeStepSummary(env.GITHUB_STEP_SUMMARY, formatSummary(task, result, { check: opts.check }));
           return { exitCode: 0, result, task };
         }

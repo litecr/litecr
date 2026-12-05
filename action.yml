@@ -92,11 +92,9 @@ runs:
       uses: actions/setup-node@v4
       with:
         node-version: ${{ inputs.node_version }}
-        cache: npm
-        cache-dependency-path: ${{ github.action_path }}/package-lock.json
     - name: Install LiteCR dependencies
       shell: bash
-      run: npm ci --omit=dev --prefix "${{ github.action_path }}"
+      run: npm ci --omit=dev --no-audit --no-fund --prefix "${{ github.action_path }}"
     - name: Run LiteCR review
       id: run
       shell: bash

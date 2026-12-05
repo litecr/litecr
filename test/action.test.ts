@@ -307,8 +307,31 @@ describe('executeAction', () => {
       }, { checkGitFn: () => {}, log: () => {} });
       assert.equal(forkRes.exitCode, 0);
       assert.equal(forkRes.result.status, 'skipped');
-      assert.match(forkRes.result.reason || '', /fork/i);
+      assert.match(forkRes.result.reason || '', /fork pull_request/i);
 
+      // Fork PR review comment reply also withholds repository secrets
+      const forkReplyEvent = writeJson(dir, 'fork-reply.json', {
+        action: 'created',
+        repository: { full_name: 'acme/app' },
+        pull_request: {
+          number: 8,
+          draft: false,
+          state: 'open',
+          user: { login: 'outsider' },
+          head: { sha: '111', repo: { full_name: 'outsider/app' } },
+        },
+        comment: { id: 901, in_reply_to_id: 900, body: 'fixed', user: { login: 'maintainer', type: 'User' } },
+      });
+      const forkReplyRes = await executeAction({
+        GITHUB_TOKEN: 'ghs_test',
+        GITHUB_EVENT_NAME: 'pull_request_review_comment',
+        GITHUB_EVENT_PATH: forkReplyEvent,
+      }, { checkGitFn: () => {}, log: () => {} });
+      assert.equal(forkReplyRes.exitCode, 0);
+      assert.equal(forkReplyRes.result.status, 'skipped');
+      assert.match(forkReplyRes.result.reason || '', /fork pull_request_review_comment/i);
+
+      // Same-repo PR authored/triggered by dependabot[bot] only gets Dependabot secrets
       const sameEvent = writeJson(dir, 'same.json', {
         action: 'opened',
         repository: { full_name: 'acme/app' },
@@ -320,9 +343,21 @@ describe('executeAction', () => {
           head: { sha: '222', repo: { full_name: 'acme/app' } },
         },
       });
+      const depRes = await executeAction({
+        GITHUB_TOKEN: 'ghs_test',
+        GITHUB_ACTOR: 'dependabot[bot]',
+        GITHUB_EVENT_NAME: 'pull_request',
+        GITHUB_EVENT_PATH: sameEvent,
+      }, { checkGitFn: () => {}, log: () => {} });
+      assert.equal(depRes.exitCode, 0);
+      assert.equal(depRes.result.status, 'skipped');
+      assert.match(depRes.result.reason || '', /dependabot\[bot\]/i);
+
+      // Regular same-repo PR missing an API key still fails loudly
       await assert.rejects(
         () => executeAction({
           GITHUB_TOKEN: 'ghs_test',
+          GITHUB_ACTOR: 'alice',
           GITHUB_EVENT_NAME: 'pull_request',
           GITHUB_EVENT_PATH: sameEvent,
         }, { checkGitFn: () => {}, log: () => {} }),

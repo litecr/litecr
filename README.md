@@ -107,7 +107,7 @@ jobs:
 ```
 
 - **Commands work out of the box**: comment `@litecr review`, `@litecr pause`, or `@litecr resume` on any PR, or reply directly in a review thread to have LiteCR verify your fix and resolve the thread.
-- **Safe for public repos**: on fork `pull_request` events where GitHub hides repository secrets, LiteCR skips cleanly with exit code `0` instead of failing CI.
+- **Safe for public repos**: on fork `pull_request` / `pull_request_review_comment` events and `dependabot[bot]` runs where GitHub hides repository Actions secrets, LiteCR skips cleanly with exit code `0` instead of failing CI.
 - **Action inputs**: `model`, `verify` (`off|blocking|all`), `verify_model`, `diagram` (`off|auto|always`), `diagram_model`, `diagram_branch`, `check` (`off|info|strict|full`), `authors`, `mention` (default `litecr`), `bot_slug` (default `github-actions`), `resolve_threads`, `max_steps`, `timeout_sec`, `pr` (for `workflow_dispatch`).
 
 ---
@@ -143,7 +143,7 @@ Open **`https://<your-worker-url>/setup`** in your browser:
 
 1. Pick a name for your GitHub App (and optionally an Organization slug), then click **Create GitHub App on GitHub**.
 2. Confirm on GitHub — all required permissions (`pull_requests`, `issues`, `checks`, `contents`) and webhook events are pre-filled automatically.
-3. GitHub redirects back to your own Worker's `/setup/callback`, which displays your `GITHUB_APP_ID`, `BOT_SLUG`, and the secrets (`GITHUB_WEBHOOK_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `RUNNER_TOKEN`) — paste them into Cloudflare Dashboard (**Settings → Variables and Secrets**) or run the printed `wrangler secret put` commands, plus one AI provider key (e.g. `ANTHROPIC_API_KEY`).
+3. GitHub redirects back to your own Worker's `/setup/callback`, which displays your `GITHUB_APP_ID`, `BOT_SLUG`, and the secrets (`GITHUB_WEBHOOK_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `RUNNER_TOKEN`). Add `GITHUB_APP_ID` and `BOT_SLUG` as Variables (or Secrets) and the rest as Secrets in **Cloudflare Dashboard → Worker → Settings → Variables and Secrets** (along with one AI provider key, e.g. `ANTHROPIC_API_KEY`) — or configure them in your fork's `wrangler.jsonc` / via `wrangler secret put`. Root `wrangler.jsonc` sets `"keep_vars": true` and leaves `BOT_SLUG`/`GITHUB_APP_ID` unset, so dashboard values persist across future Workers Builds redeploys.
 4. Open **`https://<your-worker-url>/admin`** (sign in with `RUNNER_TOKEN` or `ADMIN_TOKEN`) to configure `CHECK`, `REVIEW_AUTHORS`, `DIAGRAMS`, and `PROVIDER` live without redeploying.
 
 > **Auto-hardening:** `/setup` automatically disables itself (`404`) the moment `GITHUB_APP_PRIVATE_KEY` or `GITHUB_WEBHOOK_SECRET` is configured (or set `SETUP_ENABLED="off"` explicitly).
