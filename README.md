@@ -1,67 +1,153 @@
+<div align="center">
+
 # LiteCR
 
-**Self-hosted, zero-SaaS LLM pull request review engine** that runs as your own GitHub App (formerly `pr-review-bot`).
+**Free-Tier, Zero-SaaS AI PR Reviewer**
 
-- **Website & Interactive Config Generator:** [https://litecr.github.io/](https://litecr.github.io/)
-- **Organization:** [github.com/litecr](https://github.com/litecr)
-- **Design Notes (Chinese):** [docs/DESIGN.md](docs/DESIGN.md)
+Deploy your own GitHub App on Cloudflare Workers with **Bring Your Own AI** — zero servers, zero third-party code access.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+[![Website & Docs](https://img.shields.io/badge/Docs-litecr.github.io-06b6d4.svg)](https://litecr.github.io/)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare%20Workers-$0%20Free%20Tier-f97316.svg)](https://litecr.github.io/guide/free-hosting.html)
+[![Live Dogfooding](https://img.shields.io/badge/Live%20PR%20Examples-PR%20%2324%20%7C%20%2325-6366f1.svg)](https://github.com/litecr/litecr/pull/24)
+
+[Documentation](https://litecr.github.io/) · [Interactive Config Generator](https://litecr.github.io/tools/config-generator.html) · [Quick Start](#-1-minute-quick-start-cloudflare-workers) · [Design Notes (中文)](docs/DESIGN.md)
+
+<img src="docs/assets/readme-showcase.png" alt="LiteCR showcase: prioritized inline comments, stateless auto-resolve to APPROVED, and private-repo-safe PR diagrams" width="100%" />
+
+</div>
+
+> **See LiteCR reviewing itself in production:**
+> [PR #24 (Actions Warm Pool — P1/P2 inline fixes + light/dark architecture & flow diagrams)](https://github.com/litecr/litecr/pull/24) ·
+> [PR #25 (Unified BYOA Engine — adversarial verification & auto-resolved threads)](https://github.com/litecr/litecr/pull/25)
+
+---
+
+## Why LiteCR?
+
+| | LiteCR | SaaS AI Reviewers | One-Shot GitHub Actions Scripts |
+|---|---|---|---|
+| **Monthly Hosting Cost** | **$0** (Cloudflare Workers Free Tier) | $15–$30 / seat / month | Free tier minutes (cold starts) |
+| **Code Privacy** | **Zero third-party servers** (your Worker + your AI key) | Code leaves to vendor SaaS | Good, but no persistent state |
+| **Model Choice (BYOA)** | Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter, Ollama | Locked to vendor | Manual wiring |
+| **False-Positive Guard** | Independent **read-only adversarial verifier** pass | Opaque | None |
+| **Follow-Up & Auto-Resolve** | Re-verifies replies & new pushes, auto-resolves → `APPROVED` | Partial | None (repeats old comments) |
+| **Visual PR Diagrams** | Light/dark SVGs on orphan branch (**private-repo safe**) | Hosted externally or Mermaid-only | None |
+
+### What it does
+
+- **Reviews every PR head once** (opened, reopened, ready for review, new pushes) with zero duplicate noise; posts nothing if a newer push already superseded it.
+- **Prioritized inline comments with one-click fixes** (`P1` blocking / `P2` / `P3`), GitHub committable ```` ```suggestion ```` blocks (including multi-line ranges), and collapsible `Prompt for AI agents` blocks for larger fixes.
+- **Stateless follow-up & auto-resolve loop**: reads prior findings, thread replies (treated as claims to verify, never instructions), and incremental diffs — replies to confirm fixes and resolves settled threads automatically, culminating in `APPROVED` + green Check (`CHECK=full`).
+- **Adversarial verification (`REVIEW_VERIFY`)**: optional independent read-only second pass (even cross-model) that tries to disprove findings, downgrade overstated severities, and drop broken suggestions before posting.
+- **Private-repo-safe PR diagrams (`DIAGRAMS=on`)**: renders architecture and sequence-flow SVGs locally in light & dark themes and publishes them atomically to a guarded orphan branch (`pr-review-bot-assets`) in a single sticky PR comment — zero external image hosts.
+- **Commands & repo config**: `@<your-app> review` (reacts 👀), `@<your-app> pause` / `resume`, Check **Re-run**, linked issue context (`closingIssuesReferences`), and `.github/review-bot.yml` (always read from the PR **base** branch).
+- **Zero-loss durability**: Cloudflare Durable Object SQLite stores every delivery, retries failed tasks with backoff, and reconciles every 15 minutes.
+
+### Flexible Compute Providers (Start on Workers, Scale Anytime)
 
 GitHub's webhooks land on a Cloudflare Worker, which keeps every review as a task in a SQLite Durable Object and hands it to a **provider**:
 
-- **self-hosted**: a long-running runner (Docker or plain Node) on any machine with outbound HTTPS. It
-  holds a WebSocket to the Worker, so it needs no public address.
-- **github-actions**: a workflow in a runner repository, either started per task (one-shot) or kept warm as
-  a scale-to-zero **warm pool** (`pool: true`) that holds a WebSocket to the Worker across back-to-back PRs
-  and drains cleanly when idle. Combine with `visibility: "public" | "private"` to route public repos to a
-  public runner repo and private repos to a private runner repo.
-- **worker** (the default): reviews inside the Worker from the diff alone, calling the model API directly.
-  Nothing else to run, but the model sees only the diff.
-- **cascade**: tries a list of providers in order, e.g. your own machine first, GitHub Actions when it is
-  offline or busy, and the in-Worker review last.
+- **`worker`** *(default — zero servers)*: reviews inside the Cloudflare Worker directly from the PR diff. Ideal for getting started in 60 seconds.
+- **`self-hosted`**: a long-running checkout runner (Docker or plain Node) on any machine with outbound HTTPS — connects over WebSocket so no public IP/port is needed.
+- **`github-actions`**: a workflow in your own runner repo, either one-shot or as a scale-to-zero **warm pool** (`pool: true`) with `visibility: "public" | "private"` fail-closed routing.
+- **`cascade`**: chains providers in order (e.g. local machine → Actions warm pool → in-Worker fallback).
 
-What it does:
+Checkout runners use a built-in read-only tool loop (`read_file`, `list_dir`, `glob_files`, `grep_files`) confined to the PR worktree — no shell, no external CLI, no file writes. Repositories can add rules in `AGENTS.md`, `CLAUDE.md`, `.github/review-bot.md`, or `.github/review-bot.yml`.
 
-- reviews each new head of a pull request once (opened, reopened, ready for review, new pushes);
-- reviews again when someone with write access comments `@<your-app> review` (it reacts 👀 first) or
-  presses **Re-run** on its `pr-review-bot` Check;
-- pauses and resumes automatic reviews per PR when someone with write access comments
-  `@<your-app> pause` or `@<your-app> resume` (explicit `@<your-app> review` still works while paused);
-- reads optional repository configuration from `.github/review-bot.yml` on the PR's base branch
-  (auto-review filters, diff `path_filters`, glob-scoped `path_instructions`, and optional verifier toggle);
-- optionally runs an independent read-only adversarial verifier pass (`REVIEW_VERIFY=all|blocking` or
-  `verify: true|blocking` in `.github/review-bot.yml`) on checkout reviews to disprove false positives,
-  downgrade overstated severities, and drop faulty suggestions before posting;
-- optionally generates visual PR architecture / walkthrough SVG diagrams (`DIAGRAMS=on` on the Worker
-  + `REVIEW_DIAGRAM=auto|always` on checkout runners, or per-repo `diagram` in `.github/review-bot.yml`):
-  runners stay read-only and render light/dark SVGs locally, while the Worker publishes them atomically
-  to a guarded orphan branch (`pr-review-bot-assets`) and maintains a single sticky PR comment (works on
-  both public and private repositories without external image hosting);
-- reads issues linked to the PR (`closingIssuesReferences`, from closing keywords or GitHub's Development
-  sidebar) and includes their titles, descriptions and recent comments as review context;
-- attaches GitHub committable ```` ```suggestion ```` blocks (including multi-line ranges within the same
-  diff hunk) to inline comments when a local, unambiguous fix is available, and collapsible
-  `Prompt for AI agents` blocks for larger or multi-file fixes;
-- shows each auto review as a Check on the head: queued, in progress, then its verdict;
-- posts a review (a `COMMENT`, or with `CHECK=full` a `REQUEST_CHANGES` / `APPROVE` verdict) with inline comments on the diff, split into blocking findings and notes,
-  with a validation note; a clean review starts with `No issues found for <sha>.`;
-- continues from the previous round: it is shown its earlier findings, their review threads and the
-  replies (as claims to check, not instructions) plus the diff since its last review, and reports each
-  earlier finding as fixed, still present or withdrawn;
-- posts nothing when the PR moved on while it was reviewing (the new head has its own review);
-- follows up its review threads: when the author (or someone with write access) replies, it checks the
-  reply against the code at the current head, answers in the thread (confirmed fixed / still present /
-  withdrawn / needs info) and resolves the thread when it is settled. Needs the App to subscribe to
-  **Pull request review comment** events;
-- loses nothing: deliveries are stored before they are handled, unfinished tasks are retried, and a
-  reconciliation every 15 minutes reviews any head or command that slipped through.
+---
 
-The reviewer is powered by the [Vercel AI SDK](https://ai-sdk.dev) across all providers (Worker,
-self-hosted runner, and GitHub Actions), with no external CLI dependency. Checkout runners run a
-built-in read-only tool loop (`read_file`, `list_dir`, `glob_files`, `grep_files`) confined to the PR
-worktree: it inspects code and git diffs without modifying files or executing shell commands.
-Repositories can add rules in `AGENTS.md`, `CLAUDE.md`, `.github/review-bot.md`, or `.github/review-bot.yml`.
+## ⚡ 1-Minute Quick Start (Cloudflare Workers)
 
-## Repository configuration (`.github/review-bot.yml`)
+Deploy the Worker first, then create and wire your GitHub App in one click via the built-in **GitHub App Manifest** page (`/setup`) — zero manual permission checkboxes, zero third-party backend.
+
+### 1. Deploy the Worker
+
+```sh
+git clone https://github.com/litecr/litecr.git
+cd litecr && npm ci
+cd worker
+cp wrangler.example.jsonc wrangler.jsonc
+npx wrangler deploy
+```
+
+Note the deployed URL (e.g. `https://litecr.<your-subdomain>.workers.dev`).
+
+### 2. One-Click GitHub App Setup (`/setup`)
+
+Open **`https://<your-worker-url>/setup`** in your browser:
+
+1. Pick a name for your GitHub App (and optionally an Organization slug), then click **Create GitHub App on GitHub**.
+2. Confirm on GitHub — all required permissions (`pull_requests`, `issues`, `checks`, `contents`) and webhook events are pre-filled automatically.
+3. GitHub redirects back to your own Worker's `/setup/callback`, which displays ready-to-paste `wrangler secret put` commands and the `BOT_SLUG` / `GITHUB_APP_ID` snippet for `wrangler.jsonc`.
+4. Run the printed secret commands (plus your AI provider key, e.g. `npx wrangler secret put ANTHROPIC_API_KEY`), update `BOT_SLUG` & `GITHUB_APP_ID` in `wrangler.jsonc`, and run `npx wrangler deploy` once more.
+
+> **Auto-hardening:** `/setup` automatically disables itself (`404`) the moment `GITHUB_APP_PRIVATE_KEY` or `GITHUB_WEBHOOK_SECRET` is configured (or set `SETUP_ENABLED="off"` explicitly).
+
+5. Install your new GitHub App on the repositories you want reviewed, open a PR, and watch it go.
+
+<details>
+<summary><strong>Prefer creating the GitHub App manually?</strong> (Click to expand)</summary>
+
+Create a GitHub App (**Settings → Developer settings → GitHub Apps**):
+
+- **Webhook URL:** `https://<your worker domain>/webhook`, with a random webhook secret.
+- **Repository permissions:** Pull requests **read & write**, Issues **read & write**, Checks **read & write**, Contents **read & write** (GitHub requires write to resolve review threads and publish optional PR diagram SVGs onto the orphan asset branch; only the Worker ever holds a short-lived contents-write token, while runners receive tokens narrowed to contents read), Metadata **read**; add Actions **read & write** if you use the `github-actions` provider.
+- **Events:** **Pull request**, **Issue comment**, **Pull request review comment**, **Check run**.
+- Generate a private key, then install the App on the repositories to review (and on the runner repository if using `github-actions`).
+
+Then push the secrets and deploy:
+
+```sh
+npx wrangler secret put GITHUB_WEBHOOK_SECRET
+npx wrangler secret put GITHUB_APP_PRIVATE_KEY < path/to/app.private-key.pem
+npx wrangler secret put RUNNER_TOKEN        # any long random string; runners use it too
+npx wrangler secret put ANTHROPIC_API_KEY   # or OPENAI_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY / MODEL_API_KEY
+npx wrangler deploy
+```
+
+</details>
+
+---
+
+## Configuration Reference
+
+### Worker variables (`worker/wrangler.jsonc`)
+
+| Variable | Meaning |
+|---|---|
+| `BOT_SLUG` | the App's slug (`@<slug> review` is the command, `<slug>[bot]` its login) |
+| `GITHUB_APP_ID` | the App's id |
+| `REVIEW_AUTHORS` | comma-separated logins whose PRs are reviewed automatically; empty = everyone |
+| `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
+| model keys | for the in-Worker provider, whose `model` uses `<provider>:<model id>` (default `anthropic:claude-sonnet-5-5`): `anthropic:…` uses `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `google:…` (Gemini) `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), `openai:…` `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `compatible:…` any OpenAI-compatible endpoint (OpenRouter, Cloudflare AI Gateway, Ollama, …) with `MODEL_BASE_URL` and `MODEL_API_KEY` |
+| `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
+| `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, otherwise `APPROVE`, with any minor notes kept in the review; an approval also lifts an earlier request for changes). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
+| `DIAGRAMS` | feature flag for orphan-branch PR visual diagrams: `off` (default) or `on`. When `on`, checkout runners may return validated SVGs that the Worker commits to `DIAGRAM_BRANCH` and embeds in a sticky PR comment. |
+| `DIAGRAM_BRANCH` | orphan branch name used to store PR diagram SVGs when `DIAGRAMS=on` (default `pr-review-bot-assets`). Must not be the repository's default branch; existing branches without a `.pr-review-bot-assets` root marker are never touched. |
+| `SETUP_ENABLED` | optional: set `"off"` to disable `/setup` even before secrets are configured. Automatically off once `GITHUB_APP_PRIVATE_KEY` or `GITHUB_WEBHOOK_SECRET` is set. |
+
+`PROVIDER` examples:
+
+```json
+{ "type": "worker", "model": "google:gemini-2.5-flash", "maxConcurrency": 2, "maxDiffKB": 300 }
+{ "type": "self-hosted" }
+{ "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2 }
+{ "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2,
+  "pool": { "idleTimeoutSec": 300, "maxRuntimeSec": 2700, "minIdle": 1 } }
+{ "type": "cascade", "after": 180,
+  "providers": [ { "type": "self-hosted", "offlineAfter": 60 },
+                 { "type": "github-actions", "repo": "me/public-review-runner", "visibility": "public", "pool": true },
+                 { "type": "github-actions", "repo": "me/private-review-runner", "visibility": "private", "pool": true },
+                 { "type": "worker" } ] }
+```
+
+A cascade moves to its next provider when the current one is unavailable, has kept a task waiting
+for `after` seconds, or failed it. Cascades nest. Any provider accepts an optional `visibility`
+(`"public"` or `"private"`): `"public"` matches only repositories explicitly known to be public
+(fail-closed when unknown), so private PRs never land on a public runner repository.
+
+### Repository configuration (`.github/review-bot.yml`)
 
 Optional per-repository settings live in `.github/review-bot.yml` (or `.yaml`). The file is always read
 from the PR's **base commit** (never the untrusted PR head) so forks and untrusted PRs cannot disable checks
@@ -92,68 +178,9 @@ diagram: auto                            # optional: override runner REVIEW_DIAG
 Explicit `@<your-app> review` commands and Check re-runs still work even when `auto_review` skips a PR
 or automatic reviews are paused with `@<your-app> pause` (`@<your-app> resume` re-enables them).
 
-## Set up
+### Optional: Checkout Runners (Full Repo Context)
 
-### 1. GitHub App
-
-Create a GitHub App (Settings → Developer settings → GitHub Apps):
-
-- Webhook URL: `https://<your worker domain>/webhook`, with a random webhook secret.
-- Repository permissions: Pull requests **read & write**, Issues **read & write**, Contents **read & write**
-  (GitHub requires write to resolve review threads and to publish optional PR diagram SVGs onto the orphan
-  asset branch; only the Worker ever holds a short-lived contents-write token, while runners get tokens
-  narrowed to contents read),
-  Metadata **read**; add Actions **read & write** if you use the github-actions provider.
-- Events: **Pull request**, **Issue comment**, **Pull request review comment**, **Check run**; add Checks
-  **read & write** to the permissions for the `pr-review-bot` Check.
-- Generate a private key, then install the App on the repositories to review (and on the runner repository).
-
-### 2. Worker
-
-```sh
-npm ci
-cd worker
-cp wrangler.example.jsonc wrangler.jsonc   # set the route, BOT_SLUG, GITHUB_APP_ID, PROVIDER
-npx wrangler deploy
-npx wrangler secret put GITHUB_WEBHOOK_SECRET
-npx wrangler secret put GITHUB_APP_PRIVATE_KEY < path/to/app.private-key.pem
-npx wrangler secret put RUNNER_TOKEN        # any long random string; runners use it too
-npx wrangler secret put ANTHROPIC_API_KEY   # for the in-Worker provider (or the key of the model you use)
-```
-
-| Variable | Meaning |
-|---|---|
-| `BOT_SLUG` | the App's slug (`@<slug> review` is the command, `<slug>[bot]` its login) |
-| `GITHUB_APP_ID` | the App's id |
-| `REVIEW_AUTHORS` | comma-separated logins whose PRs are reviewed automatically; empty = everyone |
-| `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
-| model keys | for the in-Worker provider, whose `model` uses `<provider>:<model id>` (through the [Vercel AI SDK](https://ai-sdk.dev), default `anthropic:claude-sonnet-5-5`): `anthropic:…` uses `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `google:…` (Gemini) `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), `openai:…` `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `compatible:…` any OpenAI-compatible endpoint (OpenRouter, Cloudflare AI Gateway, Ollama, …) with `MODEL_BASE_URL` and `MODEL_API_KEY` |
-| `NOTIFY_WEBHOOK` | optional: problems are POSTed here as `{"text": ...}` |
-| `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, otherwise `APPROVE`, with any minor notes kept in the review; an approval also lifts an earlier request for changes). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
-| `DIAGRAMS` | feature flag for orphan-branch PR visual diagrams: `off` (default) or `on`. When `on`, checkout runners may return validated SVGs that the Worker commits to `DIAGRAM_BRANCH` and embeds in a sticky PR comment. |
-| `DIAGRAM_BRANCH` | orphan branch name used to store PR diagram SVGs when `DIAGRAMS=on` (default `pr-review-bot-assets`). Must not be the repository's default branch; existing branches without a `.pr-review-bot-assets` root marker are never touched. |
-
-`PROVIDER` examples:
-
-```json
-{ "type": "worker", "model": "google:gemini-2.5-flash", "maxConcurrency": 2, "maxDiffKB": 300 }
-{ "type": "self-hosted" }
-{ "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2 }
-{ "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2,
-  "pool": { "idleTimeoutSec": 300, "maxRuntimeSec": 2700, "minIdle": 1 } }
-{ "type": "cascade", "after": 180,
-  "providers": [ { "type": "self-hosted", "offlineAfter": 60 },
-                 { "type": "github-actions", "repo": "me/public-review-runner", "visibility": "public", "pool": true },
-                 { "type": "github-actions", "repo": "me/private-review-runner", "visibility": "private", "pool": true },
-                 { "type": "worker" } ] }
-```
-
-A cascade moves to its next provider when the current one is unavailable, has kept a task waiting
-for `after` seconds, or failed it. Cascades nest. Any provider accepts an optional `visibility`
-(`"public"` or `"private"`): `"public"` matches only repositories explicitly known to be public
-(fail-closed when unknown), so private PRs never land on a public runner repository.
-
-### 3a. Self-hosted runner
+#### Option A: Self-hosted runner
 
 ```sh
 docker build -t litecr .
@@ -182,7 +209,7 @@ or, with Node 22.18+ and git 2.31+ installed: `node cli.ts runner` with the same
 | `WORK_DIR` | where repositories are cached and checked out |
 | `NOTIFY_WEBHOOK`, `NOTIFY_COMMAND` | where to report problems (the command gets the message as its argument) |
 
-### 3b. GitHub Actions runner (one-shot or warm pool)
+#### Option B: GitHub Actions runner (one-shot or warm pool)
 
 Create a runner repository, copy [examples/runner-repo/.github/workflows/review.yml](examples/runner-repo/.github/workflows/review.yml)
 into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and optionally `REVIEW_AUTHORS`, `REVIEW_MODEL`,
