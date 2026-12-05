@@ -1,9 +1,12 @@
-// Copy to wrangler.jsonc and fill in. Secrets (wrangler secret put):
+// Copy to wrangler.jsonc and fill in.
+// Quickest setup: deploy once without secrets, open https://<your-worker>/setup to create the
+// GitHub App with pre-filled permissions in one click, then save the secrets below (which
+// automatically disables /setup):
 //   GITHUB_WEBHOOK_SECRET   the App's webhook secret
 //   GITHUB_APP_PRIVATE_KEY  the App's private key (PEM as downloaded from GitHub)
 //   RUNNER_TOKEN            shared with your runners (any long random string)
 {
-  "name": "pr-review-bot",
+  "name": "litecr",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "routes": [{ "pattern": "review-bot.example.com", "custom_domain": true }],
@@ -12,11 +15,11 @@
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
     "BOT_SLUG": "my-review-bot",
-    "GITHUB_APP_ID": "123456",
+    "GITHUB_APP_ID": "",
     "REVIEW_AUTHORS": "",
     "CHECK": "info",
     "DIAGRAMS": "off",
     "DIAGRAM_BRANCH": "pr-review-bot-assets",
-    "PROVIDER": "{\"type\":\"cascade\",\"after\":180,\"providers\":[{\"type\":\"self-hosted\"},{\"type\":\"github-actions\",\"repo\":\"me/pr-review-runner\"}]}"
+    "PROVIDER": "{\"type\":\"worker\"}"
   }
 }
