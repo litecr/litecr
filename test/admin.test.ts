@@ -1853,6 +1853,136 @@ test('dashboard Allowed Owners chip editor preserves App owner default, adds org
   assert.equal(postedPatches[2]!.ALLOWED_OWNERS, '');
 });
 
+test('dashboard Allowed Owners chip editor warns before saving an owner-less list when App owner is undetected', async () => {
+  const env: WorkerEnvVars = { ADMIN_TOKEN: 'adm-secret-owners-no-app' };
+  const fakeHub = {
+    async fetch(input: string | URL | Request) {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      if (url.pathname === '/admin/state') {
+        const st = sampleHubState({}, env);
+        st.config.readonly.appOwner = '';
+        return Response.json(st);
+      }
+      if (url.pathname === '/admin/auth-config') return Response.json({ adminUsers: [], hasAdminUsersOverride: false });
+      return Response.json({ ok: true });
+    },
+  } as unknown as Parameters<typeof handleAdmin>[2];
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const dashRes = await handleAdmin(
+    new Request('https://bot.example.com/admin', { headers: { cookie: `litecr_admin_session=${sess.value}` } }),
+    env,
+    fakeHub,
+  );
+  assert.equal(dashRes.status, 200);
+  const html = await dashRes.text();
+  const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+  const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+  const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+  type MockEl = {
+    id: string;
+    value: string;
+    checked: boolean;
+    textContent: string;
+    className: string;
+    placeholder: string;
+    disabled: boolean;
+    style: Record<string, string>;
+    children: MockEl[];
+    listeners: Record<string, Array<(e?: unknown) => unknown>>;
+    attrs: Record<string, string>;
+    classList: { toggle: (c: string, f?: boolean) => void; add: (c: string) => void; remove: (c: string) => void };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void;
+    appendChild: (c: MockEl) => MockEl;
+    removeChild: (c: MockEl) => MockEl;
+    focus: () => void;
+    firstChild: MockEl | null;
+  };
+  const elements = new Map<string, MockEl>();
+  const makeEl = (id = ''): MockEl => {
+    const classes = new Set<string>();
+    const el: MockEl = {
+      id,
+      value: '',
+      checked: false,
+      textContent: '',
+      className: '',
+      placeholder: '',
+      disabled: false,
+      style: {},
+      children: [],
+      listeners: {},
+      attrs: {},
+      classList: {
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      getAttribute(k) { return el.attrs[k] ?? null; },
+      addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+      appendChild(c) { el.children.push(c); return c; },
+      removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+      focus() {},
+      get firstChild() { return el.children[0] ?? null; },
+    };
+    return el;
+  };
+  const getEl = (id: string): MockEl => {
+    let el = elements.get(id);
+    if (!el) { el = makeEl(id); elements.set(id, el); }
+    return el;
+  };
+  getEl('initial-state').textContent = stateMatch![1]!;
+
+  let confirmAnswer = false;
+  const confirmPrompts: string[] = [];
+  const postedPatches: Array<Record<string, unknown>> = [];
+  const sandbox = {
+    console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, parseInt,
+    confirm: (msg: string) => { confirmPrompts.push(msg); return confirmAnswer; },
+    fetch: async (url: string, init?: { body?: string }) => {
+      if (url === '/admin/api/settings') {
+        const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        postedPatches.push(patch);
+        const st = sampleHubState(mergeValidatedOverrides({}, patch, env), env);
+        st.config.readonly.appOwner = '';
+        return { ok: true, status: 200, json: async () => ({ ok: true, config: st.config, aiSecrets: [] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl(),
+      createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+      querySelector: () => makeEl(),
+      querySelectorAll: () => [],
+    },
+    window: { location: { href: 'https://bot.example.com/admin' } },
+  };
+  vm.runInNewContext(inlineScript, sandbox);
+
+  // Declining confirmation prevents silently dropping the unknown App owner
+  getEl('f-owner-add').value = 'litecr';
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(confirmPrompts.length, 1);
+  assert.match(confirmPrompts[0]!, /App owner has not been detected yet/);
+  assert.equal(postedPatches.length, 0);
+  assert.equal(getEl('owners-mode-pill').textContent, 'App owner only');
+  assert.equal(getEl('f-owner-add').value, 'litecr');
+  assert.match(getEl('banner').textContent, /App owner not detected yet/);
+
+  // Confirming explicitly saves the user-provided list
+  confirmAnswer = true;
+  getEl('f-owner-add').value = 'stkevintan, litecr';
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(confirmPrompts.length, 2);
+  assert.equal(postedPatches.length, 1);
+  assert.equal(postedPatches[0]!.ALLOWED_OWNERS, 'stkevintan, litecr');
+});
+
 
 
 

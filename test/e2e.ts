@@ -131,7 +131,7 @@ function runTaskCli(id: string | number): Promise<{ code: number | null; out: st
 }
 
 try {
-  await startWorker([`PROVIDER='${JSON.stringify(provider)}'`]);
+  await startWorker([`PROVIDER='${JSON.stringify(provider)}'`, 'ALLOWED_OWNERS=acme,broken,paused']);
 
   // --- entry checks
   {
@@ -140,6 +140,7 @@ try {
     assert.deepEqual(await hook('ping', {}), [200, 'pong']);
     assert.equal((await hook('pull_request', { action: 'closed', pull_request: gh.s.prs['acme/app#1'] }))[0], 204);
     assert.equal((await hook('pull_request', { action: 'synchronize', pull_request: { ...gh.s.prs['acme/app#1']!, user: { login: 'eve' } } }))[0], 204);
+    assert.equal((await hook('pull_request', { repository: { full_name: 'stranger/app' }, ...prEvent() }))[0], 204);
     assert.equal((await fetch(BASE + '/status', { method: 'POST' })).status, 404);
     log('ok  signature, filters, auth');
   }
@@ -293,6 +294,9 @@ try {
     'CHECK=full',
     `PROVIDER='{"type":"worker","model":"google:gemini-2.5-flash"}'`,
   ]);
+  // Default ALLOWED_OWNERS="" auto-detects App owner (acme) via GET /app and blocks other owners
+  assert.equal((await hook('pull_request', { repository: { full_name: 'broken/app' }, ...prEvent() }))[0], 204);
+  const brokenCallsBefore = gh.s.calls.filter(c => c === 'denied /app/installations/2/access_tokens').length;
   const head4 = newHead(4);
   const workerCallsBefore = gh.s.modelCalls.length;
   await hook('pull_request', prEvent());
@@ -318,6 +322,11 @@ try {
     replyInThread(gh.s, { rootId: rootComment.id, body: 'This is intended.' });
     const recThread = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json() as { created: number };
     assert.ok(recThread.created >= 1);
+    assert.equal(
+      gh.s.calls.filter(c => c === 'denied /app/installations/2/access_tokens').length,
+      brokenCallsBefore,
+      'default ALLOWED_OWNERS skips non-owner installation before minting tokens',
+    );
     await until('thread answered in the Worker', () => rootComment.replies.at(-1)?.login === `${BOT}[bot]`);
     assert.match(rootComment.replies.at(-1)!.body, /Still present/);
     assert.match(gh.s.threadModelCalls![0]!.prompt, /<file path="app\.js">/);

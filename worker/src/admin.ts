@@ -1925,6 +1925,18 @@ function renderDashboardPage(payload: {
           return false;
         }
 
+        if (wasDefault && !appOwner) {
+          var ok = confirm(
+            'GitHub App owner has not been detected yet. Switching to an explicit list (' +
+            next.join(', ') +
+            ') will block repositories owned by the App owner unless you include that account too. Continue?'
+          );
+          if (!ok) {
+            showBanner('App owner not detected yet — include your own GitHub username in the list or reload once GitHub is reachable.', true);
+            return false;
+          }
+        }
+
         allowedOwnersInvalidRaw = '';
         allowedOwnersWildcard = false;
         allowedOwnersList = next;

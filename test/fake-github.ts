@@ -260,6 +260,9 @@ export function startFakeGitHub({ head, author = 'alice', bare }: { head: string
       const body = raw ? asObj(JSON.parse(raw)) : null;
       s.calls.push(`${req.method} ${p}`);
       let m: RegExpMatchArray | null;
+      if (req.method === 'GET' && p === '/app') {
+        return json(res, 200, { id: 1, slug: BOT, owner: { login: 'acme', type: 'User' } });
+      }
       if (req.method === 'GET' && p === '/app/installations') {
         return json(res, 200, [
           { id: 2, account: { login: 'broken', type: 'Organization' } },
