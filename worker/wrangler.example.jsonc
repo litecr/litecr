@@ -9,7 +9,8 @@
   "name": "litecr",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  "routes": [{ "pattern": "review-bot.example.com", "custom_domain": true }],
+  "workers_dev": true,
+  // "routes": [{ "pattern": "review-bot.example.com", "custom_domain": true }],   // optional custom domain
   "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
   "triggers": { "crons": ["*/15 * * * *"] },
