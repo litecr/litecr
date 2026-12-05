@@ -1036,7 +1036,8 @@ test('POST /admin/api/ai-secrets encrypts write-only keys, updates Base URLs, cl
   const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
   assert.equal(dashRes.status, 200);
   const dashHtml = await dashRes.text();
-  assert.ok(dashHtml.includes('AI API Keys'));
+  assert.ok(dashHtml.includes('id="worker-ai-creds"'));
+  assert.ok(dashHtml.includes('id="cascade-ai-creds"'));
   assert.ok(dashHtml.includes('Iv23-readonly-client-id'));
   assert.ok(!dashHtml.includes('sk-ant-secret-never-echo'));
   assert.ok(!dashHtml.includes('sk-gateway-secret-never-echo'));
@@ -1420,5 +1421,165 @@ test('dashboard execution-mode editor round-trips hidden PROVIDER fields lossles
     pool: { idleTimeoutSec: 600, minIdle: 1, maxRuntimeSec: 1800, startupTimeoutSec: 90 },
   });
 });
+
+test('dashboard renders only the API key for the selected AI model and hides unrelated providers', async () => {
+  const env: WorkerEnvVars = {
+    ADMIN_TOKEN: 'adm-secret-contextual-ai',
+    PROVIDER: JSON.stringify({ type: 'worker', model: 'anthropic:claude-sonnet-5-5' }),
+  };
+  const fakeHub = createFakeHub(env);
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const cookie = `litecr_admin_session=${sess.value}`;
+  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+  const seedKeyRes = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ keys: { OPENAI_API_KEY: 'sk-openai-saved-override' } }),
+  }), env, fakeHub);
+  assert.equal(seedKeyRes.status, 200);
+  const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+  assert.equal(dashRes.status, 200);
+  const html = await dashRes.text();
+
+  const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+  assert.ok(stateMatch);
+  const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+  const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+  type MockEl = {
+    id: string;
+    value: string;
+    checked: boolean;
+    textContent: string;
+    className: string;
+    placeholder: string;
+    disabled: boolean;
+    style: Record<string, string>;
+    children: MockEl[];
+    listeners: Record<string, Array<(e?: unknown) => unknown>>;
+    attrs: Record<string, string>;
+    classes: Set<string>;
+    classList: { toggle: (c: string, f?: boolean) => void; add: (c: string) => void; remove: (c: string) => void; contains: (c: string) => boolean };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void;
+    appendChild: (c: MockEl) => MockEl;
+    removeChild: (c: MockEl) => MockEl;
+    focus: () => void;
+    firstChild: MockEl | null;
+  };
+  const elements = new Map<string, MockEl>();
+  const makeEl = (id = ''): MockEl => {
+    const classes = new Set<string>();
+    const el: MockEl = {
+      id,
+      value: '',
+      checked: false,
+      textContent: '',
+      className: '',
+      placeholder: '',
+      disabled: false,
+      style: {},
+      children: [],
+      listeners: {},
+      attrs: {},
+      classes,
+      classList: {
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      getAttribute(k) { return el.attrs[k] ?? null; },
+      addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+      appendChild(c) { el.children.push(c); return c; },
+      removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+      focus() {},
+      get firstChild() { return el.children[0] ?? null; },
+    };
+    return el;
+  };
+  const getEl = (id: string): MockEl => {
+    let el = elements.get(id);
+    if (!el) { el = makeEl(id); elements.set(id, el); }
+    return el;
+  };
+  getEl('initial-state').textContent = stateMatch[1]!;
+
+  // Track mode choice cards so we can simulate clicking execution mode buttons
+  const modeCards = ['worker', 'self-hosted', 'github-actions', 'cascade'].map(mode => {
+    const card = makeEl();
+    card.setAttribute('data-mode', mode);
+    return card;
+  });
+
+  const sandbox = {
+    console,
+    JSON,
+    Math,
+    Number,
+    Boolean,
+    String,
+    Array,
+    Object,
+    Date,
+    Error,
+    parseInt,
+    confirm: () => true,
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl(),
+      createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+      querySelector: () => makeEl(),
+      querySelectorAll: (sel: string) => (sel === '#mode-choices .choice-card' ? modeCards : []),
+    },
+    window: { location: { href: 'https://bot.example.com/admin' } },
+  };
+  vm.runInNewContext(inlineScript, sandbox);
+
+  const renderedProviders = (slotId: string) => getEl(slotId).children.map(c => c.getAttribute('data-ai-provider'));
+
+  // 1. Worker + Anthropic: only Anthropic API key shown; saved OpenAI key tucked into other-saved-keys
+  assert.deepEqual(renderedProviders('worker-ai-creds'), ['anthropic']);
+  assert.deepEqual(renderedProviders('cascade-ai-creds'), []);
+  assert.deepEqual(renderedProviders('custom-ai-creds'), []);
+  assert.equal(getEl('other-saved-keys').classList.contains('hidden'), false);
+  assert.equal(getEl('other-saved-keys-list').children.length, 1);
+
+  // 2. Switching AI Provider to OpenAI swaps model default to gpt-5, renders ONLY OpenAI, hides other-saved-keys
+  const wProvider = getEl('w-provider');
+  wProvider.value = 'openai';
+  for (const fn of wProvider.listeners.change || []) fn();
+  assert.equal(getEl('w-model').value, 'gpt-5');
+  assert.deepEqual(renderedProviders('worker-ai-creds'), ['openai']);
+  assert.equal(getEl('other-saved-keys').classList.contains('hidden'), true);
+
+  // 3. Switching to Self-Hosted Runner hides all active AI key inputs and surfaces saved OpenAI key in disclosure
+  const selfHostedCard = modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!;
+  for (const fn of selfHostedCard.listeners.click || []) fn();
+  assert.deepEqual(renderedProviders('worker-ai-creds'), []);
+  assert.deepEqual(renderedProviders('cascade-ai-creds'), []);
+  assert.deepEqual(renderedProviders('custom-ai-creds'), []);
+  assert.equal(getEl('other-saved-keys').classList.contains('hidden'), false);
+
+  // 4. Custom routing referencing google + anthropic renders ONLY those two providers
+  const toggleCustom = getEl('btn-toggle-custom');
+  for (const fn of toggleCustom.listeners.click || []) fn();
+  const rawEl = getEl('f-provider-raw');
+  rawEl.value = JSON.stringify({
+    type: 'cascade',
+    providers: [
+      { type: 'worker', visibility: 'public', model: 'google:gemini-2.5-flash' },
+      { type: 'worker', visibility: 'private', model: 'anthropic:claude-sonnet-5-5' },
+    ],
+  });
+  for (const fn of rawEl.listeners.input || []) fn();
+  assert.deepEqual(renderedProviders('custom-ai-creds'), ['google', 'anthropic']);
+  assert.deepEqual(renderedProviders('worker-ai-creds'), []);
+  assert.equal(getEl('other-saved-keys').classList.contains('hidden'), false);
+});
+
 
 

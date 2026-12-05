@@ -457,17 +457,30 @@ const ADMIN_CSS = `
   .step-check input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
   .step-body { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
   .hidden { display: none !important; }
-  .ai-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  @media (max-width: 680px) { .ai-grid { grid-template-columns: 1fr; } }
-  .ai-card { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ai-inline-slot { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 14px; }
+  .ai-inline-slot:empty { display: none; margin: 0; }
+  .ai-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .step-body .ai-card { background: var(--surface2); }
   .ai-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-  .ai-name { font-weight: 700; font-size: 14px; }
+  .ai-name { font-weight: 600; font-size: 13.5px; }
   .ai-sub { font-size: 12px; color: var(--muted); margin-top: 1px; }
   .ai-input-row { display: flex; gap: 6px; align-items: center; }
   .ai-input-row input { flex: 1; min-width: 0; }
   .ai-warn { font-size: 12px; color: var(--danger); }
   .ai-endpoint-wrap { display: flex; flex-direction: column; gap: 5px; }
   .ai-endpoint-wrap label { font-size: 12px; font-weight: 500; color: var(--muted); }
+  .ai-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card-footer-row { margin-top: 12px; display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .card-footer-row .btn-link { margin-left: auto; }
+  .other-keys { font-size: 12.5px; color: var(--muted); }
+  .other-keys summary { cursor: pointer; user-select: none; display: inline-flex; align-items: center; gap: 6px; list-style: none; }
+  .other-keys summary::-webkit-details-marker { display: none; }
+  .other-keys summary::before { content: '▸'; font-size: 11px; transition: transform 0.12s ease; display: inline-block; }
+  .other-keys[open] summary::before { transform: rotate(90deg); }
+  .other-keys summary:hover { color: var(--fg); }
+  .other-keys-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface2); min-width: 260px; }
+  .other-key-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .other-key-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--fg); font-weight: 500; }
   .save-bar {
     display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
     padding: 13px 18px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border);
@@ -677,7 +690,7 @@ function renderDashboardPage(payload: {
           <div class="choice-grid" id="mode-choices">
             <button class="choice-card" type="button" data-mode="worker">
               <div class="choice-top"><span class="choice-title">Cloudflare Worker</span><span class="choice-radio"></span></div>
-              <div class="choice-desc">Zero-server. Runs reviews directly here using your AI API key below.</div>
+              <div class="choice-desc">Zero-server. Runs reviews directly here using your selected AI model.</div>
             </button>
             <button class="choice-card" type="button" data-mode="self-hosted">
               <div class="choice-top"><span class="choice-title">Self-Hosted Runner</span><span class="choice-radio"></span></div>
@@ -710,6 +723,7 @@ function renderDashboardPage(payload: {
                 <input id="w-model" class="mono-input" type="text" placeholder="claude-sonnet-5-5">
               </div>
             </div>
+            <div id="worker-ai-creds" class="ai-inline-slot"></div>
             <div class="row-2">
               <div>
                 <div class="field-head"><label for="w-concurrency">Max concurrent reviews</label></div>
@@ -837,6 +851,7 @@ function renderDashboardPage(payload: {
                     <input id="c-w-model" class="mono-input" type="text" placeholder="claude-sonnet-5-5">
                   </div>
                 </div>
+                <div id="cascade-ai-creds" class="ai-inline-slot" style="margin-bottom:0"></div>
               </div>
             </div>
             <div class="field" style="margin-top:12px">
@@ -849,22 +864,16 @@ function renderDashboardPage(payload: {
             <div class="subpanel-title">Custom Routing Rule</div>
             <textarea id="f-provider-raw" spellcheck="false"></textarea>
             <div class="hint" id="custom-routing-hint">Used for advanced rules such as splitting public and private repositories.</div>
+            <div id="custom-ai-creds" class="ai-inline-slot" style="margin-bottom:0"></div>
           </div>
 
-          <div style="margin-top:10px;display:flex;justify-content:flex-end">
+          <div class="card-footer-row">
+            <details id="other-saved-keys" class="other-keys hidden">
+              <summary id="other-saved-keys-summary"></summary>
+              <div id="other-saved-keys-list" class="other-keys-list"></div>
+            </details>
             <button class="btn-link" type="button" id="btn-toggle-custom">Advanced custom routing…</button>
           </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2>AI API Keys</h2>
-              <p class="sub">Credentials used for in-Worker reviews. Keys are encrypted at rest and never shown again after saving.</p>
-            </div>
-          </div>
-          <div class="ai-grid" id="ai-providers-grid"></div>
-          <div class="hint" style="margin-top:10px">Leave a key blank to keep it unchanged. Using a custom endpoint requires saving an API key for that provider here.</div>
         </section>
 
         <section class="card">
@@ -985,6 +994,10 @@ function renderDashboardPage(payload: {
       var providerDirty = false;
       var formDirty = false;
       var expandedEndpoints = {};
+      var draftAiKeys = {};
+      var draftAiUrls = {};
+      var renderedAiSignature = '';
+      var lastCustomProviders = [];
 
       var MODEL_PLACEHOLDERS = {
         anthropic: 'claude-sonnet-5-5',
@@ -1062,6 +1075,63 @@ function renderDashboardPage(payload: {
       function updateModelPlaceholder(selectId, inputId) {
         var p = document.getElementById(selectId).value;
         document.getElementById(inputId).placeholder = MODEL_PLACEHOLDERS[p] || 'model-id';
+      }
+
+      function isDefaultModelName(val) {
+        var v = String(val || '').trim();
+        if (!v) return true;
+        return Object.keys(MODEL_PLACEHOLDERS).some(function (k) { return MODEL_PLACEHOLDERS[k] === v; });
+      }
+
+      function handleProviderSelectChange(selectId, inputId) {
+        var p = document.getElementById(selectId).value;
+        var inp = document.getElementById(inputId);
+        if (isDefaultModelName(inp.value)) {
+          inp.value = MODEL_PLACEHOLDERS[p] || '';
+        }
+        updateModelPlaceholder(selectId, inputId);
+        providerDirty = true;
+        setDirty(true);
+        syncAiProviders();
+      }
+
+      function collectWorkerProviders(node, out) {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+        if (node.type === 'worker') {
+          var p = splitModel(node.model).provider;
+          if (MODEL_PLACEHOLDERS[p] && out.indexOf(p) === -1) out.push(p);
+          return;
+        }
+        if (Array.isArray(node.providers)) {
+          for (var i = 0; i < node.providers.length; i++) {
+            collectWorkerProviders(node.providers[i], out);
+          }
+        }
+      }
+
+      function getActiveAiProviders() {
+        if (selectedMode === 'worker') {
+          var wp = document.getElementById('w-provider').value || 'anthropic';
+          return MODEL_PLACEHOLDERS[wp] ? [wp] : ['anthropic'];
+        }
+        if (selectedMode === 'cascade') {
+          if (!document.getElementById('c-use-w').checked) return [];
+          var cp = document.getElementById('c-w-provider').value || 'anthropic';
+          return MODEL_PLACEHOLDERS[cp] ? [cp] : ['anthropic'];
+        }
+        if (selectedMode === 'custom') {
+          var raw = document.getElementById('f-provider-raw').value;
+          try {
+            var parsed = JSON.parse(raw || '{}');
+            var found = [];
+            collectWorkerProviders(parsed, found);
+            lastCustomProviders = found;
+            return found;
+          } catch (_) {
+            return lastCustomProviders.slice();
+          }
+        }
+        return [];
       }
 
       function cloneObj(o) {
@@ -1254,6 +1324,7 @@ function renderDashboardPage(payload: {
         document.getElementById('c-sh-body').classList.toggle('hidden', !document.getElementById('c-use-sh').checked);
         document.getElementById('c-gh-body').classList.toggle('hidden', !document.getElementById('c-use-gh').checked);
         document.getElementById('c-w-body').classList.toggle('hidden', !document.getElementById('c-use-w').checked);
+        syncAiProviders();
       }
 
       function renderStatus() {
@@ -1384,139 +1455,226 @@ function renderDashboardPage(payload: {
         });
       }
 
+      function buildAiCard(item, eff) {
+        var card = document.createElement('div');
+        card.className = 'ai-card';
+        card.setAttribute('data-ai-provider', item.provider);
+
+        var head = document.createElement('div');
+        head.className = 'ai-head';
+        var left = document.createElement('div');
+        var name = document.createElement('div');
+        name.className = 'ai-name';
+        name.textContent = item.label + ' API Key';
+        var sub = document.createElement('div');
+        sub.className = 'ai-sub';
+        sub.textContent = PROVIDER_SUBTITLES[item.provider] || item.note;
+        left.appendChild(name);
+        left.appendChild(sub);
+
+        var statusText = 'Not configured';
+        var statusKind = '';
+        var dotCls = 'dot';
+        if (item.overrideUnreadable) {
+          statusText = 'Needs re-entry';
+          statusKind = 'err';
+          dotCls = 'dot dot-err';
+        } else if (item.configured) {
+          statusText = 'Configured';
+          statusKind = 'ok';
+          dotCls = 'dot dot-ok';
+        }
+        var badge = document.createElement('span');
+        badge.className = 'pill' + (statusKind ? ' pill-' + statusKind : '');
+        var d = document.createElement('span');
+        d.className = dotCls;
+        badge.appendChild(d);
+        badge.appendChild(document.createTextNode(statusText));
+        head.appendChild(left);
+        head.appendChild(badge);
+        card.appendChild(head);
+
+        var keyRow = document.createElement('div');
+        keyRow.className = 'ai-input-row';
+        var keyInput = document.createElement('input');
+        keyInput.type = 'password';
+        keyInput.className = 'mono-input';
+        keyInput.id = 'ai-key-' + item.provider;
+        keyInput.setAttribute('data-ai-key', item.keyName);
+        keyInput.setAttribute('aria-label', item.label + ' API key');
+        keyInput.autocomplete = 'new-password';
+        keyInput.spellcheck = false;
+        keyInput.placeholder = item.configured ? '•••••••• (enter new key to replace)' : 'Paste ' + item.label + ' API key…';
+        if (draftAiKeys[item.provider]) keyInput.value = draftAiKeys[item.provider];
+        keyInput.addEventListener('input', function () {
+          draftAiKeys[item.provider] = keyInput.value;
+          setDirty(true);
+        });
+        keyRow.appendChild(keyInput);
+
+        if (item.hasOverride) {
+          var clearBtn = document.createElement('button');
+          clearBtn.type = 'button';
+          clearBtn.className = 'btn btn-danger btn-sm';
+          clearBtn.setAttribute('data-clear-key', item.keyName);
+          clearBtn.textContent = 'Remove';
+          clearBtn.addEventListener('click', function () { removeSavedAiKey(item, clearBtn); });
+          keyRow.appendChild(clearBtn);
+        }
+        card.appendChild(keyRow);
+
+        if (item.overrideUnreadable) {
+          var warn = document.createElement('div');
+          warn.className = 'ai-warn';
+          warn.textContent = 'Previously saved key could not be unlocked after a server secret rotation. Enter a new key or click Remove.';
+          card.appendChild(warn);
+        }
+
+        var curUrl = draftAiUrls[item.provider] !== undefined
+          ? draftAiUrls[item.provider]
+          : String(eff[item.baseUrlKey] || '').trim();
+        var showEndpoint = item.provider === 'compatible' || Boolean(curUrl) || Boolean(expandedEndpoints[item.provider]);
+
+        var epWrap = document.createElement('div');
+        epWrap.className = 'ai-endpoint-wrap' + (showEndpoint ? '' : ' hidden');
+        var epLabel = document.createElement('label');
+        epLabel.setAttribute('for', 'ai-url-' + item.provider);
+        epLabel.textContent = item.provider === 'compatible' ? 'API endpoint URL' : 'Custom API endpoint (optional)';
+        var epInput = document.createElement('input');
+        epInput.type = 'text';
+        epInput.className = 'mono-input';
+        epInput.id = 'ai-url-' + item.provider;
+        epInput.setAttribute('data-ai-url', item.baseUrlKey);
+        epInput.placeholder = item.provider === 'compatible'
+          ? 'https://ai-gateway.vercel.sh/v1'
+          : (item.baseUrlPlaceholder || 'https://…').replace(/\s*\(optional\)$/i, '');
+        epInput.value = curUrl;
+        epInput.addEventListener('input', function () {
+          draftAiUrls[item.provider] = epInput.value;
+          setDirty(true);
+        });
+        epWrap.appendChild(epLabel);
+        epWrap.appendChild(epInput);
+        card.appendChild(epWrap);
+
+        var foot = document.createElement('div');
+        foot.className = 'ai-foot';
+        var note = document.createElement('span');
+        note.className = 'hint';
+        note.style.marginTop = '0';
+        note.textContent = showEndpoint
+          ? 'Encrypted at rest. Using a custom endpoint requires saving an API key here.'
+          : 'Encrypted at rest and never shown again. Leave blank to keep unchanged.';
+        foot.appendChild(note);
+
+        if (!showEndpoint) {
+          var toggleEp = document.createElement('button');
+          toggleEp.type = 'button';
+          toggleEp.className = 'btn-link';
+          toggleEp.textContent = '+ Custom endpoint';
+          toggleEp.addEventListener('click', function () {
+            expandedEndpoints[item.provider] = true;
+            epWrap.classList.remove('hidden');
+            toggleEp.classList.add('hidden');
+            note.textContent = 'Encrypted at rest. Using a custom endpoint requires saving an API key here.';
+            epInput.focus();
+          });
+          foot.appendChild(toggleEp);
+        }
+        card.appendChild(foot);
+        return card;
+      }
+
+      async function removeSavedAiKey(item, btn) {
+        btn.disabled = true;
+        try {
+          var keysPatch = {};
+          keysPatch[item.keyName] = null;
+          var data = await apiPost('/admin/api/ai-secrets', { keys: keysPatch });
+          if (data.config) state.config = data.config;
+          if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
+          delete expandedEndpoints[item.provider];
+          delete draftAiKeys[item.provider];
+          delete draftAiUrls[item.provider];
+          renderAiProviders();
+          showBanner('Removed saved API key for ' + item.label + '.', false);
+        } catch (err) {
+          showBanner(err.message, true);
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
       function renderAiProviders() {
-        var grid = document.getElementById('ai-providers-grid');
-        clearChildren(grid);
+        var slots = {
+          worker: document.getElementById('worker-ai-creds'),
+          cascade: document.getElementById('cascade-ai-creds'),
+          custom: document.getElementById('custom-ai-creds')
+        };
+        Object.keys(slots).forEach(function (k) {
+          if (slots[k]) clearChildren(slots[k]);
+        });
+
         var cfg = state.config || {};
         var eff = cfg.effective || {};
         var items = state.aiSecrets || [];
+        var byProvider = {};
+        items.forEach(function (it) { byProvider[it.provider] = it; });
 
-        items.forEach(function (item) {
-          var card = document.createElement('div');
-          card.className = 'ai-card';
-          card.setAttribute('data-ai-provider', item.provider);
+        var activeProviders = getActiveAiProviders();
+        renderedAiSignature = selectedMode + '|' + activeProviders.join(',');
+        var targetSlot = slots[selectedMode];
+        if (targetSlot) {
+          activeProviders.forEach(function (p) {
+            if (byProvider[p]) targetSlot.appendChild(buildAiCard(byProvider[p], eff));
+          });
+        }
 
-          var head = document.createElement('div');
-          head.className = 'ai-head';
-          var left = document.createElement('div');
-          var name = document.createElement('div');
-          name.className = 'ai-name';
-          name.textContent = item.label;
-          var sub = document.createElement('div');
-          sub.className = 'ai-sub';
-          sub.textContent = PROVIDER_SUBTITLES[item.provider] || item.note;
-          left.appendChild(name);
-          left.appendChild(sub);
-
-          var statusText = 'Not configured';
-          var statusKind = '';
-          var dotCls = 'dot';
-          if (item.overrideUnreadable) {
-            statusText = 'Needs re-entry';
-            statusKind = 'err';
-            dotCls = 'dot dot-err';
-          } else if (item.configured) {
-            statusText = 'Configured';
-            statusKind = 'ok';
-            dotCls = 'dot dot-ok';
-          }
-          var badge = document.createElement('span');
-          badge.className = 'pill' + (statusKind ? ' pill-' + statusKind : '');
-          var d = document.createElement('span');
-          d.className = dotCls;
-          badge.appendChild(d);
-          badge.appendChild(document.createTextNode(statusText));
-          head.appendChild(left);
-          head.appendChild(badge);
-          card.appendChild(head);
-
-          var keyRow = document.createElement('div');
-          keyRow.className = 'ai-input-row';
-          var keyInput = document.createElement('input');
-          keyInput.type = 'password';
-          keyInput.className = 'mono-input';
-          keyInput.id = 'ai-key-' + item.provider;
-          keyInput.setAttribute('data-ai-key', item.keyName);
-          keyInput.setAttribute('aria-label', item.label + ' API key');
-          keyInput.autocomplete = 'new-password';
-          keyInput.spellcheck = false;
-          keyInput.placeholder = item.configured ? '•••••••• (enter new key to replace)' : 'Paste API key…';
-          keyInput.addEventListener('input', function () { setDirty(true); });
-          keyRow.appendChild(keyInput);
-
-          if (item.hasOverride) {
-            var clearBtn = document.createElement('button');
-            clearBtn.type = 'button';
-            clearBtn.className = 'btn btn-danger btn-sm';
-            clearBtn.setAttribute('data-clear-key', item.keyName);
-            clearBtn.textContent = 'Remove';
-            clearBtn.addEventListener('click', async function () {
-              clearBtn.disabled = true;
-              try {
-                var keysPatch = {};
-                keysPatch[item.keyName] = null;
-                var data = await apiPost('/admin/api/ai-secrets', { keys: keysPatch });
-                if (data.config) state.config = data.config;
-                if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
-                delete expandedEndpoints[item.provider];
-                renderAiProviders();
-                showBanner('Removed saved API key for ' + item.label + '.', false);
-              } catch (err) {
-                showBanner(err.message, true);
-              } finally {
-                clearBtn.disabled = false;
-              }
+        // Only surface a quiet collapsible list for saved keys belonging to other (non-active) providers
+        var otherWrap = document.getElementById('other-saved-keys');
+        var otherSummary = document.getElementById('other-saved-keys-summary');
+        var otherList = document.getElementById('other-saved-keys-list');
+        if (otherWrap && otherSummary && otherList) {
+          var others = items.filter(function (it) {
+            return activeProviders.indexOf(it.provider) === -1 && (it.hasOverride || it.overrideUnreadable);
+          });
+          clearChildren(otherList);
+          if (!others.length) {
+            otherWrap.classList.add('hidden');
+          } else {
+            otherWrap.classList.remove('hidden');
+            clearChildren(otherSummary);
+            var names = others.map(function (it) { return it.label; }).join(', ');
+            otherSummary.appendChild(document.createTextNode(
+              String(others.length) + ' other saved API ' + (others.length === 1 ? 'key' : 'keys') + ' (' + names + ')'
+            ));
+            if (others.some(function (it) { return it.overrideUnreadable; })) {
+              otherSummary.appendChild(pill('Needs re-entry', 'err'));
+            }
+            others.forEach(function (it) {
+              var row = document.createElement('div');
+              row.className = 'other-key-row';
+              var info = document.createElement('div');
+              info.className = 'other-key-info';
+              info.appendChild(document.createTextNode(it.label));
+              info.appendChild(pill(it.overrideUnreadable ? 'Needs re-entry' : 'Saved', it.overrideUnreadable ? 'err' : 'ok'));
+              var rm = document.createElement('button');
+              rm.type = 'button';
+              rm.className = 'btn btn-danger btn-sm';
+              rm.setAttribute('data-clear-key', it.keyName);
+              rm.textContent = 'Remove';
+              rm.addEventListener('click', function () { removeSavedAiKey(it, rm); });
+              row.appendChild(info);
+              row.appendChild(rm);
+              otherList.appendChild(row);
             });
-            keyRow.appendChild(clearBtn);
           }
-          card.appendChild(keyRow);
+        }
+      }
 
-          if (item.overrideUnreadable) {
-            var warn = document.createElement('div');
-            warn.className = 'ai-warn';
-            warn.textContent = 'Previously saved key could not be unlocked after a server secret rotation. Enter a new key or click Remove.';
-            card.appendChild(warn);
-          }
-
-          var curUrl = String(eff[item.baseUrlKey] || '').trim();
-          var showEndpoint = item.provider === 'compatible' || Boolean(curUrl) || Boolean(expandedEndpoints[item.provider]);
-
-          var epWrap = document.createElement('div');
-          epWrap.className = 'ai-endpoint-wrap' + (showEndpoint ? '' : ' hidden');
-          var epLabel = document.createElement('label');
-          epLabel.setAttribute('for', 'ai-url-' + item.provider);
-          epLabel.textContent = item.provider === 'compatible' ? 'API endpoint URL' : 'Custom API endpoint (optional)';
-          var epInput = document.createElement('input');
-          epInput.type = 'text';
-          epInput.className = 'mono-input';
-          epInput.id = 'ai-url-' + item.provider;
-          epInput.setAttribute('data-ai-url', item.baseUrlKey);
-          epInput.placeholder = item.provider === 'compatible'
-            ? 'https://ai-gateway.vercel.sh/v1'
-            : (item.baseUrlPlaceholder || 'https://…').replace(/\s*\(optional\)$/i, '');
-          epInput.value = curUrl;
-          epInput.addEventListener('input', function () { setDirty(true); });
-          epWrap.appendChild(epLabel);
-          epWrap.appendChild(epInput);
-          card.appendChild(epWrap);
-
-          if (!showEndpoint) {
-            var toggleEp = document.createElement('button');
-            toggleEp.type = 'button';
-            toggleEp.className = 'btn-link';
-            toggleEp.style.alignSelf = 'flex-start';
-            toggleEp.textContent = '+ Custom endpoint';
-            toggleEp.addEventListener('click', function () {
-              expandedEndpoints[item.provider] = true;
-              epWrap.classList.remove('hidden');
-              toggleEp.classList.add('hidden');
-              epInput.focus();
-            });
-            card.appendChild(toggleEp);
-          }
-
-          grid.appendChild(card);
-        });
+      function syncAiProviders() {
+        var sig = selectedMode + '|' + getActiveAiProviders().join(',');
+        if (sig !== renderedAiSignature) renderAiProviders();
       }
 
       function applyProviderForm(raw, fallbackToWorker) {
@@ -1625,14 +1783,10 @@ function renderDashboardPage(payload: {
       });
 
       document.getElementById('w-provider').addEventListener('change', function () {
-        updateModelPlaceholder('w-provider', 'w-model');
-        providerDirty = true;
-        setDirty(true);
+        handleProviderSelectChange('w-provider', 'w-model');
       });
       document.getElementById('c-w-provider').addEventListener('change', function () {
-        updateModelPlaceholder('c-w-provider', 'c-w-model');
-        providerDirty = true;
-        setDirty(true);
+        handleProviderSelectChange('c-w-provider', 'c-w-model');
       });
 
       ['w-model', 'w-concurrency', 'w-maxdiff', 'sh-offline', 'gh-repo', 'gh-workflow', 'gh-ref', 'gh-concurrency', 'gh-pool', 'gh-pool-idle', 'gh-pool-min', 'c-after', 'c-use-sh', 'c-sh-offline', 'c-use-gh', 'c-gh-repo', 'c-gh-concurrency', 'c-gh-pool', 'c-use-w', 'c-w-model', 'f-provider-raw'].forEach(function (id) {
@@ -1722,6 +1876,8 @@ function renderDashboardPage(payload: {
             var aiData = await apiPost('/admin/api/ai-secrets', { keys: keys, baseUrls: baseUrls });
             if (aiData.config) state.config = aiData.config;
             if (aiData.aiSecrets) state.aiSecrets = aiData.aiSecrets;
+            draftAiKeys = {};
+            draftAiUrls = {};
             aiSaved = true;
           }
           if (hasSettingsChanges) {
@@ -1748,6 +1904,8 @@ function renderDashboardPage(payload: {
           if (data.config) state.config = data.config;
           if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
           expandedEndpoints = {};
+          draftAiKeys = {};
+          draftAiUrls = {};
           renderConfigForm();
           renderAiProviders();
           showBanner('All settings reset to defaults.', false);
@@ -1767,6 +1925,9 @@ function renderDashboardPage(payload: {
           var data = await res.json();
           if (!res.ok) throw new Error(data.error || 'Refresh failed');
           state = data;
+          expandedEndpoints = {};
+          draftAiKeys = {};
+          draftAiUrls = {};
           renderStatus();
           renderSystem();
           renderConfigForm();
