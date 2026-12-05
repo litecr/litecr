@@ -340,6 +340,8 @@ export interface TaskConfig {
   bot: string;
   botLogin: string;
   command: string;
+  /** Optional alternate `@<handle>` alias accepted for review/pause/resume commands (e.g. `litecr` when running as `github-actions[bot]`). */
+  commandBot?: string;
   authors: string[];
   api: string;
   via?: string;
@@ -350,6 +352,7 @@ export interface ControlConfig {
   bot: string;
   botLogin: string;
   command: string;
+  commandBot?: string;
   api: string;
 }
 

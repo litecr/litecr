@@ -1,0 +1,24 @@
+// Root Wrangler config for one-click "Deploy to Cloudflare" and root-level deploys.
+// After deploying, open https://<your-worker>.workers.dev/setup to create your GitHub App
+// with pre-filled permissions in one click — no custom domain or local CLI required.
+// `keep_vars: true` preserves dashboard-configured BOT_SLUG and GITHUB_APP_ID across
+// future Workers Builds redeploys (do not hardcode them in `vars` below unless you manage
+// them in your own fork).
+// (Local custom deploys in worker/ can still use worker/wrangler.jsonc independently.)
+{
+  "name": "litecr",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "keep_vars": true,
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "vars": {
+    "REVIEW_AUTHORS": "",
+    "CHECK": "info",
+    "DIAGRAMS": "off",
+    "DIAGRAM_BRANCH": "pr-review-bot-assets",
+    "PROVIDER": "{\"type\":\"worker\"}"
+  }
+}

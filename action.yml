@@ -1,0 +1,117 @@
+name: 'LiteCR — AI Pull Request Reviewer'
+description: 'Zero-SaaS, BYOA pull request code reviewer with full-repo read-only inspection, adversarial verification, and PR diagrams.'
+author: 'litecr'
+branding:
+  icon: 'eye'
+  color: 'orange'
+
+inputs:
+  github_token:
+    description: 'GitHub token used to read PRs and post reviews (defaults to the workflow GITHUB_TOKEN).'
+    required: false
+    default: ${{ github.token }}
+  model:
+    description: 'Model spec (<provider>:<model>, e.g. anthropic:claude-sonnet-5-5, openai:gpt-5.3-codex, google:gemini-2.5-pro).'
+    required: false
+    default: ''
+  verify:
+    description: 'Independent read-only verification pass: off, blocking, or all.'
+    required: false
+    default: 'off'
+  verify_model:
+    description: 'Optional separate model spec for the verification pass.'
+    required: false
+    default: ''
+  diagram:
+    description: 'Visual PR diagram pass: off, auto, or always (requires contents: write permission).'
+    required: false
+    default: 'off'
+  diagram_model:
+    description: 'Optional separate model spec for PR diagram generation.'
+    required: false
+    default: ''
+  diagram_branch:
+    description: 'Orphan branch storing rendered PR diagram SVGs.'
+    required: false
+    default: 'pr-review-bot-assets'
+  check:
+    description: 'Review gate mode: off, info (comment only), strict (fail job on blocking), or full (REQUEST_CHANGES/APPROVE + fail job on blocking).'
+    required: false
+    default: 'info'
+  authors:
+    description: 'Optional comma-separated allowlist of PR authors for automatic reviews (empty = everyone).'
+    required: false
+    default: ''
+  bot_slug:
+    description: 'Bot/App slug that owns github_token (default: github-actions for GITHUB_TOKEN).'
+    required: false
+    default: 'github-actions'
+  mention:
+    description: 'Handle used in PR comment commands: @<mention> review | pause | resume.'
+    required: false
+    default: 'litecr'
+  max_steps:
+    description: 'Maximum read-only tool steps per review.'
+    required: false
+    default: ''
+  timeout_sec:
+    description: 'Review timeout in seconds.'
+    required: false
+    default: '600'
+  resolve_threads:
+    description: 'Automatically resolve settled bot threads on follow-up rounds (true/false).'
+    required: false
+    default: 'true'
+  pr:
+    description: 'Pull request number when triggered manually via workflow_dispatch.'
+    required: false
+    default: ''
+  node_version:
+    description: 'Node.js version (>=22.18 required for native TypeScript execution).'
+    required: false
+    default: '22'
+
+outputs:
+  status:
+    description: 'Review outcome: done, skipped, or failed.'
+    value: ${{ steps.run.outputs.status }}
+  verdict:
+    description: 'Review verdict when status=done: clean, notes, or blocking.'
+    value: ${{ steps.run.outputs.verdict }}
+  review_url:
+    description: 'URL of the posted GitHub pull request review, if any.'
+    value: ${{ steps.run.outputs.review_url }}
+  reason:
+    description: 'Skip or failure detail, if any.'
+    value: ${{ steps.run.outputs.reason }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node_version }}
+    - name: Install LiteCR dependencies
+      shell: bash
+      run: npm ci --omit=dev --no-audit --no-fund --prefix "${{ github.action_path }}"
+    - name: Run LiteCR review
+      id: run
+      shell: bash
+      env:
+        INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_VERIFY: ${{ inputs.verify }}
+        INPUT_VERIFY_MODEL: ${{ inputs.verify_model }}
+        INPUT_DIAGRAM: ${{ inputs.diagram }}
+        INPUT_DIAGRAM_MODEL: ${{ inputs.diagram_model }}
+        INPUT_DIAGRAM_BRANCH: ${{ inputs.diagram_branch }}
+        INPUT_CHECK: ${{ inputs.check }}
+        INPUT_AUTHORS: ${{ inputs.authors }}
+        INPUT_BOT_SLUG: ${{ inputs.bot_slug }}
+        INPUT_MENTION: ${{ inputs.mention }}
+        INPUT_MAX_STEPS: ${{ inputs.max_steps }}
+        INPUT_TIMEOUT_SEC: ${{ inputs.timeout_sec }}
+        INPUT_RESOLVE_THREADS: ${{ inputs.resolve_threads }}
+        INPUT_PR: ${{ inputs.pr }}
+      run: node "${{ github.action_path }}/action/run.ts"
