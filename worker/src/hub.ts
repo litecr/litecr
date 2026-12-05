@@ -11,6 +11,8 @@ import {
   type SchedulableTask,
 } from './providers.ts';
 import {
+  AI_BASE_URL_KEYS,
+  AI_SECRET_KEYS,
   envDefaultsSnapshot,
   graphqlAuthorAllowed,
   mergeValidatedOverrides,
@@ -18,12 +20,23 @@ import {
   safeEqual,
   sanitizeStoredOverrides,
   settings,
+  validateAiSecretValue,
+  type AiBaseUrlKey,
+  type AiSecretKey,
   type RuntimeSettingsOverrides,
   type WorkerEnvVars,
   type WorkerSettings,
 } from './util.ts';
 import type { AdminConfigSnapshot } from './admin.ts';
-import { reviewWithModel } from './llm.ts';
+import {
+  aiSecretStatus,
+  decryptAiSecretsMap,
+  encryptAiSecret,
+  sanitizeEncryptedAiSecretsMap,
+  type AiSecretStatusItem,
+  type EncryptedAiSecretsMap,
+} from './secrets.ts';
+import { extractModelEnv, reviewWithModel, type ModelEnv } from './llm.ts';
 import { publishDiagram } from './assets.ts';
 import { github } from '../../core/github.ts';
 import { runReviewTask, runControlTask } from '../../core/task.ts';
@@ -290,6 +303,9 @@ export class Hub extends DurableObject<WorkerEnv> {
   sql: SqlStorage;
   overrides: RuntimeSettingsOverrides;
   cfg: WorkerSettings;
+  aiSecretEnvelopes: EncryptedAiSecretsMap = {};
+  aiSecretValues: Partial<Record<AiSecretKey, string>> = {};
+  aiSecretUnreadable: AiSecretKey[] = [];
   checkChains: Map<number, Promise<void>>;
   app: GitHubApp;
   provider: ProviderNode<LoadedTask>;
@@ -326,6 +342,62 @@ export class Hub extends DurableObject<WorkerEnv> {
       userAgent: this.cfg.bot,
     });
     this.provider = buildProvider<LoadedTask, FreeRunner>(this.cfg.provider, this);
+    ctx.blockConcurrencyWhile(async () => {
+      await this.loadAiSecrets();
+    });
+  }
+
+  async loadAiSecrets(): Promise<void> {
+    const raw = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'admin_ai_secrets'`).toArray()[0]?.v;
+    if (!raw) {
+      this.aiSecretEnvelopes = {};
+      this.aiSecretValues = {};
+      this.aiSecretUnreadable = [];
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      this.aiSecretEnvelopes = {};
+      this.aiSecretValues = {};
+      this.aiSecretUnreadable = [];
+      return;
+    }
+    const envelopes = sanitizeEncryptedAiSecretsMap(parsed);
+    const { values, unreadable } = await decryptAiSecretsMap(this.env, envelopes);
+    this.aiSecretEnvelopes = envelopes;
+    this.aiSecretValues = values;
+    this.aiSecretUnreadable = unreadable;
+  }
+
+  aiSecretsSnapshot(): AiSecretStatusItem[] {
+    return aiSecretStatus(this.env, this.aiSecretEnvelopes, this.aiSecretUnreadable);
+  }
+
+  modelEnv(): ModelEnv {
+    const out: ModelEnv = extractModelEnv({
+      ANTHROPIC_API_KEY: this.env.ANTHROPIC_API_KEY,
+      ANTHROPIC_BASE_URL: this.env.ANTHROPIC_BASE_URL,
+      OPENAI_API_KEY: this.env.OPENAI_API_KEY,
+      OPENAI_BASE_URL: this.env.OPENAI_BASE_URL,
+      GOOGLE_GENERATIVE_AI_API_KEY: this.env.GOOGLE_GENERATIVE_AI_API_KEY,
+      GOOGLE_BASE_URL: this.env.GOOGLE_BASE_URL,
+      MODEL_API_KEY: this.env.MODEL_API_KEY,
+      MODEL_BASE_URL: this.env.MODEL_BASE_URL,
+    });
+    for (const key of AI_BASE_URL_KEYS) {
+      const ov = this.overrides[key];
+      if (ov !== undefined) {
+        if (ov) out[key] = ov;
+        else delete out[key];
+      }
+    }
+    for (const key of AI_SECRET_KEYS) {
+      const val = this.aiSecretValues[key];
+      if (val) out[key] = val;
+    }
+    return out;
   }
 
   loadOverrides(): RuntimeSettingsOverrides {
@@ -339,26 +411,36 @@ export class Hub extends DurableObject<WorkerEnv> {
   }
 
   configSnapshot(): AdminConfigSnapshot {
+    const defaults = envDefaultsSnapshot(this.env);
     return {
       effective: {
         CHECK: this.cfg.check,
         REVIEW_AUTHORS: this.cfg.authors.join(', '),
+        ADMIN_USERS: this.cfg.adminUsers.join(', '),
         DIAGRAMS: this.cfg.diagrams ? 'on' : 'off',
         DIAGRAM_BRANCH: this.cfg.diagramBranch,
         PROVIDER: this.cfg.provider,
         NOTIFY_WEBHOOK: this.cfg.notifyWebhook,
+        ANTHROPIC_BASE_URL: this.overrides.ANTHROPIC_BASE_URL ?? defaults.ANTHROPIC_BASE_URL,
+        OPENAI_BASE_URL: this.overrides.OPENAI_BASE_URL ?? defaults.OPENAI_BASE_URL,
+        GOOGLE_BASE_URL: this.overrides.GOOGLE_BASE_URL ?? defaults.GOOGLE_BASE_URL,
+        MODEL_BASE_URL: this.overrides.MODEL_BASE_URL ?? defaults.MODEL_BASE_URL,
       },
-      envDefaults: envDefaultsSnapshot(this.env),
+      envDefaults: defaults,
       overrides: { ...this.overrides },
       readonly: {
         botSlug: this.cfg.bot,
         appId: this.cfg.appId,
         githubApi: this.cfg.api,
+        oauthClientId: (this.env.GITHUB_OAUTH_CLIENT_ID || '').trim(),
       },
     };
   }
 
-  async applyOverrides(nextOverrides: RuntimeSettingsOverrides): Promise<AdminConfigSnapshot> {
+  async applyOverrides(
+    nextOverrides: RuntimeSettingsOverrides,
+    opts: { clearAiSecrets?: boolean } = {},
+  ): Promise<AdminConfigSnapshot> {
     const prevProvider = this.cfg.provider;
     const nextCfg = settings(this.env, nextOverrides);
     const nextProvider = buildProvider<LoadedTask, FreeRunner>(nextCfg.provider, this);
@@ -366,6 +448,12 @@ export class Hub extends DurableObject<WorkerEnv> {
       this.sql.exec(`DELETE FROM kv WHERE k = 'admin_settings'`);
     } else {
       this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('admin_settings', ?)`, JSON.stringify(nextOverrides));
+    }
+    if (opts.clearAiSecrets) {
+      this.sql.exec(`DELETE FROM kv WHERE k = 'admin_ai_secrets'`);
+      this.aiSecretEnvelopes = {};
+      this.aiSecretValues = {};
+      this.aiSecretUnreadable = [];
     }
     if (nextCfg.provider !== prevProvider) {
       this.sql.exec(`UPDATE tasks SET sched = '{}' WHERE state = 'pending'`);
@@ -375,6 +463,78 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.provider = nextProvider;
     await this.dispatch();
     return this.configSnapshot();
+  }
+
+  async applyAiProvidersUpdate(body: {
+    keys?: Record<string, unknown>;
+    baseUrls?: Record<string, unknown>;
+  }): Promise<{ config: AdminConfigSnapshot; aiSecrets: AiSecretStatusItem[] }> {
+    const allowedSecretSet = new Set<string>(AI_SECRET_KEYS);
+    const allowedBaseUrlSet = new Set<string>(AI_BASE_URL_KEYS);
+
+    // 1. Validate Base URL patch
+    const baseUrlPatch: Record<string, unknown> = {};
+    if (body.baseUrls !== undefined) {
+      if (!body.baseUrls || typeof body.baseUrls !== 'object' || Array.isArray(body.baseUrls)) {
+        throw new Error('baseUrls must be an object');
+      }
+      for (const [k, v] of Object.entries(body.baseUrls)) {
+        if (!allowedBaseUrlSet.has(k)) throw new Error(`Unknown AI base URL setting: "${k}"`);
+        baseUrlPatch[k as AiBaseUrlKey] = v;
+      }
+    }
+    const nextOverrides = Object.keys(baseUrlPatch).length > 0
+      ? mergeValidatedOverrides(this.overrides, baseUrlPatch, this.env)
+      : this.overrides;
+
+    // 2. Validate & encrypt API key updates atomically before mutating state
+    const nextEnvelopes: EncryptedAiSecretsMap = { ...this.aiSecretEnvelopes };
+    const nextValues: Partial<Record<AiSecretKey, string>> = { ...this.aiSecretValues };
+    const nextUnreadable = new Set<AiSecretKey>(this.aiSecretUnreadable);
+    let secretsChanged = false;
+
+    if (body.keys !== undefined) {
+      if (!body.keys || typeof body.keys !== 'object' || Array.isArray(body.keys)) {
+        throw new Error('keys must be an object');
+      }
+      for (const [k, v] of Object.entries(body.keys)) {
+        if (!allowedSecretSet.has(k)) throw new Error(`Unknown AI secret key: "${k}"`);
+        const keyName = k as AiSecretKey;
+        if (v === null) {
+          delete nextEnvelopes[keyName];
+          delete nextValues[keyName];
+          nextUnreadable.delete(keyName);
+          secretsChanged = true;
+        } else {
+          const valid = validateAiSecretValue(keyName, v);
+          const envl = await encryptAiSecret(this.env, keyName, valid);
+          nextEnvelopes[keyName] = envl;
+          nextValues[keyName] = valid;
+          nextUnreadable.delete(keyName);
+          secretsChanged = true;
+        }
+      }
+    }
+
+    // 3. Persist atomically
+    if (secretsChanged) {
+      if (Object.keys(nextEnvelopes).length === 0) {
+        this.sql.exec(`DELETE FROM kv WHERE k = 'admin_ai_secrets'`);
+      } else {
+        this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('admin_ai_secrets', ?)`, JSON.stringify(nextEnvelopes));
+      }
+      this.aiSecretEnvelopes = nextEnvelopes;
+      this.aiSecretValues = nextValues;
+      this.aiSecretUnreadable = [...nextUnreadable];
+    }
+
+    if (Object.keys(baseUrlPatch).length > 0) {
+      await this.applyOverrides(nextOverrides);
+    } else if (secretsChanged) {
+      await this.dispatch();
+    }
+
+    return { config: this.configSnapshot(), aiSecrets: this.aiSecretsSnapshot() };
   }
 
   // ---------- HTTP from the Worker ----------
@@ -401,13 +561,23 @@ export class Hub extends DurableObject<WorkerEnv> {
       return new Response(t ? `task ${t}` : 'nothing to do', { status: 202 });
     }
     if (p === '/reconcile') { const n = await this.reconcile(); return Response.json({ created: n }); }
+    if (p === '/admin/auth-config' && req.method === 'GET') {
+      return Response.json({
+        hasOverride: Object.prototype.hasOwnProperty.call(this.overrides, 'ADMIN_USERS'),
+        adminUsers: this.cfg.adminUsers,
+      });
+    }
     if (p === '/admin/state' && req.method === 'GET') {
-      return Response.json({ status: this.status(), config: this.configSnapshot() });
+      return Response.json({
+        status: this.status(),
+        config: this.configSnapshot(),
+        aiSecrets: this.aiSecretsSnapshot(),
+      });
     }
     if (p === '/admin/settings' && req.method === 'POST') {
-      let body: { reset?: boolean; patch?: Record<string, unknown> };
+      let body: { reset?: boolean; patch?: Record<string, unknown>; actorLogin?: string | null };
       try {
-        body = await req.json<{ reset?: boolean; patch?: Record<string, unknown> }>();
+        body = await req.json<{ reset?: boolean; patch?: Record<string, unknown>; actorLogin?: string | null }>();
       } catch {
         return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
       }
@@ -415,8 +585,33 @@ export class Hub extends DurableObject<WorkerEnv> {
         const nextOverrides = body.reset
           ? {}
           : mergeValidatedOverrides(this.overrides, body.patch || {}, this.env);
-        const config = await this.applyOverrides(nextOverrides);
-        return Response.json({ ok: true, config });
+        const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
+        if (actor) {
+          const nextUsers = settings(this.env, nextOverrides).adminUsers;
+          if (!nextUsers.includes(actor)) {
+            return Response.json({
+              error: body.reset
+                ? `Cannot reset ADMIN_USERS to env defaults because your GitHub login (@${actor}) is not in wrangler.jsonc ADMIN_USERS.`
+                : `Cannot remove your own GitHub login (@${actor}) from ADMIN_USERS while signed in with GitHub.`,
+            }, { status: 400 });
+          }
+        }
+        const config = await this.applyOverrides(nextOverrides, { clearAiSecrets: Boolean(body.reset) });
+        return Response.json({ ok: true, config, aiSecrets: this.aiSecretsSnapshot() });
+      } catch (err) {
+        return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+    }
+    if (p === '/admin/ai-secrets' && req.method === 'POST') {
+      let body: { keys?: Record<string, unknown>; baseUrls?: Record<string, unknown> };
+      try {
+        body = await req.json<{ keys?: Record<string, unknown>; baseUrls?: Record<string, unknown> }>();
+      } catch {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      try {
+        const updated = await this.applyAiProvidersUpdate(body || {});
+        return Response.json({ ok: true, ...updated });
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
       }
@@ -830,7 +1025,7 @@ export class Hub extends DurableObject<WorkerEnv> {
               const file = await gh('GET', `/repos/${t.repo}/contents/${ctx.path.split('/').map(encodeURIComponent).join('/')}?ref=${ctx.pr.head.sha}`, { accept: 'application/vnd.github.raw', raw: true })
                 .then(asText, () => null);
               return reviewWithModel<ThreadModelOutput>({
-                env: this.env,
+                env: this.modelEnv(),
                 model: p.model,
                 schema: THREAD_SCHEMA,
                 prompt: buildThreadDiffPrompt({
@@ -909,7 +1104,7 @@ export class Hub extends DurableObject<WorkerEnv> {
               });
               const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
               const out = await reviewWithModel<ModelReviewOutput>({
-                env: this.env,
+                env: this.modelEnv(),
                 model: p.model,
                 prompt: buildDiffPrompt({
                   bot: this.cfg.bot,

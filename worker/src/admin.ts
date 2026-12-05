@@ -1,14 +1,17 @@
 // Built-in self-hosted Settings & Status Panel (/admin) backed by the Hub Durable Object.
 // Disabled (404) unless ADMIN_TOKEN / RUNNER_TOKEN or GitHub OAuth (GITHUB_OAUTH_CLIENT_ID +
 // GITHUB_OAUTH_CLIENT_SECRET + ADMIN_USERS) is configured (and ADMIN_ENABLED !== 'off').
-// High-sensitivity secrets stay strictly in Cloudflare Secrets and are never persisted or echoed.
+// Root Worker secrets stay strictly in Cloudflare Secrets; AI provider keys saved via /admin
+// are write-only and encrypted at rest (AES-256-GCM) in Durable Object SQLite.
 import {
   hmacHex,
+  parseAdminUserLogins,
   safeEqual,
   type EffectiveAdminSettings,
   type RuntimeSettingsOverrides,
   type WorkerEnvVars,
 } from './util.ts';
+import { aiSecretStatus, type AiSecretStatusItem } from './secrets.ts';
 import { escapeHtml } from './setup.ts';
 
 const SESSION_COOKIE = 'litecr_admin_session';
@@ -24,7 +27,7 @@ const enc = new TextEncoder();
 
 export interface SecretStatusItem {
   name: string;
-  group: 'github' | 'auth' | 'ai';
+  group: 'github' | 'auth';
   configured: boolean;
   note: string;
 }
@@ -37,6 +40,7 @@ export interface AdminConfigSnapshot {
     botSlug: string;
     appId: string;
     githubApi: string;
+    oauthClientId?: string;
   };
 }
 
@@ -70,6 +74,7 @@ export interface AdminHubState {
     }>;
   };
   config: AdminConfigSnapshot;
+  aiSecrets?: AiSecretStatusItem[];
 }
 
 export function adminSecret(env: WorkerEnvVars): string {
@@ -83,27 +88,20 @@ export function adminAuthSource(env: WorkerEnvVars): 'ADMIN_TOKEN' | 'RUNNER_TOK
 }
 
 export function adminGitHubUsers(env: WorkerEnvVars): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of String(env.ADMIN_USERS || '').split(',')) {
-    const login = part.trim().toLowerCase();
-    if (!login || !GITHUB_LOGIN_RE.test(login) || seen.has(login)) continue;
-    seen.add(login);
-    out.push(login);
-  }
-  return out;
+  return parseAdminUserLogins(env.ADMIN_USERS);
 }
 
-export function isGitHubOAuthEnabled(env: WorkerEnvVars): boolean {
-  return Boolean(
-    (env.GITHUB_OAUTH_CLIENT_ID || '').trim() &&
-    (env.GITHUB_OAUTH_CLIENT_SECRET || '').trim() &&
-    adminGitHubUsers(env).length > 0,
-  );
+function hasOAuthClient(env: WorkerEnvVars): boolean {
+  return Boolean((env.GITHUB_OAUTH_CLIENT_ID || '').trim() && (env.GITHUB_OAUTH_CLIENT_SECRET || '').trim());
 }
 
-function isGitHubOAuthPartial(env: WorkerEnvVars): boolean {
-  if (isGitHubOAuthEnabled(env)) return false;
+export function isGitHubOAuthEnabled(env: WorkerEnvVars, effectiveAdminUsers?: readonly string[]): boolean {
+  const users = effectiveAdminUsers ?? adminGitHubUsers(env);
+  return hasOAuthClient(env) && users.length > 0;
+}
+
+function isGitHubOAuthPartial(env: WorkerEnvVars, oauthEnabled: boolean): boolean {
+  if (oauthEnabled) return false;
   return Boolean(
     (env.GITHUB_OAUTH_CLIENT_ID || '').trim() ||
     (env.GITHUB_OAUTH_CLIENT_SECRET || '').trim() ||
@@ -116,6 +114,11 @@ export function isAdminEnabled(env: WorkerEnvVars): boolean {
   return Boolean(adminSecret(env) || isGitHubOAuthEnabled(env));
 }
 
+export function canRouteAdmin(env: WorkerEnvVars): boolean {
+  if (String(env.ADMIN_ENABLED || '').trim().toLowerCase() === 'off') return false;
+  return Boolean(adminSecret(env) || hasOAuthClient(env));
+}
+
 export function secretStatus(env: WorkerEnvVars): SecretStatusItem[] {
   const has = (v?: string): boolean => Boolean((v || '').trim());
   return [
@@ -123,13 +126,7 @@ export function secretStatus(env: WorkerEnvVars): SecretStatusItem[] {
     { name: 'GITHUB_WEBHOOK_SECRET', group: 'github', configured: has(env.GITHUB_WEBHOOK_SECRET), note: 'Webhook HMAC verification' },
     { name: 'RUNNER_TOKEN', group: 'auth', configured: has(env.RUNNER_TOKEN), note: 'Runner WS & API auth' },
     { name: 'ADMIN_TOKEN', group: 'auth', configured: has(env.ADMIN_TOKEN), note: 'Dedicated panel password (optional)' },
-    { name: 'GITHUB_OAUTH_CLIENT_ID', group: 'auth', configured: has(env.GITHUB_OAUTH_CLIENT_ID), note: 'GitHub App Client ID for /admin OAuth (optional)' },
     { name: 'GITHUB_OAUTH_CLIENT_SECRET', group: 'auth', configured: has(env.GITHUB_OAUTH_CLIENT_SECRET), note: 'GitHub App Client Secret for /admin OAuth (optional)' },
-    { name: 'ADMIN_USERS', group: 'auth', configured: adminGitHubUsers(env).length > 0, note: 'Allowed GitHub logins for /admin OAuth (fail-closed)' },
-    { name: 'ANTHROPIC_API_KEY', group: 'ai', configured: has(env.ANTHROPIC_API_KEY), note: 'Anthropic models (in-Worker)' },
-    { name: 'OPENAI_API_KEY', group: 'ai', configured: has(env.OPENAI_API_KEY), note: 'OpenAI models (in-Worker)' },
-    { name: 'GOOGLE_GENERATIVE_AI_API_KEY', group: 'ai', configured: has(env.GOOGLE_GENERATIVE_AI_API_KEY), note: 'Gemini models (in-Worker)' },
-    { name: 'MODEL_API_KEY', group: 'ai', configured: has(env.MODEL_API_KEY), note: 'OpenAI-compatible endpoint' },
   ];
 }
 
@@ -240,7 +237,26 @@ interface VerifiedAdminSession {
   signingKey: string;
 }
 
-async function resolveAdminSession(req: Request, env: WorkerEnvVars): Promise<VerifiedAdminSession | null> {
+async function fetchEffectiveAdminUsers(env: WorkerEnvVars, hub: AdminHubStub): Promise<string[]> {
+  if (!hasOAuthClient(env)) return adminGitHubUsers(env);
+  try {
+    const res = await hub.fetch('https://hub/admin/auth-config', { method: 'GET' });
+    if (res.status === 404) return adminGitHubUsers(env);
+    if (!res.ok) return [];
+    const data = await res.json() as { hasOverride?: boolean; adminUsers?: unknown };
+    if (!data.hasOverride) return adminGitHubUsers(env);
+    if (!Array.isArray(data.adminUsers)) return [];
+    return parseAdminUserLogins(data.adminUsers.join(','));
+  } catch {
+    return [];
+  }
+}
+
+async function resolveAdminSession(
+  req: Request,
+  env: WorkerEnvVars,
+  effectiveAdminUsers: readonly string[],
+): Promise<VerifiedAdminSession | null> {
   const cookieVal = readCookie(req, SESSION_COOKIE);
   if (!cookieVal) return null;
   const tokenSecret = adminSecret(env);
@@ -257,9 +273,9 @@ async function resolveAdminSession(req: Request, env: WorkerEnvVars): Promise<Ve
       };
     }
   }
-  if (isGitHubOAuthEnabled(env)) {
+  if (isGitHubOAuthEnabled(env, effectiveAdminUsers)) {
     const oauthSecret = (env.GITHUB_OAUTH_CLIENT_SECRET || '').trim();
-    const verified = await verifyOAuthSessionCookieValue(cookieVal, oauthSecret, adminGitHubUsers(env));
+    const verified = await verifyOAuthSessionCookieValue(cookieVal, oauthSecret, effectiveAdminUsers);
     if (verified) {
       return {
         auth: 'github',
@@ -415,6 +431,19 @@ const ADMIN_CSS = `
   .form-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
   .empty { padding: 14px 4px; color: var(--muted); font-size: 13px; }
   .inline-form { margin: 0; display: inline; }
+  .meta-box { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: grid; gap: 6px; }
+  .meta-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .meta-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg); font-size: 12px; word-break: break-all; }
+  .ai-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 780px) { .ai-grid { grid-template-columns: 1fr; } }
+  .ai-card { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ai-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+  .ai-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; font-size: 14px; }
+  .ai-note { font-size: 12px; color: var(--muted); margin: 0; }
+  .ai-field { display: flex; flex-direction: column; gap: 5px; }
+  .ai-input-row { display: flex; gap: 6px; align-items: center; }
+  .ai-input-row input { flex: 1; min-width: 0; }
+  .ai-warn { font-size: 12px; color: var(--danger); }
 `;
 
 const GITHUB_ICON_SVG = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>';
@@ -473,6 +502,7 @@ function renderLoginPage(opts: {
 function renderDashboardPage(payload: {
   state: AdminHubState;
   secrets: SecretStatusItem[];
+  aiSecrets: AiSecretStatusItem[];
   authSource: 'ADMIN_TOKEN' | 'RUNNER_TOKEN' | 'none';
   authLabel: string;
   authUser: string | null;
@@ -484,6 +514,7 @@ function renderDashboardPage(payload: {
     status: payload.state.status,
     config: payload.state.config,
     secrets: payload.secrets,
+    aiSecrets: payload.aiSecrets,
     authSource: payload.authSource,
     authLabel: payload.authLabel,
     authUser: payload.authUser,
@@ -559,10 +590,17 @@ function renderDashboardPage(payload: {
             </div>
           </div>
 
-          <div class="field">
-            <div class="field-head"><label for="f-webhook">Alert Webhook (<code>NOTIFY_WEBHOOK</code>)</label><span class="pill" id="src-NOTIFY_WEBHOOK">env</span></div>
-            <input id="f-webhook" name="NOTIFY_WEBHOOK" type="text" placeholder="https://hooks.example.com/... (blank = disabled)">
-            <div class="hint">HTTPS endpoint that receives <code>{"text": "..."}</code> alerts on failures or stuck tasks.</div>
+          <div class="row-2">
+            <div class="field">
+              <div class="field-head"><label for="f-admin-users">Admin Users (<code>ADMIN_USERS</code>)</label><span class="pill" id="src-ADMIN_USERS">env</span></div>
+              <input id="f-admin-users" name="ADMIN_USERS" type="text" placeholder="alice, bob (blank = OAuth disabled)">
+              <div class="hint">Comma-separated GitHub logins allowed to sign in via GitHub OAuth (fail-closed).</div>
+            </div>
+            <div class="field">
+              <div class="field-head"><label for="f-webhook">Alert Webhook (<code>NOTIFY_WEBHOOK</code>)</label><span class="pill" id="src-NOTIFY_WEBHOOK">env</span></div>
+              <input id="f-webhook" name="NOTIFY_WEBHOOK" type="text" placeholder="https://hooks.example.com/... (blank = disabled)">
+              <div class="hint">HTTPS endpoint that receives <code>{"text": "..."}</code> alerts on failures or stuck tasks.</div>
+            </div>
           </div>
 
           <div class="field">
@@ -589,11 +627,24 @@ function renderDashboardPage(payload: {
       </section>
 
       <aside class="card">
-        <h2>Secrets &amp; Environment</h2>
-        <p class="sub">Secrets live strictly in Cloudflare Worker Secrets and are never stored in Durable Object SQLite or returned to the browser.</p>
+        <h2>Worker Secrets (Read-Only)</h2>
+        <p class="sub">Root trust secrets stay strictly in Cloudflare Worker Secrets and are never persisted in Durable Object SQLite or echoed to the browser.</p>
         <ul class="secret-list" id="secret-list"></ul>
+        <div class="meta-box" id="readonly-meta"></div>
       </aside>
     </div>
+
+    <section class="card">
+      <h2>AI Providers (Vercel AI SDK)</h2>
+      <p class="sub">Configure API keys and optional HTTPS Base URLs for in-Worker reviews (<code>anthropic:*</code>, <code>openai:*</code>, <code>google:*</code>, <code>compatible:*</code>). Keys saved here are encrypted at rest with AES-256-GCM in Durable Object SQLite and are write-only — never sent back to the browser.</p>
+      <form id="ai-providers-form">
+        <div class="ai-grid" id="ai-providers-grid"></div>
+        <div class="form-footer">
+          <button class="btn" type="submit" id="btn-save-ai">Save AI Providers</button>
+          <span class="hint">Leave a key input blank to keep its current value. Clearing an override falls back to any Cloudflare Worker secret.</span>
+        </div>
+      </form>
+    </section>
 
     <section class="card">
       <h2>Connected Runners &amp; Warm Pool</h2>
@@ -776,6 +827,159 @@ function renderDashboardPage(payload: {
           li.appendChild(right);
           ul.appendChild(li);
         });
+
+        var meta = document.getElementById('readonly-meta');
+        if (meta) {
+          clearChildren(meta);
+          var ro = (state.config && state.config.readonly) || {};
+          [
+            ['OAuth Client ID (non-secret)', ro.oauthClientId || 'Not set'],
+            ['GitHub API', ro.githubApi || 'https://api.github.com'],
+          ].forEach(function (pair) {
+            var row = document.createElement('div');
+            row.className = 'meta-row';
+            var k = document.createElement('span');
+            k.textContent = pair[0];
+            var v = document.createElement('span');
+            v.className = 'meta-val';
+            v.textContent = pair[1];
+            row.appendChild(k);
+            row.appendChild(v);
+            meta.appendChild(row);
+          });
+        }
+      }
+
+      function renderAiProviders() {
+        var grid = document.getElementById('ai-providers-grid');
+        if (!grid) return;
+        clearChildren(grid);
+        var cfg = state.config || {};
+        var eff = cfg.effective || {};
+        var ov = cfg.overrides || {};
+        var items = state.aiSecrets || [];
+
+        items.forEach(function (item) {
+          var card = document.createElement('div');
+          card.className = 'ai-card';
+          card.setAttribute('data-ai-provider', item.provider);
+
+          var head = document.createElement('div');
+          head.className = 'ai-head';
+          var title = document.createElement('div');
+          title.className = 'ai-title';
+          title.appendChild(document.createTextNode(item.label));
+          var prefix = document.createElement('code');
+          prefix.textContent = item.modelPrefix;
+          title.appendChild(prefix);
+
+          var statusText = 'Not set';
+          var statusKind = '';
+          if (item.overrideUnreadable) {
+            statusText = 'Unreadable override';
+            statusKind = 'err';
+          } else if (item.source === 'override') {
+            statusText = 'Override (encrypted)';
+            statusKind = 'ok';
+          } else if (item.source === 'env') {
+            statusText = 'Env secret';
+            statusKind = 'cyan';
+          }
+          head.appendChild(title);
+          head.appendChild(pill(statusText, statusKind));
+          card.appendChild(head);
+
+          var note = document.createElement('p');
+          note.className = 'ai-note';
+          note.textContent = item.note;
+          card.appendChild(note);
+
+          var keyField = document.createElement('div');
+          keyField.className = 'ai-field';
+          var keyHead = document.createElement('div');
+          keyHead.className = 'field-head';
+          var keyLabel = document.createElement('label');
+          keyLabel.setAttribute('for', 'ai-key-' + item.keyName);
+          keyLabel.textContent = item.keyName;
+          keyHead.appendChild(keyLabel);
+          if (item.hasOverride && item.envConfigured) {
+            keyHead.appendChild(pill('env fallback ready', ''));
+          }
+          keyField.appendChild(keyHead);
+
+          var keyRow = document.createElement('div');
+          keyRow.className = 'ai-input-row';
+          var keyInput = document.createElement('input');
+          keyInput.type = 'password';
+          keyInput.id = 'ai-key-' + item.keyName;
+          keyInput.setAttribute('data-ai-key', item.keyName);
+          keyInput.autocomplete = 'new-password';
+          keyInput.spellcheck = false;
+          keyInput.placeholder = item.configured
+            ? 'Configured (write-only) — enter new key to replace…'
+            : 'Enter API key…';
+          keyRow.appendChild(keyInput);
+
+          if (item.hasOverride) {
+            var clearBtn = document.createElement('button');
+            clearBtn.type = 'button';
+            clearBtn.className = 'btn btn-danger btn-sm';
+            clearBtn.setAttribute('data-clear-key', item.keyName);
+            clearBtn.textContent = 'Clear';
+            clearBtn.addEventListener('click', async function () {
+              clearBtn.disabled = true;
+              try {
+                var keysPatch = {};
+                keysPatch[item.keyName] = null;
+                var data = await apiPost('/admin/api/ai-secrets', { keys: keysPatch });
+                if (data.config) state.config = data.config;
+                if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
+                renderAiProviders();
+                showBanner(
+                  'Cleared stored override for ' + item.keyName + (item.envConfigured ? ' (falling back to Worker env secret).' : '.'),
+                  false,
+                );
+              } catch (err) {
+                showBanner(err.message, true);
+              } finally {
+                clearBtn.disabled = false;
+              }
+            });
+            keyRow.appendChild(clearBtn);
+          }
+          keyField.appendChild(keyRow);
+
+          if (item.overrideUnreadable) {
+            var warn = document.createElement('div');
+            warn.className = 'ai-warn';
+            warn.textContent = 'Stored encrypted key could not be decrypted (Worker root secret changed). Re-enter a key or click Clear.';
+            keyField.appendChild(warn);
+          }
+          card.appendChild(keyField);
+
+          var urlField = document.createElement('div');
+          urlField.className = 'ai-field';
+          var urlHead = document.createElement('div');
+          urlHead.className = 'field-head';
+          var urlLabel = document.createElement('label');
+          urlLabel.setAttribute('for', 'ai-url-' + item.baseUrlKey);
+          urlLabel.textContent = item.baseUrlKey;
+          var urlIsOv = Object.prototype.hasOwnProperty.call(ov, item.baseUrlKey);
+          urlHead.appendChild(urlLabel);
+          urlHead.appendChild(pill(urlIsOv ? 'override' : 'env', urlIsOv ? 'ok' : ''));
+          urlField.appendChild(urlHead);
+
+          var urlInput = document.createElement('input');
+          urlInput.type = 'text';
+          urlInput.id = 'ai-url-' + item.baseUrlKey;
+          urlInput.setAttribute('data-ai-url', item.baseUrlKey);
+          urlInput.placeholder = item.baseUrlPlaceholder || 'https://...';
+          urlInput.value = eff[item.baseUrlKey] || '';
+          urlField.appendChild(urlInput);
+          card.appendChild(urlField);
+
+          grid.appendChild(card);
+        });
       }
 
       function renderConfigForm() {
@@ -786,11 +990,12 @@ function renderDashboardPage(payload: {
         document.getElementById('f-diagrams').value = eff.DIAGRAMS || 'off';
         document.getElementById('f-authors').value = eff.REVIEW_AUTHORS || '';
         document.getElementById('f-branch').value = eff.DIAGRAM_BRANCH || 'pr-review-bot-assets';
+        document.getElementById('f-admin-users').value = eff.ADMIN_USERS || '';
         document.getElementById('f-webhook').value = eff.NOTIFY_WEBHOOK || '';
         document.getElementById('f-provider').value = prettyJson(eff.PROVIDER || '{"type":"worker"}');
         lintProvider();
 
-        ['CHECK', 'REVIEW_AUTHORS', 'DIAGRAMS', 'DIAGRAM_BRANCH', 'PROVIDER', 'NOTIFY_WEBHOOK'].forEach(function (k) {
+        ['CHECK', 'REVIEW_AUTHORS', 'DIAGRAMS', 'DIAGRAM_BRANCH', 'ADMIN_USERS', 'PROVIDER', 'NOTIFY_WEBHOOK'].forEach(function (k) {
           var badge = document.getElementById('src-' + k);
           if (!badge) return;
           var isOv = Object.prototype.hasOwnProperty.call(ov, k);
@@ -862,6 +1067,7 @@ function renderDashboardPage(payload: {
         var vAuthors = document.getElementById('f-authors').value;
         var vDiagrams = document.getElementById('f-diagrams').value;
         var vBranch = document.getElementById('f-branch').value;
+        var vAdminUsers = document.getElementById('f-admin-users').value;
         var vWebhook = document.getElementById('f-webhook').value;
         var vProvider = document.getElementById('f-provider').value;
 
@@ -869,6 +1075,7 @@ function renderDashboardPage(payload: {
         if (vAuthors.trim() !== String(eff.REVIEW_AUTHORS || '').trim()) patch.REVIEW_AUTHORS = vAuthors;
         if (vDiagrams !== eff.DIAGRAMS) patch.DIAGRAMS = vDiagrams;
         if (vBranch.trim() !== String(eff.DIAGRAM_BRANCH || '').trim()) patch.DIAGRAM_BRANCH = vBranch;
+        if (vAdminUsers.trim() !== String(eff.ADMIN_USERS || '').trim()) patch.ADMIN_USERS = vAdminUsers;
         if (vWebhook.trim() !== String(eff.NOTIFY_WEBHOOK || '').trim()) patch.NOTIFY_WEBHOOK = vWebhook;
         if (normProvider(vProvider) !== normProvider(eff.PROVIDER)) {
           if (!lintProvider()) {
@@ -895,15 +1102,51 @@ function renderDashboardPage(payload: {
         }
       });
 
+      document.getElementById('ai-providers-form').addEventListener('submit', async function (ev) {
+        ev.preventDefault();
+        var eff = (state.config && state.config.effective) || {};
+        var keys = {};
+        var baseUrls = {};
+        document.querySelectorAll('[data-ai-key]').forEach(function (el) {
+          var k = el.getAttribute('data-ai-key');
+          var val = String(el.value || '').trim();
+          if (k && val) keys[k] = val;
+        });
+        document.querySelectorAll('[data-ai-url]').forEach(function (el) {
+          var k = el.getAttribute('data-ai-url');
+          var val = String(el.value || '').trim();
+          if (k && val !== String(eff[k] || '').trim()) baseUrls[k] = val;
+        });
+        if (Object.keys(keys).length === 0 && Object.keys(baseUrls).length === 0) {
+          showBanner('No AI provider changes to save.', false);
+          return;
+        }
+        var btn = document.getElementById('btn-save-ai');
+        btn.disabled = true;
+        try {
+          var data = await apiPost('/admin/api/ai-secrets', { keys: keys, baseUrls: baseUrls });
+          if (data.config) state.config = data.config;
+          if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
+          renderAiProviders();
+          showBanner('AI provider settings saved and applied live.', false);
+        } catch (err) {
+          showBanner(err.message, true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
       document.getElementById('btn-reset').addEventListener('click', async function () {
-        if (!window.confirm('Reset all runtime overrides back to wrangler.jsonc env defaults?')) return;
+        if (!window.confirm('Reset all runtime overrides and encrypted AI provider key overrides back to wrangler.jsonc env defaults?')) return;
         var btn = document.getElementById('btn-reset');
         btn.disabled = true;
         try {
           var data = await apiPost('/admin/api/reset', {});
           if (data.config) state.config = data.config;
+          if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
           renderConfigForm();
-          showBanner('All runtime overrides cleared. Using wrangler.jsonc env defaults.', false);
+          renderAiProviders();
+          showBanner('All runtime and AI provider overrides cleared. Using wrangler.jsonc env defaults.', false);
         } catch (err) {
           showBanner(err.message, true);
         } finally {
@@ -923,6 +1166,7 @@ function renderDashboardPage(payload: {
           renderStatus();
           renderSecrets();
           renderConfigForm();
+          renderAiProviders();
           showBanner('Dashboard refreshed.', false);
         } catch (err) {
           showBanner(err.message, true);
@@ -949,6 +1193,7 @@ function renderDashboardPage(payload: {
       renderStatus();
       renderSecrets();
       renderConfigForm();
+      renderAiProviders();
     })();
   </script>
 </body></html>`;
@@ -964,12 +1209,17 @@ export async function handleAdmin(
   hub: AdminHubStub,
   fetchFn: typeof fetch = fetch,
 ): Promise<Response> {
-  if (!isAdminEnabled(env)) return new Response('not found', { status: 404 });
+  if (String(env.ADMIN_ENABLED || '').trim().toLowerCase() === 'off') {
+    return new Response('not found', { status: 404 });
+  }
 
   const tokenSecret = adminSecret(env);
   const authSource = adminAuthSource(env);
-  const oauthEnabled = isGitHubOAuthEnabled(env);
-  const oauthPartial = isGitHubOAuthPartial(env);
+  const effectiveAdminUsers = await fetchEffectiveAdminUsers(env, hub);
+  const oauthEnabled = isGitHubOAuthEnabled(env, effectiveAdminUsers);
+  if (!tokenSecret && !oauthEnabled) return new Response('not found', { status: 404 });
+
+  const oauthPartial = isGitHubOAuthPartial(env, oauthEnabled);
   const url = new URL(req.url);
   const path = url.pathname === '/admin/' ? '/admin' : url.pathname;
   const isHttps = url.protocol === 'https:';
@@ -1096,10 +1346,9 @@ export async function handleAdmin(
       return loginPage('GitHub returned an invalid user login.', 502, { 'set-cookie': clearStateCookie });
     }
 
-    const allowedUsers = adminGitHubUsers(env);
-    if (!allowedUsers.includes(normLogin)) {
+    if (!effectiveAdminUsers.includes(normLogin)) {
       return loginPage(
-        `GitHub account @${rawLogin} is not authorized. Add it to ADMIN_USERS in your Worker config.`,
+        `GitHub account @${rawLogin} is not authorized. Add it to ADMIN_USERS in your Worker config or /admin Runtime Settings.`,
         403,
         { 'set-cookie': clearStateCookie },
       );
@@ -1140,7 +1389,7 @@ export async function handleAdmin(
     });
   }
 
-  const session = await resolveAdminSession(req, env);
+  const session = await resolveAdminSession(req, env, effectiveAdminUsers);
 
   if (path === '/admin/logout') {
     if (req.method !== 'POST') return new Response('method not allowed', { status: 405 });
@@ -1173,12 +1422,14 @@ export async function handleAdmin(
       return loginPage(`Hub state error (${hubRes.status}). Check Worker configuration.`, 502);
     }
     const hubState = await hubRes.json() as AdminHubState;
+    const aiSecrets = Array.isArray(hubState.aiSecrets) ? hubState.aiSecrets : aiSecretStatus(env, {});
     const csrf = await deriveCsrfToken(session.signingKey, session.nonce);
     const cspNonce = randomHex(16);
     return htmlResponse(
       renderDashboardPage({
         state: hubState,
         secrets: secretStatus(env),
+        aiSecrets,
         authSource,
         authLabel: session.label,
         authUser: session.login,
@@ -1194,24 +1445,31 @@ export async function handleAdmin(
     const hubRes = await hub.fetch('https://hub/admin/state', { method: 'GET' });
     if (!hubRes.ok) return jsonResponse({ error: `hub returned ${hubRes.status}` }, 502);
     const hubState = await hubRes.json() as AdminHubState;
+    const aiSecrets = Array.isArray(hubState.aiSecrets) ? hubState.aiSecrets : aiSecretStatus(env, {});
     return jsonResponse({
       status: hubState.status,
       config: hubState.config,
       secrets: secretStatus(env),
+      aiSecrets,
       authSource,
       authLabel: session.label,
       authUser: session.login,
     });
   }
 
-  if (path === '/admin/api/settings' || path === '/admin/api/reset' || path === '/admin/api/reconcile') {
+  if (
+    path === '/admin/api/settings' ||
+    path === '/admin/api/ai-secrets' ||
+    path === '/admin/api/reset' ||
+    path === '/admin/api/reconcile'
+  ) {
     if (req.method !== 'POST') return jsonResponse({ error: 'method not allowed' }, 405);
     if (!checkSameOrigin(req, url)) return jsonResponse({ error: 'cross-origin request blocked' }, 403);
     if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
     const expectedCsrf = await deriveCsrfToken(session.signingKey, session.nonce);
     const headerCsrf = req.headers.get('x-csrf-token') || '';
     let bodyObj: Record<string, unknown> = {};
-    if (path === '/admin/api/settings') {
+    if (path === '/admin/api/settings' || path === '/admin/api/ai-secrets') {
       try {
         const parsed = await req.json();
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -1237,7 +1495,26 @@ export async function handleAdmin(
       });
     }
 
-    const hubPayload = path === '/admin/api/reset' ? { reset: true } : { patch: bodyObj };
+    if (path === '/admin/api/ai-secrets') {
+      const hubRes = await hub.fetch('https://hub/admin/ai-secrets', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...(bodyObj.keys !== undefined ? { keys: bodyObj.keys } : {}),
+          ...(bodyObj.baseUrls !== undefined ? { baseUrls: bodyObj.baseUrls } : {}),
+        }),
+      });
+      const text = await hubRes.text();
+      return new Response(text, {
+        status: hubRes.status,
+        headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+      });
+    }
+
+    const actorLogin = session.auth === 'github' ? session.login : null;
+    const hubPayload = path === '/admin/api/reset'
+      ? { reset: true, actorLogin }
+      : { patch: bodyObj, actorLogin };
     const hubRes = await hub.fetch('https://hub/admin/settings', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
