@@ -234,25 +234,32 @@ function renderCallbackSuccess(app: ManifestConversion, runnerToken: string, non
   const pemFilename = SLUG_RE.test(slug) ? `${slug}.private-key.pem` : 'litecr-app.private-key.pem';
   const varsObj: Record<string, string> = { BOT_SLUG: slug, GITHUB_APP_ID: idStr };
   const hasOAuth = Boolean(app.client_id && app.client_secret);
-  const suggestedAdminUser = app.owner?.type === 'User' && app.owner.login
+  const personalOwner = app.owner?.type === 'User' && app.owner.login
     ? app.owner.login.toLowerCase()
-    : 'your-github-username';
-  const oauthVarsSnippet = hasOAuth
-    ? JSON.stringify({ GITHUB_OAUTH_CLIENT_ID: app.client_id, ADMIN_USERS: suggestedAdminUser }, null, 2)
     : '';
+  const oauthVarsObj: Record<string, string> = hasOAuth
+    ? (personalOwner
+      ? { GITHUB_OAUTH_CLIENT_ID: app.client_id! }
+      : { GITHUB_OAUTH_CLIENT_ID: app.client_id!, ADMIN_USERS: 'your-github-username' })
+    : {};
+  const oauthVarsSnippet = hasOAuth ? JSON.stringify(oauthVarsObj, null, 2) : '';
   const varsSnippet = JSON.stringify(varsObj, null, 2);
   const secretCommands = [
     `npx wrangler secret put GITHUB_WEBHOOK_SECRET`,
     `npx wrangler secret put GITHUB_APP_PRIVATE_KEY < ${pemFilename}`,
     `npx wrangler secret put RUNNER_TOKEN`,
-    ...(hasOAuth ? [`npx wrangler secret put GITHUB_OAUTH_CLIENT_SECRET   # optional: enables GitHub sign-in on /admin`] : []),
+    ...(hasOAuth ? [`npx wrangler secret put GITHUB_OAUTH_CLIENT_SECRET   # enables GitHub sign-in on /admin`] : []),
     `npx wrangler secret put ANTHROPIC_API_KEY   # or OPENAI_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY / MODEL_API_KEY`,
   ].join('\n');
 
+  const oauthNote = personalOwner
+    ? `Your App already has <code>/admin/oauth/callback</code> registered. Add <code>GITHUB_OAUTH_CLIENT_ID</code> and save <code>GITHUB_OAUTH_CLIENT_SECRET</code> to enable <code>/admin</code> — as a personal App, <code>@${escapeHtml(personalOwner)}</code> is authorized automatically when <code>ADMIN_USERS</code> is left blank:`
+    : `Your App already has <code>/admin/oauth/callback</code> registered. Add <code>GITHUB_OAUTH_CLIENT_ID</code>, set <code>ADMIN_USERS</code> to the GitHub username(s) allowed to administer this org App, and save <code>GITHUB_OAUTH_CLIENT_SECRET</code> to enable <code>/admin</code>:`;
+
   const oauthCard = hasOAuth ? `
     <div class="card">
-      <div class="row"><h2>4. Optional: Enable GitHub Sign-In for <code>/admin</code></h2><button class="btn btn-sec" type="button" data-copy="oauth-vars-json">Copy Vars JSON</button></div>
-      <p>Your App already has the <code>/admin/oauth/callback</code> URL registered. Add these two vars and save <code>GITHUB_OAUTH_CLIENT_SECRET</code> to sign in to <code>/admin</code> with your GitHub account (no token paste required):</p>
+      <div class="row"><h2>4. Enable GitHub Sign-In for <code>/admin</code></h2><button class="btn btn-sec" type="button" data-copy="oauth-vars-json">Copy Vars JSON</button></div>
+      <p>${oauthNote}</p>
       <pre id="oauth-vars-json">${escapeHtml(oauthVarsSnippet)}</pre>
       <div class="row"><label>GITHUB_OAUTH_CLIENT_SECRET</label><button class="btn btn-sec" type="button" data-copy="val-oauth-secret">Copy</button></div>
       <pre id="val-oauth-secret">${escapeHtml(app.client_secret!)}</pre>
@@ -292,7 +299,7 @@ function renderCallbackSuccess(app: ManifestConversion, runnerToken: string, non
         </div>
       </div>
       <textarea id="val-pem" readonly>${escapeHtml(app.pem)}</textarea>
-      <p class="note">Then re-deploy with <code>npx wrangler deploy</code> so the new <code>BOT_SLUG</code> and <code>GITHUB_APP_ID</code> vars take effect. Once <code>RUNNER_TOKEN</code> (or <code>ADMIN_TOKEN</code> / GitHub OAuth) is set, open <code>/admin</code> on this Worker to manage runtime settings and monitor live reviews.</p>
+      <p class="note">Then re-deploy with <code>npx wrangler deploy</code> so the new <code>BOT_SLUG</code> and <code>GITHUB_APP_ID</code> vars take effect. Once GitHub OAuth (<code>GITHUB_OAUTH_CLIENT_ID</code> + <code>GITHUB_OAUTH_CLIENT_SECRET</code>) is configured, open <code>/admin</code> on this Worker to sign in with GitHub and manage runtime settings.</p>
     </div>
     ${oauthCard}
 

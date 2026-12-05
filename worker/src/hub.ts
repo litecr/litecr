@@ -307,6 +307,13 @@ interface CheckRunOutcome {
   };
 }
 
+interface AppOwnerInfo {
+  appId: string;
+  login: string;
+  type: 'User' | 'Organization' | '';
+  at: number;
+}
+
 export class Hub extends DurableObject<WorkerEnv> {
   declare env: WorkerEnv;
   sql: SqlStorage;
@@ -321,8 +328,8 @@ export class Hub extends DurableObject<WorkerEnv> {
   dispatching = false;
   redispatch = false;
   poolDemandMap = new Map<string, number>();
-  appOwnerCache: { appId: string; login: string; at: number } | null = null;
-  appOwnerPending: Promise<string> | null = null;
+  appOwnerCache: AppOwnerInfo | null = null;
+  appOwnerPending: Promise<AppOwnerInfo | null> | null = null;
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -400,47 +407,53 @@ export class Hub extends DurableObject<WorkerEnv> {
     }
   }
 
-  cachedAppOwner(): string {
+  cachedAppOwnerInfo(): AppOwnerInfo | null {
     const appId = this.cfg.appId;
-    if (!appId) return '';
-    if (this.appOwnerCache && this.appOwnerCache.appId === appId) return this.appOwnerCache.login;
+    if (!appId) return null;
+    if (this.appOwnerCache && this.appOwnerCache.appId === appId) return this.appOwnerCache;
     const raw = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'app_owner'`).toArray()[0]?.v;
-    if (!raw) return '';
+    if (!raw) return null;
     try {
-      const parsed = JSON.parse(raw) as { appId?: unknown; login?: unknown; at?: unknown };
+      const parsed = JSON.parse(raw) as { appId?: unknown; login?: unknown; type?: unknown; at?: unknown };
       const login = typeof parsed.login === 'string' ? parsed.login.trim().toLowerCase() : '';
+      const type = parsed.type === 'User' || parsed.type === 'Organization' ? parsed.type : '';
       const at = Number(parsed.at) || 0;
       const check = parseAllowedOwners(login);
       if (parsed.appId === appId && check.mode === 'list' && check.owners.length === 1) {
-        this.appOwnerCache = { appId, login: check.owners[0]!, at };
-        return this.appOwnerCache.login;
+        this.appOwnerCache = { appId, login: check.owners[0]!, type, at };
+        return this.appOwnerCache;
       }
     } catch {}
-    return '';
+    return null;
+  }
+
+  cachedAppOwner(): string {
+    return this.cachedAppOwnerInfo()?.login || '';
   }
 
   /**
-   * Resolves the GitHub App's owner login via GET /app (cached 24h in SQLite + memory per appId).
-   * Used when ALLOWED_OWNERS is unset so public Apps default to reviewing only their own owner's repos.
+   * Resolves the GitHub App's owner login and account type via GET /app (cached 24h in SQLite + memory per appId).
+   * Used when ALLOWED_OWNERS is unset (any owner) and when ADMIN_USERS is unset (personal User owners only).
    */
-  async resolveAppOwner(): Promise<string> {
+  async resolveAppOwnerInfo(): Promise<AppOwnerInfo | null> {
     const appId = this.cfg.appId;
-    if (!appId || !this.env.GITHUB_APP_PRIVATE_KEY) return '';
-    const cached = this.cachedAppOwner();
-    if (cached && this.appOwnerCache && Date.now() - this.appOwnerCache.at < APP_OWNER_TTL_MS) {
+    if (!appId || !this.env.GITHUB_APP_PRIVATE_KEY) return null;
+    const cached = this.cachedAppOwnerInfo();
+    if (cached && cached.type && Date.now() - cached.at < APP_OWNER_TTL_MS) {
       return cached;
     }
     if (this.appOwnerPending) return this.appOwnerPending;
     this.appOwnerPending = (async () => {
       try {
-        const res = await this.app.request<{ owner?: { login?: string } }>('GET', '/app');
+        const res = await this.app.request<{ owner?: { login?: string; type?: string } }>('GET', '/app');
         const rawLogin = String(res?.owner?.login || '').trim().toLowerCase();
+        const rawType = res?.owner?.type === 'User' || res?.owner?.type === 'Organization' ? res.owner.type : '';
         const check = parseAllowedOwners(rawLogin);
         if (check.mode === 'list' && check.owners.length === 1) {
-          const entry = { appId, login: check.owners[0]!, at: Date.now() };
+          const entry: AppOwnerInfo = { appId, login: check.owners[0]!, type: rawType, at: Date.now() };
           this.appOwnerCache = entry;
           this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('app_owner', ?)`, JSON.stringify(entry));
-          return entry.login;
+          return entry;
         }
         return cached;
       } catch {
@@ -450,6 +463,31 @@ export class Hub extends DurableObject<WorkerEnv> {
       }
     })();
     return this.appOwnerPending;
+  }
+
+  async resolveAppOwner(): Promise<string> {
+    return (await this.resolveAppOwnerInfo())?.login || '';
+  }
+
+  /**
+   * Resolves effective GitHub logins allowed to access /admin.
+   * Explicit ADMIN_USERS (from overrides or wrangler.jsonc) takes precedence.
+   * When ADMIN_USERS is blank, defaults to the GitHub App's owner ONLY if owner.type === 'User'
+   * (organizations cannot sign in via OAuth, so org-owned Apps stay fail-closed until ADMIN_USERS is set).
+   */
+  async resolveEffectiveAdminUsers(
+    overrides: RuntimeSettingsOverrides = this.overrides,
+  ): Promise<{ users: string[]; isDefault: boolean; appOwner: string; appOwnerType: 'User' | 'Organization' | '' }> {
+    const explicit = settings(this.env, overrides).adminUsers;
+    const cached = this.cachedAppOwnerInfo();
+    if (explicit.length > 0) {
+      return { users: explicit, isDefault: false, appOwner: cached?.login || '', appOwnerType: cached?.type || '' };
+    }
+    const info = await this.resolveAppOwnerInfo();
+    if (info && info.type === 'User' && info.login) {
+      return { users: [info.login], isDefault: true, appOwner: info.login, appOwnerType: 'User' };
+    }
+    return { users: [], isDefault: true, appOwner: info?.login || '', appOwnerType: info?.type || '' };
   }
 
   async checkOwnerAllowed(owner: string): Promise<'allowed' | 'denied' | 'error'> {
@@ -465,6 +503,7 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   configSnapshot(): AdminConfigSnapshot {
     const defaults = envDefaultsSnapshot(this.env);
+    const ownerInfo = this.cachedAppOwnerInfo();
     return {
       effective: {
         CHECK: this.cfg.check,
@@ -485,7 +524,8 @@ export class Hub extends DurableObject<WorkerEnv> {
       readonly: {
         botSlug: this.cfg.bot,
         appId: this.cfg.appId,
-        appOwner: this.cachedAppOwner(),
+        appOwner: ownerInfo?.login || '',
+        appOwnerType: ownerInfo?.type || '',
         githubApi: this.cfg.api,
         oauthClientId: (this.env.GITHUB_OAUTH_CLIENT_ID || '').trim(),
       },
@@ -687,13 +727,17 @@ export class Hub extends DurableObject<WorkerEnv> {
     }
     if (p === '/reconcile') { const n = await this.reconcile(); return Response.json({ created: n }); }
     if (p === '/admin/auth-config' && req.method === 'GET') {
+      const resolved = await this.resolveEffectiveAdminUsers(this.overrides);
       return Response.json({
         hasOverride: Object.prototype.hasOwnProperty.call(this.overrides, 'ADMIN_USERS'),
-        adminUsers: this.cfg.adminUsers,
+        adminUsers: resolved.users,
+        isDefault: resolved.isDefault,
+        appOwner: resolved.appOwner,
+        appOwnerType: resolved.appOwnerType,
       });
     }
     if (p === '/admin/state' && req.method === 'GET') {
-      await this.resolveAppOwner().catch(() => '');
+      await this.resolveAppOwnerInfo().catch(() => null);
       return Response.json({
         status: this.status(),
         config: this.configSnapshot(),
@@ -718,13 +762,16 @@ export class Hub extends DurableObject<WorkerEnv> {
         }
         const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
         if (actor) {
-          const nextUsers = settings(this.env, nextOverrides).adminUsers;
-          if (!nextUsers.includes(actor)) {
-            return Response.json({
-              error: body.reset
-                ? `Cannot reset ADMIN_USERS to env defaults because your GitHub login (@${actor}) is not in wrangler.jsonc ADMIN_USERS.`
-                : `Cannot remove your own GitHub login (@${actor}) from ADMIN_USERS while signed in with GitHub.`,
-            }, { status: 400 });
+          const nextEffective = await this.resolveEffectiveAdminUsers(nextOverrides);
+          if (!nextEffective.users.includes(actor)) {
+            const errMsg = body.reset
+              ? (nextEffective.isDefault
+                ? `Cannot reset ADMIN_USERS to defaults because your GitHub login (@${actor}) is not the personal App owner.`
+                : `Cannot reset ADMIN_USERS to env defaults because your GitHub login (@${actor}) is not in wrangler.jsonc ADMIN_USERS.`)
+              : (nextEffective.isDefault && nextEffective.appOwnerType === 'Organization'
+                ? `Cannot clear ADMIN_USERS on an organization-owned GitHub App — at least one personal GitHub username (including @${actor}) is required.`
+                : `Cannot remove your own GitHub login (@${actor}) from ADMIN_USERS while signed in with GitHub.`);
+            return Response.json({ error: errMsg }, { status: 400 });
           }
         }
         const config = await this.applyOverrides(nextOverrides, { clearAiSecrets: Boolean(body.reset) });

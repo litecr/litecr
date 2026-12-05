@@ -15,7 +15,6 @@ export interface WorkerEnvVars {
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   RUNNER_TOKEN?: string;
-  ADMIN_TOKEN?: string;
   ADMIN_USERS?: string;
   ADMIN_ENABLED?: string;
   ADMIN_ENCRYPTION_KEY?: string;

@@ -12,6 +12,7 @@ import { BOT, makeGitRemote, startFakeGitHub, addComment, replyInThread } from '
 import { DIAGRAM_MARKER, DIAGRAM_BRANCH_MARKER } from '../core/diagram-shared.ts';
 import { startSelfHosted, type SelfHostedHandle } from '../runner/self-hosted.ts';
 import { loadConfig } from '../core/config.ts';
+import { createOAuthSessionCookieValue } from '../worker/src/admin.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -284,16 +285,47 @@ try {
   assert.equal(reviews().at(-1)!.commit_id, head3);
   log('ok  failure on self-hosted falls through to Actions');
 
+  // Without GitHub OAuth credentials, /admin stays disabled (404) even though RUNNER_TOKEN is set
+  assert.equal((await fetch(BASE + '/admin')).status, 404);
+
   // --- redeploy with the default provider (in-Worker, diff only)
   await runner.stop(); runner = null;
   stopWorker();
   await until('port free', async () => { try { await fetch(BASE + '/'); return false; } catch { return true; } });
+  const OAUTH_SECRET = 'e2e-oauth-secret';
   await startWorker([
     'GOOGLE_GENERATIVE_AI_API_KEY=test-model-key',
     `GOOGLE_BASE_URL=${gh.api}/v1beta`,
     'CHECK=full',
     `PROVIDER='{"type":"worker","model":"google:gemini-2.5-flash"}'`,
+    'GITHUB_OAUTH_CLIENT_ID=Iv1.e2e',
+    `GITHUB_OAUTH_CLIENT_SECRET=${OAUTH_SECRET}`,
   ]);
+  // Pure GitHub OAuth /admin auto-allows personal App owner (acme) via GET /app when ADMIN_USERS is blank
+  {
+    const loginRes = await fetch(BASE + '/admin');
+    assert.equal(loginRes.status, 200);
+    const loginHtml = await loginRes.text();
+    assert.match(loginHtml, /Sign in with GitHub/);
+    assert.ok(!loginHtml.includes('action="/admin/login"'));
+    assert.equal((await fetch(BASE + '/admin/login', { method: 'POST' })).status, 404);
+
+    const ownerCookie = await createOAuthSessionCookieValue(OAUTH_SECRET, 'acme');
+    const stateRes = await fetch(BASE + '/admin/api/state', {
+      headers: { cookie: `litecr_admin_session=${ownerCookie.value}` },
+    });
+    assert.equal(stateRes.status, 200);
+    const st = await stateRes.json() as { config: { readonly: { appOwner: string; appOwnerType: string } } };
+    assert.equal(st.config.readonly.appOwner, 'acme');
+    assert.equal(st.config.readonly.appOwnerType, 'User');
+
+    const strangerCookie = await createOAuthSessionCookieValue(OAUTH_SECRET, 'stranger');
+    const strangerRes = await fetch(BASE + '/admin/api/state', {
+      headers: { cookie: `litecr_admin_session=${strangerCookie.value}` },
+    });
+    assert.equal(strangerRes.status, 401);
+    log('ok  /admin pure GitHub OAuth defaults to personal App owner via Hub');
+  }
   // Default ALLOWED_OWNERS="" auto-detects App owner (acme) via GET /app and blocks other owners
   assert.equal((await hook('pull_request', { repository: { full_name: 'broken/app' }, ...prEvent() }))[0], 204);
   const brokenCallsBefore = gh.s.calls.filter(c => c === 'denied /app/installations/2/access_tokens').length;
