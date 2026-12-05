@@ -345,42 +345,58 @@ function safeJsonForScript(data: unknown): string {
 const ADMIN_CSS = `
   :root {
     color-scheme: light dark;
-    --bg: #0b0f17; --surface: #111827; --surface2: #0f172a; --border: #243045;
-    --fg: #f1f5f9; --muted: #94a3b8; --accent: #10b981; --accent-fg: #052e1f;
+    --bg: #0b0f17; --surface: #111827; --surface2: #0d1424; --border: #243045;
+    --fg: #f1f5f9; --muted: #94a3b8; --accent: #10b981; --accent-soft: rgba(16,185,129,0.12);
     --cyan: #06b6d4; --warn: #f59e0b; --danger: #f87171; --ok: #34d399;
-    --badge-env: rgba(148,163,184,0.16); --badge-ov: rgba(16,185,129,0.18);
+    --badge-bg: rgba(148,163,184,0.15); --badge-ok: rgba(16,185,129,0.18);
   }
   @media (prefers-color-scheme: light) {
     :root {
-      --bg: #f8fafc; --surface: #ffffff; --surface2: #f1f5f9; --border: #cbd5e1;
-      --fg: #0f172a; --muted: #475569; --accent: #059669; --accent-fg: #ffffff;
+      --bg: #f8fafc; --surface: #ffffff; --surface2: #f8fafc; --border: #dbe3ee;
+      --fg: #0f172a; --muted: #64748b; --accent: #059669; --accent-soft: rgba(5,150,105,0.08);
       --cyan: #0891b2; --warn: #d97706; --danger: #dc2626; --ok: #059669;
-      --badge-env: rgba(100,116,139,0.12); --badge-ov: rgba(5,150,105,0.14);
+      --badge-bg: rgba(100,116,139,0.12); --badge-ok: rgba(5,150,105,0.14);
     }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 16px 56px; }
-  .login-wrap { max-width: 440px; min-height: 100vh; margin: 0 auto; padding: 24px 16px; display: flex; align-items: center; justify-content: center; }
+  body { margin: 0; font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); -webkit-font-smoothing: antialiased; }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 24px 18px 64px; }
+  .login-wrap { max-width: 420px; min-height: 100vh; margin: 0 auto; padding: 24px 16px; display: flex; align-items: center; justify-content: center; }
   .login-wrap > .card { width: 100%; margin-bottom: 0; }
-  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
   .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
   .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .brand h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+  .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
   .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--badge-env); color: var(--muted); }
-  .pill-ok { background: var(--badge-ov); color: var(--ok); }
+  .tabs { display: inline-flex; gap: 4px; padding: 4px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); margin-bottom: 18px; max-width: 100%; overflow-x: auto; }
+  .tab { display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border-radius: 7px; border: none; background: transparent; color: var(--muted); font: 600 13px/1.2 inherit; cursor: pointer; white-space: nowrap; }
+  .tab:hover { color: var(--fg); }
+  .tab.active { background: var(--surface2); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,0.18); border: 1px solid var(--border); padding: 6px 13px; }
+  .tab-count { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--badge-bg); color: var(--muted); }
+  .tab.active .tab-count { background: var(--badge-ok); color: var(--ok); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 22px; margin-bottom: 16px; }
+  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+  h2 { margin: 0 0 4px; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+  .sub { margin: 0; font-size: 13px; color: var(--muted); }
+  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--badge-bg); color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+  .pill-ok { background: var(--badge-ok); color: var(--ok); }
   .pill-warn { background: rgba(245,158,11,0.18); color: var(--warn); }
   .pill-err { background: rgba(248,113,113,0.18); color: var(--danger); }
   .pill-cyan { background: rgba(6,182,212,0.16); color: var(--cyan); }
-  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 14px; border-radius: 8px; border: 1px solid transparent; background: var(--accent); color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; text-decoration: none; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .dot-ok { background: var(--ok); }
+  .dot-err { background: var(--danger); }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 9px 16px; border-radius: 8px; border: 1px solid transparent; background: var(--accent); color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; text-decoration: none; transition: opacity 0.12s ease; }
   .btn:hover:not(:disabled) { opacity: 0.92; }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-sec { background: transparent; color: var(--fg); border-color: var(--border); }
   .btn-sec:hover:not(:disabled) { background: var(--surface2); }
-  .btn-danger { background: transparent; color: var(--danger); border-color: rgba(248,113,113,0.45); }
+  .btn-danger { background: transparent; color: var(--danger); border-color: rgba(248,113,113,0.4); }
   .btn-danger:hover:not(:disabled) { background: rgba(248,113,113,0.1); }
   .btn-sm { padding: 5px 10px; font-size: 12px; }
+  .btn-link { background: none; border: none; padding: 0; color: var(--muted); font: 500 12px inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+  .btn-link:hover { color: var(--fg); }
   .btn-gh { width: 100%; padding: 10px 14px; background: #24292f; color: #f8fafc; border-color: #3d444d; font-size: 14px; }
   .btn-gh:hover { background: #2f363d; opacity: 1; }
   @media (prefers-color-scheme: light) {
@@ -389,61 +405,105 @@ const ADMIN_CSS = `
   }
   .divider { display: flex; align-items: center; gap: 10px; margin: 16px 0; color: var(--muted); font-size: 12px; }
   .divider::before, .divider::after { content: ''; flex: 1; height: 1px; background: var(--border); }
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 16px; }
-  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
-  .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi-val { font-size: 24px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
-  .grid-main { display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px; align-items: start; }
-  @media (max-width: 860px) { .grid-main { grid-template-columns: 1fr; } }
-  h2 { margin: 0 0 6px; font-size: 16px; }
-  .sub { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
-  .field { margin-bottom: 14px; }
-  .field-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 5px; }
-  label { font-weight: 600; font-size: 13px; }
-  input[type=text], input[type=password], select, textarea {
-    width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
-    background: var(--surface2); color: var(--fg); font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+  .field { margin-bottom: 16px; }
+  .field:last-child { margin-bottom: 0; }
+  .field-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+  label { font-weight: 600; font-size: 13px; color: var(--fg); }
+  input[type=text], input[type=password], input[type=number], select, textarea {
+    width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--surface2); color: var(--fg); font: 13.5px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    outline: none; transition: border-color 0.12s ease, box-shadow 0.12s ease;
   }
-  select { font-family: inherit; }
-  textarea { min-height: 150px; resize: vertical; line-height: 1.45; }
-  .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
-  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 8px; }
-  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  @media (max-width: 560px) { .row-2 { grid-template-columns: 1fr; } }
+  input[type=text]:focus, input[type=password]:focus, input[type=number]:focus, select:focus, textarea:focus {
+    border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .mono-input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important; font-size: 13px !important; }
+  textarea { min-height: 130px; resize: vertical; line-height: 1.45; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+  @media (max-width: 600px) { .row-2, .row-3 { grid-template-columns: 1fr; } }
+  .choice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 600px) { .choice-grid { grid-template-columns: 1fr; } }
+  .choice-card {
+    position: relative; display: flex; flex-direction: column; gap: 3px; text-align: left;
+    padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--surface2); color: var(--fg); cursor: pointer; transition: border-color 0.12s ease, background 0.12s ease;
+  }
+  .choice-card:hover { border-color: var(--muted); }
+  .choice-card.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .choice-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .choice-title { font-weight: 600; font-size: 13.5px; }
+  .choice-radio { width: 15px; height: 15px; border-radius: 50%; border: 2px solid var(--border); flex-shrink: 0; position: relative; }
+  .choice-card.selected .choice-radio { border-color: var(--accent); }
+  .choice-card.selected .choice-radio::after { content: ''; position: absolute; inset: 2.5px; border-radius: 50%; background: var(--accent); }
+  .choice-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
+  .toggle-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface2); }
+  .toggle-title { font-weight: 600; font-size: 13.5px; }
+  .toggle-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .switch-slider { position: absolute; inset: 0; border-radius: 999px; background: var(--border); cursor: pointer; transition: background 0.15s ease; }
+  .switch-slider::before { content: ''; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px; border-radius: 50%; background: #ffffff; transition: transform 0.15s ease; }
+  .switch input:checked + .switch-slider { background: var(--accent); }
+  .switch input:checked + .switch-slider::before { transform: translateX(18px); }
+  .switch input:focus-visible + .switch-slider { box-shadow: 0 0 0 3px var(--accent-soft); }
+  .subpanel { margin-top: 14px; padding: 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface2); }
+  .subpanel-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 12px; }
+  .step-box { padding: 12px 14px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface); margin-bottom: 10px; }
+  .step-box:last-child { margin-bottom: 0; }
+  .step-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .step-check { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 13.5px; cursor: pointer; }
+  .step-check input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+  .step-body { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .hidden { display: none !important; }
+  .ai-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 680px) { .ai-grid { grid-template-columns: 1fr; } }
+  .ai-card { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ai-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .ai-name { font-weight: 700; font-size: 14px; }
+  .ai-sub { font-size: 12px; color: var(--muted); margin-top: 1px; }
+  .ai-input-row { display: flex; gap: 6px; align-items: center; }
+  .ai-input-row input { flex: 1; min-width: 0; }
+  .ai-warn { font-size: 12px; color: var(--danger); }
+  .ai-endpoint-wrap { display: flex; flex-direction: column; gap: 5px; }
+  .ai-endpoint-wrap label { font-size: 12px; font-weight: 500; color: var(--muted); }
+  .save-bar {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 13px 18px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border);
+    margin-top: 4px;
+  }
+  .save-bar.dirty { border-color: var(--accent); }
+  .save-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .notice-box { padding: 10px 12px; border-radius: 8px; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35); color: var(--warn); font-size: 12.5px; margin-bottom: 12px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .kpi-label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi-val { font-size: 24px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
   .secret-list { list-style: none; margin: 0; padding: 0; }
-  .secret-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
-  .secret-item:last-child { border-bottom: none; }
-  .secret-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; }
-  .secret-note { font-size: 12px; color: var(--muted); }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
-  .dot-ok { background: var(--ok); }
+  .secret-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .secret-item:last-child { border-bottom: none; padding-bottom: 0; }
+  .secret-item:first-child { padding-top: 0; }
+  .secret-name { font-weight: 600; font-size: 13.5px; }
+  .secret-note { font-size: 12px; color: var(--muted); margin-top: 1px; }
+  .meta-list { display: grid; gap: 10px; }
+  .meta-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .meta-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .meta-key { color: var(--muted); }
+  .meta-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg); font-size: 12.5px; word-break: break-all; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }
   td.mono, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-  .detail-cell { max-width: 280px; word-break: break-word; color: var(--muted); font-size: 12px; }
-  .banner { display: none; padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 13px; font-weight: 500; }
+  .detail-cell { max-width: 260px; word-break: break-word; color: var(--muted); font-size: 12px; }
+  .banner { display: none; padding: 11px 14px; border-radius: 9px; margin-bottom: 16px; font-size: 13px; font-weight: 500; }
   .banner.show { display: block; }
-  .banner-ok { background: var(--badge-ov); color: var(--ok); border: 1px solid rgba(16,185,129,0.35); }
+  .banner-ok { background: var(--badge-ok); color: var(--ok); border: 1px solid rgba(16,185,129,0.35); }
   .banner-err { background: rgba(248,113,113,0.14); color: var(--danger); border: 1px solid rgba(248,113,113,0.35); }
   .err { color: var(--danger); font-weight: 600; font-size: 13px; margin: 0 0 12px; }
-  .form-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
   .empty { padding: 14px 4px; color: var(--muted); font-size: 13px; }
   .inline-form { margin: 0; display: inline; }
-  .meta-box { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: grid; gap: 6px; }
-  .meta-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .meta-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg); font-size: 12px; word-break: break-all; }
-  .ai-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-  @media (max-width: 780px) { .ai-grid { grid-template-columns: 1fr; } }
-  .ai-card { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-  .ai-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
-  .ai-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; font-size: 14px; }
-  .ai-note { font-size: 12px; color: var(--muted); margin: 0; }
-  .ai-field { display: flex; flex-direction: column; gap: 5px; }
-  .ai-input-row { display: flex; gap: 6px; align-items: center; }
-  .ai-input-row input { flex: 1; min-width: 0; }
-  .ai-warn { font-size: 12px; color: var(--danger); }
 `;
 
 const GITHUB_ICON_SVG = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>';
@@ -457,43 +517,41 @@ function renderLoginPage(opts: {
   const errHtml = opts.error ? `<p class="err">${escapeHtml(opts.error)}</p>` : '';
   const hasToken = opts.authSource !== 'none';
   const hint = opts.oauthEnabled && !hasToken
-    ? 'Sign in with an authorized GitHub account listed in <code>ADMIN_USERS</code>.'
+    ? 'Sign in with an authorized GitHub account to manage LiteCR.'
     : opts.oauthEnabled
-      ? `Sign in with GitHub or your Worker <code>${escapeHtml(opts.authSource)}</code> secret.`
-      : opts.authSource === 'ADMIN_TOKEN'
-        ? 'Sign in with your Worker <code>ADMIN_TOKEN</code> secret.'
-        : 'Sign in with your Worker <code>RUNNER_TOKEN</code> secret (set <code>ADMIN_TOKEN</code> to use a dedicated password).';
+      ? 'Sign in with your GitHub account or access token to manage LiteCR.'
+      : 'Sign in with your dashboard access token to manage LiteCR.';
 
   const oauthBlock = opts.oauthEnabled
     ? `<a class="btn btn-gh" href="/admin/oauth/login">${GITHUB_ICON_SVG}<span>Sign in with GitHub</span></a>`
     : '';
   const dividerBlock = opts.oauthEnabled && hasToken
-    ? '<div class="divider">or sign in with token</div>'
+    ? '<div class="divider">or sign in with access token</div>'
     : '';
   const tokenBlock = hasToken
     ? `<form method="POST" action="/admin/login">
           <div class="field">
             <div class="field-head"><label for="token">Access Token</label></div>
-            <input id="token" name="token" type="password" required${opts.oauthEnabled ? '' : ' autofocus'} autocomplete="current-password" placeholder="Paste your token…">
+            <input id="token" name="token" type="password" required${opts.oauthEnabled ? '' : ' autofocus'} autocomplete="current-password" placeholder="Enter your access token…">
           </div>
-          <button class="btn" type="submit" style="width:100%">Sign In →</button>
+          <button class="btn" type="submit" style="width:100%">Sign In</button>
         </form>`
     : '';
   const partialHint = opts.oauthPartial
-    ? '<p class="hint" style="margin-top:10px">GitHub OAuth is partially configured: set <code>GITHUB_OAUTH_CLIENT_ID</code>, <code>GITHUB_OAUTH_CLIENT_SECRET</code>, and <code>ADMIN_USERS</code> to enable GitHub sign-in.</p>'
+    ? '<p class="hint" style="margin-top:12px">GitHub sign-in is only partially set up. Add the OAuth client credentials and at least one admin username to enable it.</p>'
     : '';
 
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiteCR Admin — Sign In</title><style>${ADMIN_CSS}</style></head><body>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiteCR — Sign In</title><style>${ADMIN_CSS}</style></head><body>
     <div class="login-wrap">
       <div class="card">
-        <div class="brand" style="margin-bottom:8px"><h1>LiteCR Admin</h1><span class="pill pill-cyan">Worker Panel</span></div>
-        <p class="sub">${hint}</p>
+        <div class="brand" style="margin-bottom:6px"><h1>LiteCR</h1><span class="pill pill-cyan">Dashboard</span></div>
+        <p class="sub" style="margin-bottom:16px">${hint}</p>
         ${errHtml}
         ${oauthBlock}
         ${dividerBlock}
         ${tokenBlock}
         ${partialHint}
-        <p class="hint" style="margin-top:14px">Session uses an <code>HttpOnly; SameSite=Lax</code> HMAC cookie valid for 12 hours. Rotating your Worker secret or updating <code>ADMIN_USERS</code> immediately invalidates affected sessions.</p>
+        <p class="hint" style="margin-top:14px">Sessions stay signed in for 12 hours using an encrypted browser cookie.</p>
       </div>
     </div>
   </body></html>`;
@@ -509,7 +567,6 @@ function renderDashboardPage(payload: {
   csrf: string;
 }, nonce: string): string {
   const botSlug = payload.state.config.readonly.botSlug || 'litecr';
-  const appId = payload.state.config.readonly.appId || 'unset';
   const initialJson = safeJsonForScript({
     status: payload.state.status,
     config: payload.state.config,
@@ -521,153 +578,400 @@ function renderDashboardPage(payload: {
   });
   const authPill = payload.authUser
     ? `<span class="pill pill-ok" id="hdr-auth">@${escapeHtml(payload.authUser)}</span>`
-    : `<span class="pill" id="hdr-auth">Auth: ${escapeHtml(payload.authLabel)}</span>`;
+    : `<span class="pill" id="hdr-auth">Token session</span>`;
 
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiteCR Admin — ${escapeHtml(botSlug)}</title><style>${ADMIN_CSS}</style></head><body>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiteCR Settings — ${escapeHtml(botSlug)}</title><style>${ADMIN_CSS}</style></head><body>
   <div class="wrap">
     <header class="topbar">
       <div class="brand">
-        <h1>LiteCR Admin</h1>
-        <span class="pill pill-cyan" id="hdr-bot">${escapeHtml(botSlug)}</span>
-        <span class="pill" id="hdr-app">App #${escapeHtml(appId)}</span>
+        <h1>LiteCR</h1>
+        <span class="pill pill-cyan" id="hdr-bot">@${escapeHtml(botSlug)}</span>
         ${authPill}
       </div>
       <div class="actions">
-        <button class="btn btn-sec" type="button" id="btn-refresh">Refresh</button>
-        <button class="btn btn-sec" type="button" id="btn-reconcile">Run Reconcile</button>
         <form class="inline-form" method="POST" action="/admin/logout">
           <input type="hidden" name="csrf" value="${escapeHtml(payload.csrf)}">
-          <button class="btn btn-sec" type="submit">Sign Out</button>
+          <button class="btn btn-sec btn-sm" type="submit">Sign out</button>
         </form>
       </div>
     </header>
 
+    <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+      <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="settings">Settings</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="activity">Activity <span class="tab-count" id="tab-activity-count">0</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="system">System</button>
+    </nav>
+
     <div id="banner" class="banner" role="status" aria-live="polite"></div>
 
-    <section class="kpis" id="kpis">
-      <div class="kpi"><div class="kpi-label">Online Runners</div><div class="kpi-val" id="kpi-runners">0</div></div>
-      <div class="kpi"><div class="kpi-label">Pending</div><div class="kpi-val" id="kpi-pending">0</div></div>
-      <div class="kpi"><div class="kpi-label">Assigned</div><div class="kpi-val" id="kpi-assigned">0</div></div>
-      <div class="kpi"><div class="kpi-label">Done</div><div class="kpi-val" id="kpi-done">0</div></div>
-      <div class="kpi"><div class="kpi-label">Skipped</div><div class="kpi-val" id="kpi-skipped">0</div></div>
-      <div class="kpi"><div class="kpi-label">Failed</div><div class="kpi-val" id="kpi-failed">0</div></div>
-    </section>
-
-    <div class="grid-main">
-      <section class="card">
-        <h2>Runtime Settings</h2>
-        <p class="sub">Saved in Durable Object SQLite and applied immediately — no <code>wrangler deploy</code> required. Fields matching your <code>wrangler.jsonc</code> default stay inherited (<code>env</code>).</p>
-        <form id="settings-form">
-          <div class="row-2">
-            <div class="field">
-              <div class="field-head"><label for="f-check">Check Level (<code>CHECK</code>)</label><span class="pill" id="src-CHECK">env</span></div>
-              <select id="f-check" name="CHECK">
-                <option value="off">off — Comments only</option>
-                <option value="info">info — Neutral Check (default)</option>
-                <option value="strict">strict — Failing Check on blockers</option>
-                <option value="full">full — Check + Approve / Request Changes</option>
-              </select>
-            </div>
-            <div class="field">
-              <div class="field-head"><label for="f-diagrams">PR Diagrams (<code>DIAGRAMS</code>)</label><span class="pill" id="src-DIAGRAMS">env</span></div>
-              <select id="f-diagrams" name="DIAGRAMS">
-                <option value="off">off — Disabled</option>
-                <option value="on">on — Publish SVGs to orphan branch</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="row-2">
-            <div class="field">
-              <div class="field-head"><label for="f-authors">Review Authors (<code>REVIEW_AUTHORS</code>)</label><span class="pill" id="src-REVIEW_AUTHORS">env</span></div>
-              <input id="f-authors" name="REVIEW_AUTHORS" type="text" placeholder="alice, bob (blank = everyone)">
-              <div class="hint">Comma-separated GitHub logins for automatic PR reviews.</div>
-            </div>
-            <div class="field">
-              <div class="field-head"><label for="f-branch">Diagram Branch (<code>DIAGRAM_BRANCH</code>)</label><span class="pill" id="src-DIAGRAM_BRANCH">env</span></div>
-              <input id="f-branch" name="DIAGRAM_BRANCH" type="text" placeholder="pr-review-bot-assets">
-              <div class="hint">Orphan asset branch name when <code>DIAGRAMS=on</code>.</div>
-            </div>
-          </div>
-
-          <div class="row-2">
-            <div class="field">
-              <div class="field-head"><label for="f-admin-users">Admin Users (<code>ADMIN_USERS</code>)</label><span class="pill" id="src-ADMIN_USERS">env</span></div>
-              <input id="f-admin-users" name="ADMIN_USERS" type="text" placeholder="alice, bob (blank = OAuth disabled)">
-              <div class="hint">Comma-separated GitHub logins allowed to sign in via GitHub OAuth (fail-closed).</div>
-            </div>
-            <div class="field">
-              <div class="field-head"><label for="f-webhook">Alert Webhook (<code>NOTIFY_WEBHOOK</code>)</label><span class="pill" id="src-NOTIFY_WEBHOOK">env</span></div>
-              <input id="f-webhook" name="NOTIFY_WEBHOOK" type="text" placeholder="https://hooks.example.com/... (blank = disabled)">
-              <div class="hint">HTTPS endpoint that receives <code>{"text": "..."}</code> alerts on failures or stuck tasks.</div>
+    <div class="tab-panel active" id="panel-settings" role="tabpanel">
+      <form id="settings-form">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Review Behavior</h2>
+              <p class="sub">Control how reviews are posted and which pull requests are reviewed automatically.</p>
             </div>
           </div>
 
           <div class="field">
-            <div class="field-head">
-              <label for="f-provider">Compute Provider Tree (<code>PROVIDER</code> JSON)</label>
-              <span class="pill" id="src-PROVIDER">env</span>
+            <div class="field-head"><label>Review strictness</label></div>
+            <div class="choice-grid" id="check-choices">
+              <button class="choice-card" type="button" data-check="off">
+                <div class="choice-top"><span class="choice-title">Comments only</span><span class="choice-radio"></span></div>
+                <div class="choice-desc">Post inline review comments without creating a GitHub status check.</div>
+              </button>
+              <button class="choice-card" type="button" data-check="info">
+                <div class="choice-top"><span class="choice-title">Neutral check</span><span class="choice-radio"></span></div>
+                <div class="choice-desc">Post inline comments alongside a neutral GitHub check.</div>
+              </button>
+              <button class="choice-card" type="button" data-check="strict">
+                <div class="choice-top"><span class="choice-title">Block on issues</span><span class="choice-radio"></span></div>
+                <div class="choice-desc">Fail the GitHub check whenever blocking issues are found.</div>
+              </button>
+              <button class="choice-card" type="button" data-check="full">
+                <div class="choice-top"><span class="choice-title">Full review &amp; approval</span><span class="choice-radio"></span></div>
+                <div class="choice-desc">Approve clean PRs or request changes on blockers, plus a gating check.</div>
+              </button>
             </div>
-            <div class="presets">
-              <button class="btn btn-sec btn-sm" type="button" data-preset="worker">Worker (Zero-Server)</button>
-              <button class="btn btn-sec btn-sm" type="button" data-preset="self-hosted">Self-Hosted</button>
-              <button class="btn btn-sec btn-sm" type="button" data-preset="actions-pool">Actions Warm Pool</button>
-              <button class="btn btn-sec btn-sm" type="button" data-preset="cascade">Cascade</button>
-              <button class="btn btn-sec btn-sm" type="button" id="btn-format-json">Format JSON</button>
-            </div>
-            <textarea id="f-provider" name="PROVIDER" spellcheck="false"></textarea>
-            <div class="hint" id="provider-lint">Valid JSON provider tree.</div>
           </div>
 
-          <div class="form-footer">
-            <button class="btn" type="submit" id="btn-save">Save &amp; Apply Live</button>
-            <button class="btn btn-danger" type="button" id="btn-reset">Reset All to Env Defaults</button>
+          <div class="field">
+            <div class="field-head"><label for="f-authors">Auto-review authors</label></div>
+            <input id="f-authors" type="text" placeholder="Everyone (or comma-separated GitHub usernames, e.g. alice, bob)">
+            <div class="hint">Leave blank to review pull requests from any author automatically.</div>
           </div>
-        </form>
-      </section>
 
-      <aside class="card">
-        <h2>Worker Secrets (Read-Only)</h2>
-        <p class="sub">Root trust secrets stay strictly in Cloudflare Worker Secrets and are never persisted in Durable Object SQLite or echoed to the browser.</p>
-        <ul class="secret-list" id="secret-list"></ul>
-        <div class="meta-box" id="readonly-meta"></div>
-      </aside>
-    </div>
+          <div class="field">
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">PR architecture diagrams</div>
+                <div class="toggle-desc">Automatically generate and attach visual diagrams for substantial code changes.</div>
+              </div>
+              <label class="switch" aria-label="Enable PR architecture diagrams">
+                <input id="f-diagrams" type="checkbox">
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+          </div>
 
-    <section class="card">
-      <h2>AI Providers (Vercel AI SDK)</h2>
-      <p class="sub">Configure API keys and optional HTTPS Base URLs for in-Worker reviews (<code>anthropic:*</code>, <code>openai:*</code>, <code>google:*</code>, <code>compatible:*</code>). Keys saved here are encrypted at rest with AES-256-GCM in Durable Object SQLite and are write-only — never sent back to the browser. Custom Base URL overrides require an encrypted API key override for the same provider so Worker env secrets are never forwarded to overridden hosts.</p>
-      <form id="ai-providers-form">
-        <div class="ai-grid" id="ai-providers-grid"></div>
-        <div class="form-footer">
-          <button class="btn" type="submit" id="btn-save-ai">Save AI Providers</button>
-          <span class="hint">Leave a key input blank to keep its current value. Clearing a key override also resets its custom Base URL override back to env defaults.</span>
+          <div class="field hidden" id="wrap-diagram-branch">
+            <div class="field-head"><label for="f-branch">Diagram storage branch</label></div>
+            <input id="f-branch" class="mono-input" type="text" placeholder="pr-review-bot-assets">
+            <div class="hint">Dedicated orphan branch used to store generated diagram images.</div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Execution &amp; AI Model</h2>
+              <p class="sub">Choose where pull request reviews run and which AI model powers in-Worker reviews.</p>
+            </div>
+          </div>
+
+          <div id="custom-routing-notice" class="notice-box hidden">
+            A custom multi-rule routing setup is currently active. Pick one of the standard modes below to replace it, or edit it in Custom routing.
+          </div>
+
+          <div class="choice-grid" id="mode-choices">
+            <button class="choice-card" type="button" data-mode="worker">
+              <div class="choice-top"><span class="choice-title">Cloudflare Worker</span><span class="choice-radio"></span></div>
+              <div class="choice-desc">Zero-server. Runs reviews directly here using your AI API key below.</div>
+            </button>
+            <button class="choice-card" type="button" data-mode="self-hosted">
+              <div class="choice-top"><span class="choice-title">Self-Hosted Runner</span><span class="choice-radio"></span></div>
+              <div class="choice-desc">Dispatches reviews to your own connected machine with full repo checkout.</div>
+            </button>
+            <button class="choice-card" type="button" data-mode="github-actions">
+              <div class="choice-top"><span class="choice-title">GitHub Actions</span><span class="choice-radio"></span></div>
+              <div class="choice-desc">Runs reviews inside a dedicated GitHub Actions runner repository.</div>
+            </button>
+            <button class="choice-card" type="button" data-mode="cascade">
+              <div class="choice-top"><span class="choice-title">Automatic Fallback</span><span class="choice-radio"></span></div>
+              <div class="choice-desc">Prefer your runners first, then fall back automatically if offline or busy.</div>
+            </button>
+          </div>
+
+          <div class="subpanel hidden" id="mode-panel-worker">
+            <div class="subpanel-title">Cloudflare Worker Model</div>
+            <div class="row-2 field">
+              <div>
+                <div class="field-head"><label for="w-provider">AI Provider</label></div>
+                <select id="w-provider">
+                  <option value="anthropic">Anthropic</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="google">Google Gemini</option>
+                  <option value="compatible">OpenAI-Compatible</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-head"><label for="w-model">Model name</label></div>
+                <input id="w-model" class="mono-input" type="text" placeholder="claude-sonnet-5-5">
+              </div>
+            </div>
+            <div class="row-2">
+              <div>
+                <div class="field-head"><label for="w-concurrency">Max concurrent reviews</label></div>
+                <input id="w-concurrency" type="number" min="1" max="16" value="2">
+              </div>
+              <div>
+                <div class="field-head"><label for="w-maxdiff">Max diff size (KB)</label></div>
+                <input id="w-maxdiff" type="number" min="10" max="5000" value="300">
+              </div>
+            </div>
+          </div>
+
+          <div class="subpanel hidden" id="mode-panel-self-hosted">
+            <div class="subpanel-title">Self-Hosted Runner</div>
+            <div class="field">
+              <div class="field-head"><label for="sh-offline">Offline grace period (seconds)</label></div>
+              <input id="sh-offline" type="number" min="5" max="3600" value="60">
+              <div class="hint">How long to wait for a briefly disconnected runner before treating it as offline.</div>
+            </div>
+          </div>
+
+          <div class="subpanel hidden" id="mode-panel-github-actions">
+            <div class="subpanel-title">GitHub Actions Runner</div>
+            <div class="field">
+              <div class="field-head"><label for="gh-repo">Runner repository</label></div>
+              <input id="gh-repo" class="mono-input" type="text" placeholder="owner/pr-review-runner">
+              <div class="hint">Repository containing your review runner workflow.</div>
+            </div>
+            <div class="row-3 field">
+              <div>
+                <div class="field-head"><label for="gh-workflow">Workflow file</label></div>
+                <input id="gh-workflow" class="mono-input" type="text" placeholder="review.yml">
+              </div>
+              <div>
+                <div class="field-head"><label for="gh-ref">Branch</label></div>
+                <input id="gh-ref" class="mono-input" type="text" placeholder="main">
+              </div>
+              <div>
+                <div class="field-head"><label for="gh-concurrency">Max concurrent</label></div>
+                <input id="gh-concurrency" type="number" min="1" max="16" value="2">
+              </div>
+            </div>
+            <div class="field">
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-title">Keep warm runner pool</div>
+                  <div class="toggle-desc">Keep idle Actions runners ready between reviews for faster startup.</div>
+                </div>
+                <label class="switch" aria-label="Keep warm runner pool">
+                  <input id="gh-pool" type="checkbox">
+                  <span class="switch-slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="row-2 hidden" id="gh-pool-fields">
+              <div>
+                <div class="field-head"><label for="gh-pool-idle">Idle timeout (seconds)</label></div>
+                <input id="gh-pool-idle" type="number" min="10" max="3600" value="300">
+              </div>
+              <div>
+                <div class="field-head"><label for="gh-pool-min">Minimum idle runners</label></div>
+                <input id="gh-pool-min" type="number" min="0" max="8" value="1">
+              </div>
+            </div>
+          </div>
+
+          <div class="subpanel hidden" id="mode-panel-cascade">
+            <div class="subpanel-title">Fallback Order</div>
+            <div class="step-box">
+              <div class="step-head">
+                <label class="step-check"><input id="c-use-sh" type="checkbox"><span>1. Self-Hosted Runner</span></label>
+                <span class="pill">Preferred</span>
+              </div>
+              <div class="step-body hidden" id="c-sh-body">
+                <div class="field-head"><label for="c-sh-offline">Offline grace period (seconds)</label></div>
+                <input id="c-sh-offline" type="number" min="5" max="3600" value="60">
+              </div>
+            </div>
+            <div class="step-box">
+              <div class="step-head">
+                <label class="step-check"><input id="c-use-gh" type="checkbox"><span>2. GitHub Actions</span></label>
+                <span class="pill">Secondary</span>
+              </div>
+              <div class="step-body hidden" id="c-gh-body">
+                <div class="row-2 field">
+                  <div>
+                    <div class="field-head"><label for="c-gh-repo">Runner repository</label></div>
+                    <input id="c-gh-repo" class="mono-input" type="text" placeholder="owner/pr-review-runner">
+                  </div>
+                  <div>
+                    <div class="field-head"><label for="c-gh-concurrency">Max concurrent</label></div>
+                    <input id="c-gh-concurrency" type="number" min="1" max="16" value="2">
+                  </div>
+                </div>
+                <div class="toggle-row">
+                  <div>
+                    <div class="toggle-title">Warm runner pool</div>
+                    <div class="toggle-desc">Keep runners warm for subsequent pull requests.</div>
+                  </div>
+                  <label class="switch" aria-label="Enable warm runner pool for fallback">
+                    <input id="c-gh-pool" type="checkbox">
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="step-box">
+              <div class="step-head">
+                <label class="step-check"><input id="c-use-w" type="checkbox"><span>3. Cloudflare Worker</span></label>
+                <span class="pill">Zero-server fallback</span>
+              </div>
+              <div class="step-body hidden" id="c-w-body">
+                <div class="row-2">
+                  <div>
+                    <div class="field-head"><label for="c-w-provider">AI Provider</label></div>
+                    <select id="c-w-provider">
+                      <option value="anthropic">Anthropic</option>
+                      <option value="openai">OpenAI</option>
+                      <option value="google">Google Gemini</option>
+                      <option value="compatible">OpenAI-Compatible</option>
+                    </select>
+                  </div>
+                  <div>
+                    <div class="field-head"><label for="c-w-model">Model name</label></div>
+                    <input id="c-w-model" class="mono-input" type="text" placeholder="claude-sonnet-5-5">
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="field" style="margin-top:12px">
+              <div class="field-head"><label for="c-after">Wait before falling back (seconds)</label></div>
+              <input id="c-after" type="number" min="10" max="3600" value="180">
+            </div>
+          </div>
+
+          <div class="subpanel hidden" id="mode-panel-custom">
+            <div class="subpanel-title">Custom Routing Rule</div>
+            <textarea id="f-provider-raw" spellcheck="false"></textarea>
+            <div class="hint" id="custom-routing-hint">Used for advanced rules such as splitting public and private repositories.</div>
+          </div>
+
+          <div style="margin-top:10px;display:flex;justify-content:flex-end">
+            <button class="btn-link" type="button" id="btn-toggle-custom">Advanced custom routing…</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>AI API Keys</h2>
+              <p class="sub">Credentials used for in-Worker reviews. Keys are encrypted at rest and never shown again after saving.</p>
+            </div>
+          </div>
+          <div class="ai-grid" id="ai-providers-grid"></div>
+          <div class="hint" style="margin-top:10px">Leave a key blank to keep it unchanged. Using a custom endpoint requires saving an API key for that provider here.</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Access &amp; Notifications</h2>
+              <p class="sub">Control who can sign in to this dashboard and where failure alerts are delivered.</p>
+            </div>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <div class="field-head"><label for="f-admin-users">Dashboard admins</label></div>
+              <input id="f-admin-users" type="text" placeholder="alice, bob">
+              <div class="hint">Comma-separated GitHub usernames allowed to sign in with GitHub.</div>
+            </div>
+            <div class="field">
+              <div class="field-head"><label for="f-webhook">Failure alert webhook</label></div>
+              <input id="f-webhook" class="mono-input" type="text" placeholder="https://hooks.slack.com/... (optional)">
+              <div class="hint">Optional HTTPS URL notified when a review fails or gets stuck.</div>
+            </div>
+          </div>
+        </section>
+
+        <div class="save-bar">
+          <div class="save-left">
+            <button class="btn" type="submit" id="btn-save">Save changes</button>
+            <span class="pill pill-warn hidden" id="dirty-pill">Unsaved changes</span>
+          </div>
+          <button class="btn btn-danger btn-sm" type="button" id="btn-reset">Reset to defaults</button>
         </div>
       </form>
-    </section>
+    </div>
 
-    <section class="card">
-      <h2>Connected Runners &amp; Warm Pool</h2>
-      <p class="sub">Live WebSocket runners and booting GitHub Actions pool workers.</p>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Name</th><th>Group</th><th>Capacity</th><th>State</th><th>Connected Since</th></tr></thead>
-          <tbody id="runners-body"></tbody>
-        </table>
+    <div class="tab-panel" id="panel-activity" role="tabpanel">
+      <div class="card-head" style="margin-bottom:14px">
+        <div>
+          <h2>Live Activity</h2>
+          <p class="sub">Connected review runners and recent pull request reviews.</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-sec btn-sm" type="button" id="btn-refresh">Refresh</button>
+          <button class="btn btn-sec btn-sm" type="button" id="btn-reconcile">Scan Open PRs</button>
+        </div>
       </div>
-      <div id="booting-wrap" class="hint" style="margin-top:10px"></div>
-    </section>
 
-    <section class="card">
-      <h2>Recent Review Tasks</h2>
-      <p class="sub">Latest 20 tasks recorded in Durable Object SQLite.</p>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>ID</th><th>PR</th><th>Head</th><th>Trigger</th><th>State</th><th>Provider</th><th>Attempts</th><th>Detail</th><th>Updated</th></tr></thead>
-          <tbody id="tasks-body"></tbody>
-        </table>
-      </div>
-    </section>
+      <section class="kpis" id="kpis">
+        <div class="kpi"><div class="kpi-label">Runners Online</div><div class="kpi-val" id="kpi-runners">0</div></div>
+        <div class="kpi"><div class="kpi-label">Pending</div><div class="kpi-val" id="kpi-pending">0</div></div>
+        <div class="kpi"><div class="kpi-label">In Progress</div><div class="kpi-val" id="kpi-assigned">0</div></div>
+        <div class="kpi"><div class="kpi-label">Completed</div><div class="kpi-val" id="kpi-done">0</div></div>
+        <div class="kpi"><div class="kpi-label">Skipped</div><div class="kpi-val" id="kpi-skipped">0</div></div>
+        <div class="kpi"><div class="kpi-label">Failed</div><div class="kpi-val" id="kpi-failed">0</div></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Connected Runners</h2>
+            <p class="sub">Self-hosted machines and warm Actions workers currently ready to pick up reviews.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Group</th><th>Capacity</th><th>Status</th><th>Connected Since</th></tr></thead>
+            <tbody id="runners-body"></tbody>
+          </table>
+        </div>
+        <div id="booting-wrap" class="hint" style="margin-top:10px"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Recent Reviews</h2>
+            <p class="sub">Latest 20 pull request review jobs.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>ID</th><th>Pull Request</th><th>Commit</th><th>Trigger</th><th>Status</th><th>Attempts</th><th>Detail</th><th>Updated</th></tr></thead>
+            <tbody id="tasks-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <div class="tab-panel" id="panel-system" role="tabpanel">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Service Readiness</h2>
+            <p class="sub">Core credentials managed on the hosting platform. Values are never readable from the browser.</p>
+          </div>
+        </div>
+        <ul class="secret-list" id="secret-list"></ul>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Instance Details</h2>
+            <p class="sub">Read-only identity and connection settings for this deployment.</p>
+          </div>
+        </div>
+        <div class="meta-list" id="readonly-meta"></div>
+      </section>
+    </div>
   </div>
 
   <script type="application/json" id="initial-state">${initialJson}</script>
@@ -675,30 +979,43 @@ function renderDashboardPage(payload: {
     (function () {
       var CSRF = ${safeJsonForScript(payload.csrf)};
       var state = JSON.parse(document.getElementById('initial-state').textContent || '{}');
-      var PRESETS = {
-        worker: { type: 'worker', model: 'anthropic:claude-sonnet-5-5', maxConcurrency: 2, maxDiffKB: 300 },
-        'self-hosted': { type: 'self-hosted', offlineAfter: 60 },
-        'actions-pool': {
-          type: 'github-actions',
-          repo: 'owner/pr-review-runner',
-          maxConcurrency: 2,
-          pool: { idleTimeoutSec: 300, maxRuntimeSec: 2700, minIdle: 1 }
-        },
-        cascade: {
-          type: 'cascade',
-          after: 180,
-          providers: [
-            { type: 'self-hosted', offlineAfter: 60 },
-            { type: 'github-actions', repo: 'owner/pr-review-runner', pool: true, maxConcurrency: 2 },
-            { type: 'worker' }
-          ]
-        }
+      var selectedCheck = 'info';
+      var selectedMode = 'worker';
+      var providerDirty = false;
+      var formDirty = false;
+      var expandedEndpoints = {};
+
+      var MODEL_PLACEHOLDERS = {
+        anthropic: 'claude-sonnet-5-5',
+        openai: 'gpt-5',
+        google: 'gemini-2.5-flash',
+        compatible: 'deepseek-chat'
+      };
+      var PROVIDER_SUBTITLES = {
+        anthropic: 'Claude models',
+        openai: 'GPT & reasoning models',
+        google: 'Gemini models',
+        compatible: 'OpenRouter, AI Gateway, LiteLLM, vLLM'
+      };
+      var SECRET_LABELS = {
+        GITHUB_APP_PRIVATE_KEY: ['GitHub App Key', 'Signs GitHub API requests as your bot'],
+        GITHUB_WEBHOOK_SECRET: ['Webhook Verification', 'Verifies incoming GitHub webhook payloads'],
+        RUNNER_TOKEN: ['Runner Authentication', 'Authenticates connected self-hosted runners'],
+        ADMIN_TOKEN: ['Access Token Sign-In', 'Optional token password for this dashboard'],
+        GITHUB_OAUTH_CLIENT_SECRET: ['GitHub Sign-In', 'Allows admins to sign in with their GitHub account']
       };
 
       function showBanner(msg, isError) {
         var el = document.getElementById('banner');
         el.textContent = msg;
         el.className = 'banner show ' + (isError ? 'banner-err' : 'banner-ok');
+      }
+
+      function setDirty(flag) {
+        formDirty = Boolean(flag);
+        document.getElementById('dirty-pill').classList.toggle('hidden', !formDirty);
+        var bar = document.querySelector('.save-bar');
+        if (bar) bar.classList.toggle('dirty', formDirty);
       }
 
       function clearChildren(el) {
@@ -724,19 +1041,206 @@ function renderDashboardPage(payload: {
         try { return new Date(ms).toLocaleString(); } catch (_) { return String(ms); }
       }
 
-      function prettyJson(raw) {
-        try { return JSON.stringify(JSON.parse(raw), null, 2); } catch (_) { return raw || ''; }
+      function splitModel(spec) {
+        var s = String(spec || '').trim();
+        if (!s) return { provider: 'anthropic', id: 'claude-sonnet-5-5' };
+        var i = s.indexOf(':');
+        if (i > 0) {
+          var p = s.slice(0, i).toLowerCase();
+          if (MODEL_PLACEHOLDERS[p]) return { provider: p, id: s.slice(i + 1).trim() };
+        }
+        return { provider: 'anthropic', id: s };
+      }
+
+      function joinModel(provider, id) {
+        var p = MODEL_PLACEHOLDERS[provider] ? provider : 'anthropic';
+        var m = String(id || '').trim() || MODEL_PLACEHOLDERS[p];
+        return p + ':' + m;
+      }
+
+      function updateModelPlaceholder(selectId, inputId) {
+        var p = document.getElementById(selectId).value;
+        document.getElementById(inputId).placeholder = MODEL_PLACEHOLDERS[p] || 'model-id';
+      }
+
+      function parseProviderToForm(raw) {
+        var obj;
+        try { obj = JSON.parse(raw || '{"type":"worker"}'); } catch (_) { return { mode: 'custom', raw: String(raw || '') }; }
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj.visibility) {
+          return { mode: 'custom', raw: JSON.stringify(obj, null, 2) };
+        }
+        if (obj.type === 'worker') {
+          var wm = splitModel(obj.model);
+          return {
+            mode: 'worker',
+            provider: wm.provider,
+            model: wm.id,
+            maxConcurrency: obj.maxConcurrency || 2,
+            maxDiffKB: obj.maxDiffKB || 300
+          };
+        }
+        if (obj.type === 'self-hosted') {
+          return { mode: 'self-hosted', offlineAfter: obj.offlineAfter || 60 };
+        }
+        if (obj.type === 'github-actions') {
+          var poolObj = obj.pool && typeof obj.pool === 'object' ? obj.pool : {};
+          return {
+            mode: 'github-actions',
+            repo: obj.repo || '',
+            workflow: obj.workflow || 'review.yml',
+            ref: obj.ref || 'main',
+            maxConcurrency: obj.maxConcurrency || 2,
+            poolEnabled: Boolean(obj.pool),
+            poolIdle: poolObj.idleTimeoutSec || 300,
+            poolMinIdle: poolObj.minIdle !== undefined ? poolObj.minIdle : 1
+          };
+        }
+        if (obj.type === 'cascade' && Array.isArray(obj.providers) && obj.providers.length > 0) {
+          var order = { 'self-hosted': 1, 'github-actions': 2, worker: 3 };
+          var lastOrd = 0;
+          var sh = null; var gh = null; var wk = null;
+          for (var i = 0; i < obj.providers.length; i++) {
+            var child = obj.providers[i];
+            if (!child || typeof child !== 'object' || child.visibility || !order[child.type] || order[child.type] <= lastOrd) {
+              return { mode: 'custom', raw: JSON.stringify(obj, null, 2) };
+            }
+            lastOrd = order[child.type];
+            if (child.type === 'self-hosted') sh = child;
+            if (child.type === 'github-actions') gh = child;
+            if (child.type === 'worker') wk = child;
+          }
+          var cwm = splitModel(wk && wk.model);
+          return {
+            mode: 'cascade',
+            after: obj.after || 180,
+            useSh: Boolean(sh),
+            shOffline: (sh && sh.offlineAfter) || 60,
+            useGh: Boolean(gh),
+            ghRepo: (gh && gh.repo) || '',
+            ghConcurrency: (gh && gh.maxConcurrency) || 2,
+            ghPool: Boolean(gh && gh.pool),
+            useW: Boolean(wk),
+            wProvider: cwm.provider,
+            wModel: cwm.id
+          };
+        }
+        return { mode: 'custom', raw: JSON.stringify(obj, null, 2) };
+      }
+
+      function buildProviderFromForm() {
+        if (selectedMode === 'custom') {
+          var raw = document.getElementById('f-provider-raw').value.trim();
+          var parsed;
+          try { parsed = JSON.parse(raw); } catch (err) { throw new Error('Custom routing rule is not valid JSON: ' + err.message); }
+          return JSON.stringify(parsed);
+        }
+        if (selectedMode === 'worker') {
+          var wConc = Math.max(1, parseInt(document.getElementById('w-concurrency').value, 10) || 2);
+          var wDiff = Math.max(10, parseInt(document.getElementById('w-maxdiff').value, 10) || 300);
+          return JSON.stringify({
+            type: 'worker',
+            model: joinModel(document.getElementById('w-provider').value, document.getElementById('w-model').value),
+            maxConcurrency: wConc,
+            maxDiffKB: wDiff
+          });
+        }
+        if (selectedMode === 'self-hosted') {
+          var off = Math.max(5, parseInt(document.getElementById('sh-offline').value, 10) || 60);
+          return JSON.stringify({ type: 'self-hosted', offlineAfter: off });
+        }
+        if (selectedMode === 'github-actions') {
+          var repo = document.getElementById('gh-repo').value.trim();
+          if (!repo) throw new Error('Please enter a GitHub Actions runner repository (e.g. owner/pr-review-runner).');
+          var spec = {
+            type: 'github-actions',
+            repo: repo,
+            workflow: document.getElementById('gh-workflow').value.trim() || 'review.yml',
+            ref: document.getElementById('gh-ref').value.trim() || 'main',
+            maxConcurrency: Math.max(1, parseInt(document.getElementById('gh-concurrency').value, 10) || 2)
+          };
+          if (document.getElementById('gh-pool').checked) {
+            spec.pool = {
+              idleTimeoutSec: Math.max(10, parseInt(document.getElementById('gh-pool-idle').value, 10) || 300),
+              minIdle: Math.max(0, parseInt(document.getElementById('gh-pool-min').value, 10) || 0)
+            };
+          }
+          return JSON.stringify(spec);
+        }
+        if (selectedMode === 'cascade') {
+          var list = [];
+          if (document.getElementById('c-use-sh').checked) {
+            list.push({ type: 'self-hosted', offlineAfter: Math.max(5, parseInt(document.getElementById('c-sh-offline').value, 10) || 60) });
+          }
+          if (document.getElementById('c-use-gh').checked) {
+            var cRepo = document.getElementById('c-gh-repo').value.trim();
+            if (!cRepo) throw new Error('Please enter a GitHub Actions runner repository for the fallback chain.');
+            var ghSpec = {
+              type: 'github-actions',
+              repo: cRepo,
+              maxConcurrency: Math.max(1, parseInt(document.getElementById('c-gh-concurrency').value, 10) || 2)
+            };
+            if (document.getElementById('c-gh-pool').checked) ghSpec.pool = true;
+            list.push(ghSpec);
+          }
+          if (document.getElementById('c-use-w').checked) {
+            list.push({
+              type: 'worker',
+              model: joinModel(document.getElementById('c-w-provider').value, document.getElementById('c-w-model').value)
+            });
+          }
+          if (!list.length) throw new Error('Select at least one runner in Automatic Fallback.');
+          return JSON.stringify({
+            type: 'cascade',
+            after: Math.max(10, parseInt(document.getElementById('c-after').value, 10) || 180),
+            providers: list
+          });
+        }
+        return '{"type":"worker"}';
+      }
+
+      function selectCheck(val) {
+        selectedCheck = val || 'info';
+        document.querySelectorAll('#check-choices .choice-card').forEach(function (card) {
+          card.classList.toggle('selected', card.getAttribute('data-check') === selectedCheck);
+        });
+      }
+
+      function selectMode(mode) {
+        selectedMode = mode;
+        document.querySelectorAll('#mode-choices .choice-card').forEach(function (card) {
+          card.classList.toggle('selected', card.getAttribute('data-mode') === mode);
+        });
+        ['worker', 'self-hosted', 'github-actions', 'cascade', 'custom'].forEach(function (m) {
+          document.getElementById('mode-panel-' + m).classList.toggle('hidden', m !== mode);
+        });
+        document.getElementById('custom-routing-notice').classList.toggle('hidden', mode !== 'custom');
+        document.getElementById('btn-toggle-custom').textContent = mode === 'custom'
+          ? 'Switch back to standard mode'
+          : 'Advanced custom routing…';
+      }
+
+      function syncConditionalPanels() {
+        document.getElementById('wrap-diagram-branch').classList.toggle('hidden', !document.getElementById('f-diagrams').checked);
+        document.getElementById('gh-pool-fields').classList.toggle('hidden', !document.getElementById('gh-pool').checked);
+        document.getElementById('c-sh-body').classList.toggle('hidden', !document.getElementById('c-use-sh').checked);
+        document.getElementById('c-gh-body').classList.toggle('hidden', !document.getElementById('c-use-gh').checked);
+        document.getElementById('c-w-body').classList.toggle('hidden', !document.getElementById('c-use-w').checked);
       }
 
       function renderStatus() {
         var st = state.status || { counts: {}, runners: [], booting: [], recent: [] };
         var counts = st.counts || {};
-        document.getElementById('kpi-runners').textContent = String((st.runners || []).length);
+        var runnersLen = (st.runners || []).length;
+        document.getElementById('kpi-runners').textContent = String(runnersLen);
         document.getElementById('kpi-pending').textContent = String(counts.pending || 0);
         document.getElementById('kpi-assigned').textContent = String(counts.assigned || 0);
         document.getElementById('kpi-done').textContent = String(counts.done || 0);
         document.getElementById('kpi-skipped').textContent = String(counts.skipped || 0);
         document.getElementById('kpi-failed').textContent = String(counts.failed || 0);
+        var activeNum = (counts.pending || 0) + (counts.assigned || 0);
+        document.getElementById('tab-activity-count').textContent = activeNum > 0
+          ? String(activeNum) + ' active'
+          : String(runnersLen) + (runnersLen === 1 ? ' runner' : ' runners');
 
         var rb = document.getElementById('runners-body');
         clearChildren(rb);
@@ -745,7 +1249,7 @@ function renderDashboardPage(payload: {
           var tdEmpty = document.createElement('td');
           tdEmpty.colSpan = 5;
           tdEmpty.className = 'empty';
-          tdEmpty.textContent = 'No WebSocket runners currently connected.';
+          tdEmpty.textContent = 'No runners currently connected.';
           trEmpty.appendChild(tdEmpty);
           rb.appendChild(trEmpty);
         } else {
@@ -755,7 +1259,7 @@ function renderDashboardPage(payload: {
             tr.appendChild(td(r.group || 'default', 'mono'));
             tr.appendChild(td(String(r.capacity)));
             var tdState = document.createElement('td');
-            tdState.appendChild(pill(r.draining ? 'draining' : 'active', r.draining ? 'warn' : 'ok'));
+            tdState.appendChild(pill(r.draining ? 'Draining' : 'Online', r.draining ? 'warn' : 'ok'));
             tr.appendChild(tdState);
             tr.appendChild(td(fmtTime(r.since)));
             rb.appendChild(tr);
@@ -764,7 +1268,7 @@ function renderDashboardPage(payload: {
 
         var bw = document.getElementById('booting-wrap');
         if (st.booting && st.booting.length) {
-          bw.textContent = 'Booting warm-pool workers: ' + st.booting.map(function (b) {
+          bw.textContent = 'Starting warm-pool workers: ' + st.booting.map(function (b) {
             return b.provider + ' (' + b.id.slice(0, 8) + ', started ' + fmtTime(b.started_at) + ')';
           }).join('; ');
         } else {
@@ -776,9 +1280,9 @@ function renderDashboardPage(payload: {
         if (!st.recent || !st.recent.length) {
           var trNo = document.createElement('tr');
           var tdNo = document.createElement('td');
-          tdNo.colSpan = 9;
+          tdNo.colSpan = 8;
           tdNo.className = 'empty';
-          tdNo.textContent = 'No tasks recorded yet.';
+          tdNo.textContent = 'No pull request reviews recorded yet.';
           trNo.appendChild(tdNo);
           tb.appendChild(trNo);
         } else {
@@ -792,7 +1296,6 @@ function renderDashboardPage(payload: {
             var kind = t.state === 'done' ? 'ok' : t.state === 'failed' ? 'err' : (t.state === 'pending' || t.state === 'assigned') ? 'warn' : '';
             tdSt.appendChild(pill(t.state, kind));
             tr.appendChild(tdSt);
-            tr.appendChild(td(t.provider || '—', 'mono'));
             tr.appendChild(td(String(t.attempts)));
             tr.appendChild(td(t.detail || '—', 'detail-cell'));
             tr.appendChild(td(fmtTime(t.updated_at)));
@@ -801,19 +1304,20 @@ function renderDashboardPage(payload: {
         }
       }
 
-      function renderSecrets() {
+      function renderSystem() {
         var ul = document.getElementById('secret-list');
         clearChildren(ul);
         (state.secrets || []).forEach(function (s) {
           var li = document.createElement('li');
           li.className = 'secret-item';
+          var pair = SECRET_LABELS[s.name] || [s.name, s.note];
           var left = document.createElement('div');
           var n = document.createElement('div');
           n.className = 'secret-name';
-          n.textContent = s.name;
+          n.textContent = pair[0];
           var note = document.createElement('div');
           note.className = 'secret-note';
-          note.textContent = s.note;
+          note.textContent = pair[1];
           left.appendChild(n);
           left.appendChild(note);
 
@@ -822,41 +1326,40 @@ function renderDashboardPage(payload: {
           var dot = document.createElement('span');
           dot.className = 'dot' + (s.configured ? ' dot-ok' : '');
           right.appendChild(dot);
-          right.appendChild(document.createTextNode(s.configured ? 'Configured' : 'Not set'));
+          right.appendChild(document.createTextNode(s.configured ? 'Ready' : 'Not configured'));
           li.appendChild(left);
           li.appendChild(right);
           ul.appendChild(li);
         });
 
         var meta = document.getElementById('readonly-meta');
-        if (meta) {
-          clearChildren(meta);
-          var ro = (state.config && state.config.readonly) || {};
-          [
-            ['OAuth Client ID (non-secret)', ro.oauthClientId || 'Not set'],
-            ['GitHub API', ro.githubApi || 'https://api.github.com'],
-          ].forEach(function (pair) {
-            var row = document.createElement('div');
-            row.className = 'meta-row';
-            var k = document.createElement('span');
-            k.textContent = pair[0];
-            var v = document.createElement('span');
-            v.className = 'meta-val';
-            v.textContent = pair[1];
-            row.appendChild(k);
-            row.appendChild(v);
-            meta.appendChild(row);
-          });
-        }
+        clearChildren(meta);
+        var ro = (state.config && state.config.readonly) || {};
+        [
+          ['Bot Account', ro.botSlug ? '@' + ro.botSlug : 'Not set'],
+          ['GitHub App ID', ro.appId || 'Not set'],
+          ['GitHub OAuth Client ID', ro.oauthClientId || 'Not configured'],
+          ['GitHub API', ro.githubApi || 'https://api.github.com']
+        ].forEach(function (pair) {
+          var row = document.createElement('div');
+          row.className = 'meta-row';
+          var k = document.createElement('span');
+          k.className = 'meta-key';
+          k.textContent = pair[0];
+          var v = document.createElement('span');
+          v.className = 'meta-val';
+          v.textContent = pair[1];
+          row.appendChild(k);
+          row.appendChild(v);
+          meta.appendChild(row);
+        });
       }
 
       function renderAiProviders() {
         var grid = document.getElementById('ai-providers-grid');
-        if (!grid) return;
         clearChildren(grid);
         var cfg = state.config || {};
         var eff = cfg.effective || {};
-        var ov = cfg.overrides || {};
         var items = state.aiSecrets || [];
 
         items.forEach(function (item) {
@@ -866,58 +1369,50 @@ function renderDashboardPage(payload: {
 
           var head = document.createElement('div');
           head.className = 'ai-head';
-          var title = document.createElement('div');
-          title.className = 'ai-title';
-          title.appendChild(document.createTextNode(item.label));
-          var prefix = document.createElement('code');
-          prefix.textContent = item.modelPrefix;
-          title.appendChild(prefix);
+          var left = document.createElement('div');
+          var name = document.createElement('div');
+          name.className = 'ai-name';
+          name.textContent = item.label;
+          var sub = document.createElement('div');
+          sub.className = 'ai-sub';
+          sub.textContent = PROVIDER_SUBTITLES[item.provider] || item.note;
+          left.appendChild(name);
+          left.appendChild(sub);
 
-          var statusText = 'Not set';
+          var statusText = 'Not configured';
           var statusKind = '';
+          var dotCls = 'dot';
           if (item.overrideUnreadable) {
-            statusText = 'Unreadable override';
+            statusText = 'Needs re-entry';
             statusKind = 'err';
-          } else if (item.source === 'override') {
-            statusText = 'Override (encrypted)';
+            dotCls = 'dot dot-err';
+          } else if (item.configured) {
+            statusText = 'Configured';
             statusKind = 'ok';
-          } else if (item.source === 'env') {
-            statusText = 'Env secret';
-            statusKind = 'cyan';
+            dotCls = 'dot dot-ok';
           }
-          head.appendChild(title);
-          head.appendChild(pill(statusText, statusKind));
+          var badge = document.createElement('span');
+          badge.className = 'pill' + (statusKind ? ' pill-' + statusKind : '');
+          var d = document.createElement('span');
+          d.className = dotCls;
+          badge.appendChild(d);
+          badge.appendChild(document.createTextNode(statusText));
+          head.appendChild(left);
+          head.appendChild(badge);
           card.appendChild(head);
-
-          var note = document.createElement('p');
-          note.className = 'ai-note';
-          note.textContent = item.note;
-          card.appendChild(note);
-
-          var keyField = document.createElement('div');
-          keyField.className = 'ai-field';
-          var keyHead = document.createElement('div');
-          keyHead.className = 'field-head';
-          var keyLabel = document.createElement('label');
-          keyLabel.setAttribute('for', 'ai-key-' + item.keyName);
-          keyLabel.textContent = item.keyName;
-          keyHead.appendChild(keyLabel);
-          if (item.hasOverride && item.envConfigured) {
-            keyHead.appendChild(pill('env fallback ready', ''));
-          }
-          keyField.appendChild(keyHead);
 
           var keyRow = document.createElement('div');
           keyRow.className = 'ai-input-row';
           var keyInput = document.createElement('input');
           keyInput.type = 'password';
-          keyInput.id = 'ai-key-' + item.keyName;
+          keyInput.className = 'mono-input';
+          keyInput.id = 'ai-key-' + item.provider;
           keyInput.setAttribute('data-ai-key', item.keyName);
+          keyInput.setAttribute('aria-label', item.label + ' API key');
           keyInput.autocomplete = 'new-password';
           keyInput.spellcheck = false;
-          keyInput.placeholder = item.configured
-            ? 'Configured (write-only) — enter new key to replace…'
-            : 'Enter API key…';
+          keyInput.placeholder = item.configured ? '•••••••• (enter new key to replace)' : 'Paste API key…';
+          keyInput.addEventListener('input', function () { setDirty(true); });
           keyRow.appendChild(keyInput);
 
           if (item.hasOverride) {
@@ -925,7 +1420,7 @@ function renderDashboardPage(payload: {
             clearBtn.type = 'button';
             clearBtn.className = 'btn btn-danger btn-sm';
             clearBtn.setAttribute('data-clear-key', item.keyName);
-            clearBtn.textContent = 'Clear';
+            clearBtn.textContent = 'Remove';
             clearBtn.addEventListener('click', async function () {
               clearBtn.disabled = true;
               try {
@@ -934,11 +1429,9 @@ function renderDashboardPage(payload: {
                 var data = await apiPost('/admin/api/ai-secrets', { keys: keysPatch });
                 if (data.config) state.config = data.config;
                 if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
+                delete expandedEndpoints[item.provider];
                 renderAiProviders();
-                showBanner(
-                  'Cleared stored override for ' + item.keyName + (item.envConfigured ? ' (falling back to Worker env secret).' : '.'),
-                  false,
-                );
+                showBanner('Removed saved API key for ' + item.label + '.', false);
               } catch (err) {
                 showBanner(err.message, true);
               } finally {
@@ -947,36 +1440,51 @@ function renderDashboardPage(payload: {
             });
             keyRow.appendChild(clearBtn);
           }
-          keyField.appendChild(keyRow);
+          card.appendChild(keyRow);
 
           if (item.overrideUnreadable) {
             var warn = document.createElement('div');
             warn.className = 'ai-warn';
-            warn.textContent = 'Stored encrypted key could not be decrypted (Worker root secret changed). Re-enter a key or click Clear.';
-            keyField.appendChild(warn);
+            warn.textContent = 'Previously saved key could not be unlocked after a server secret rotation. Enter a new key or click Remove.';
+            card.appendChild(warn);
           }
-          card.appendChild(keyField);
 
-          var urlField = document.createElement('div');
-          urlField.className = 'ai-field';
-          var urlHead = document.createElement('div');
-          urlHead.className = 'field-head';
-          var urlLabel = document.createElement('label');
-          urlLabel.setAttribute('for', 'ai-url-' + item.baseUrlKey);
-          urlLabel.textContent = item.baseUrlKey;
-          var urlIsOv = Object.prototype.hasOwnProperty.call(ov, item.baseUrlKey);
-          urlHead.appendChild(urlLabel);
-          urlHead.appendChild(pill(urlIsOv ? 'override' : 'env', urlIsOv ? 'ok' : ''));
-          urlField.appendChild(urlHead);
+          var curUrl = String(eff[item.baseUrlKey] || '').trim();
+          var showEndpoint = item.provider === 'compatible' || Boolean(curUrl) || Boolean(expandedEndpoints[item.provider]);
 
-          var urlInput = document.createElement('input');
-          urlInput.type = 'text';
-          urlInput.id = 'ai-url-' + item.baseUrlKey;
-          urlInput.setAttribute('data-ai-url', item.baseUrlKey);
-          urlInput.placeholder = item.baseUrlPlaceholder || 'https://...';
-          urlInput.value = eff[item.baseUrlKey] || '';
-          urlField.appendChild(urlInput);
-          card.appendChild(urlField);
+          var epWrap = document.createElement('div');
+          epWrap.className = 'ai-endpoint-wrap' + (showEndpoint ? '' : ' hidden');
+          var epLabel = document.createElement('label');
+          epLabel.setAttribute('for', 'ai-url-' + item.provider);
+          epLabel.textContent = item.provider === 'compatible' ? 'API endpoint URL' : 'Custom API endpoint (optional)';
+          var epInput = document.createElement('input');
+          epInput.type = 'text';
+          epInput.className = 'mono-input';
+          epInput.id = 'ai-url-' + item.provider;
+          epInput.setAttribute('data-ai-url', item.baseUrlKey);
+          epInput.placeholder = item.provider === 'compatible'
+            ? 'https://ai-gateway.vercel.sh/v1'
+            : (item.baseUrlPlaceholder || 'https://…').replace(/\s*\(optional\)$/i, '');
+          epInput.value = curUrl;
+          epInput.addEventListener('input', function () { setDirty(true); });
+          epWrap.appendChild(epLabel);
+          epWrap.appendChild(epInput);
+          card.appendChild(epWrap);
+
+          if (!showEndpoint) {
+            var toggleEp = document.createElement('button');
+            toggleEp.type = 'button';
+            toggleEp.className = 'btn-link';
+            toggleEp.style.alignSelf = 'flex-start';
+            toggleEp.textContent = '+ Custom endpoint';
+            toggleEp.addEventListener('click', function () {
+              expandedEndpoints[item.provider] = true;
+              epWrap.classList.remove('hidden');
+              toggleEp.classList.add('hidden');
+              epInput.focus();
+            });
+            card.appendChild(toggleEp);
+          }
 
           grid.appendChild(card);
         });
@@ -985,63 +1493,127 @@ function renderDashboardPage(payload: {
       function renderConfigForm() {
         var cfg = state.config || {};
         var eff = cfg.effective || {};
-        var ov = cfg.overrides || {};
-        document.getElementById('f-check').value = eff.CHECK || 'info';
-        document.getElementById('f-diagrams').value = eff.DIAGRAMS || 'off';
+        selectCheck(eff.CHECK || 'info');
         document.getElementById('f-authors').value = eff.REVIEW_AUTHORS || '';
+        document.getElementById('f-diagrams').checked = (eff.DIAGRAMS || 'off') === 'on';
         document.getElementById('f-branch').value = eff.DIAGRAM_BRANCH || 'pr-review-bot-assets';
         document.getElementById('f-admin-users').value = eff.ADMIN_USERS || '';
         document.getElementById('f-webhook').value = eff.NOTIFY_WEBHOOK || '';
-        document.getElementById('f-provider').value = prettyJson(eff.PROVIDER || '{"type":"worker"}');
-        lintProvider();
 
-        ['CHECK', 'REVIEW_AUTHORS', 'DIAGRAMS', 'DIAGRAM_BRANCH', 'ADMIN_USERS', 'PROVIDER', 'NOTIFY_WEBHOOK'].forEach(function (k) {
-          var badge = document.getElementById('src-' + k);
-          if (!badge) return;
-          var isOv = Object.prototype.hasOwnProperty.call(ov, k);
-          badge.textContent = isOv ? 'override' : 'env';
-          badge.className = 'pill' + (isOv ? ' pill-ok' : '');
+        var pf = parseProviderToForm(eff.PROVIDER || '{"type":"worker"}');
+        document.getElementById('f-provider-raw').value = pf.raw || (eff.PROVIDER || '{"type":"worker"}');
+        document.getElementById('w-provider').value = pf.mode === 'worker' ? pf.provider : 'anthropic';
+        document.getElementById('w-model').value = pf.mode === 'worker' ? pf.model : 'claude-sonnet-5-5';
+        document.getElementById('w-concurrency').value = String(pf.mode === 'worker' ? pf.maxConcurrency : 2);
+        document.getElementById('w-maxdiff').value = String(pf.mode === 'worker' ? pf.maxDiffKB : 300);
+        updateModelPlaceholder('w-provider', 'w-model');
+
+        document.getElementById('sh-offline').value = String(pf.mode === 'self-hosted' ? pf.offlineAfter : 60);
+
+        document.getElementById('gh-repo').value = pf.mode === 'github-actions' ? pf.repo : '';
+        document.getElementById('gh-workflow').value = pf.mode === 'github-actions' ? pf.workflow : 'review.yml';
+        document.getElementById('gh-ref').value = pf.mode === 'github-actions' ? pf.ref : 'main';
+        document.getElementById('gh-concurrency').value = String(pf.mode === 'github-actions' ? pf.maxConcurrency : 2);
+        document.getElementById('gh-pool').checked = pf.mode === 'github-actions' ? pf.poolEnabled : true;
+        document.getElementById('gh-pool-idle').value = String(pf.mode === 'github-actions' ? pf.poolIdle : 300);
+        document.getElementById('gh-pool-min').value = String(pf.mode === 'github-actions' ? pf.poolMinIdle : 1);
+
+        document.getElementById('c-after').value = String(pf.mode === 'cascade' ? pf.after : 180);
+        document.getElementById('c-use-sh').checked = pf.mode === 'cascade' ? pf.useSh : true;
+        document.getElementById('c-sh-offline').value = String(pf.mode === 'cascade' ? pf.shOffline : 60);
+        document.getElementById('c-use-gh').checked = pf.mode === 'cascade' ? pf.useGh : false;
+        document.getElementById('c-gh-repo').value = pf.mode === 'cascade' ? pf.ghRepo : '';
+        document.getElementById('c-gh-concurrency').value = String(pf.mode === 'cascade' ? pf.ghConcurrency : 2);
+        document.getElementById('c-gh-pool').checked = pf.mode === 'cascade' ? pf.ghPool : true;
+        document.getElementById('c-use-w').checked = pf.mode === 'cascade' ? pf.useW : true;
+        document.getElementById('c-w-provider').value = pf.mode === 'cascade' ? pf.wProvider : 'anthropic';
+        document.getElementById('c-w-model').value = pf.mode === 'cascade' ? pf.wModel : 'claude-sonnet-5-5';
+        updateModelPlaceholder('c-w-provider', 'c-w-model');
+        selectMode(pf.mode);
+        syncConditionalPanels();
+        providerDirty = false;
+        setDirty(false);
+      }
+
+      // Tab navigation
+      document.querySelectorAll('.tab').forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          var target = tab.getAttribute('data-tab');
+          document.querySelectorAll('.tab').forEach(function (t) {
+            var isAct = t.getAttribute('data-tab') === target;
+            t.classList.toggle('active', isAct);
+            t.setAttribute('aria-selected', isAct ? 'true' : 'false');
+          });
+          document.querySelectorAll('.tab-panel').forEach(function (p) {
+            p.classList.toggle('active', p.id === 'panel-' + target);
+          });
         });
-      }
-
-      function lintProvider() {
-        var el = document.getElementById('f-provider');
-        var hint = document.getElementById('provider-lint');
-        try {
-          var obj = JSON.parse(el.value);
-          if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !obj.type) {
-            hint.textContent = 'JSON must be an object with a "type" field.';
-            hint.style.color = 'var(--danger)';
-            return false;
-          }
-          hint.textContent = 'Valid JSON (' + obj.type + '). Full schema is validated on save.';
-          hint.style.color = 'var(--muted)';
-          return true;
-        } catch (err) {
-          hint.textContent = 'JSON syntax error: ' + err.message;
-          hint.style.color = 'var(--danger)';
-          return false;
-        }
-      }
-
-      document.getElementById('f-provider').addEventListener('input', lintProvider);
-      document.getElementById('btn-format-json').addEventListener('click', function () {
-        var el = document.getElementById('f-provider');
-        try {
-          el.value = JSON.stringify(JSON.parse(el.value), null, 2);
-          lintProvider();
-        } catch (err) {
-          showBanner('Cannot format invalid JSON: ' + err.message, true);
-        }
       });
 
-      document.querySelectorAll('[data-preset]').forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          var preset = PRESETS[btn.getAttribute('data-preset')];
-          if (!preset) return;
-          document.getElementById('f-provider').value = JSON.stringify(preset, null, 2);
-          lintProvider();
+      // Review strictness cards
+      document.querySelectorAll('#check-choices .choice-card').forEach(function (card) {
+        card.addEventListener('click', function () {
+          selectCheck(card.getAttribute('data-check'));
+          setDirty(true);
         });
+      });
+
+      // Execution mode cards
+      document.querySelectorAll('#mode-choices .choice-card').forEach(function (card) {
+        card.addEventListener('click', function () {
+          var m = card.getAttribute('data-mode');
+          if (m === 'cascade' && !document.getElementById('c-use-sh').checked && !document.getElementById('c-use-gh').checked && !document.getElementById('c-use-w').checked) {
+            document.getElementById('c-use-sh').checked = true;
+            document.getElementById('c-use-w').checked = true;
+          }
+          selectMode(m);
+          syncConditionalPanels();
+          providerDirty = true;
+          setDirty(true);
+        });
+      });
+
+      document.getElementById('btn-toggle-custom').addEventListener('click', function () {
+        if (selectedMode === 'custom') {
+          var pf = parseProviderToForm(document.getElementById('f-provider-raw').value);
+          selectMode(pf.mode === 'custom' ? 'worker' : pf.mode);
+        } else {
+          try {
+            var built = buildProviderFromForm();
+            document.getElementById('f-provider-raw').value = JSON.stringify(JSON.parse(built), null, 2);
+          } catch (_) {
+            document.getElementById('f-provider-raw').value = (state.config && state.config.effective && state.config.effective.PROVIDER) || '{"type":"worker"}';
+          }
+          selectMode('custom');
+        }
+        syncConditionalPanels();
+        providerDirty = true;
+        setDirty(true);
+      });
+
+      document.getElementById('w-provider').addEventListener('change', function () {
+        updateModelPlaceholder('w-provider', 'w-model');
+        providerDirty = true;
+        setDirty(true);
+      });
+      document.getElementById('c-w-provider').addEventListener('change', function () {
+        updateModelPlaceholder('c-w-provider', 'c-w-model');
+        providerDirty = true;
+        setDirty(true);
+      });
+
+      ['w-model', 'w-concurrency', 'w-maxdiff', 'sh-offline', 'gh-repo', 'gh-workflow', 'gh-ref', 'gh-concurrency', 'gh-pool', 'gh-pool-idle', 'gh-pool-min', 'c-after', 'c-use-sh', 'c-sh-offline', 'c-use-gh', 'c-gh-repo', 'c-gh-concurrency', 'c-gh-pool', 'c-use-w', 'c-w-model', 'f-provider-raw'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('input', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
+        el.addEventListener('change', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
+      });
+
+      ['f-authors', 'f-diagrams', 'f-branch', 'f-admin-users', 'f-webhook'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('input', function () { syncConditionalPanels(); setDirty(true); });
+        el.addEventListener('change', function () { syncConditionalPanels(); setDirty(true); });
       });
 
       async function apiPost(path, body) {
@@ -1061,50 +1633,34 @@ function renderDashboardPage(payload: {
 
       document.getElementById('settings-form').addEventListener('submit', async function (ev) {
         ev.preventDefault();
-        var eff = state.config.effective || {};
+        var eff = (state.config && state.config.effective) || {};
         var patch = {};
-        var vCheck = document.getElementById('f-check').value;
         var vAuthors = document.getElementById('f-authors').value;
-        var vDiagrams = document.getElementById('f-diagrams').value;
+        var vDiagrams = document.getElementById('f-diagrams').checked ? 'on' : 'off';
         var vBranch = document.getElementById('f-branch').value;
         var vAdminUsers = document.getElementById('f-admin-users').value;
         var vWebhook = document.getElementById('f-webhook').value;
-        var vProvider = document.getElementById('f-provider').value;
 
-        if (vCheck !== eff.CHECK) patch.CHECK = vCheck;
+        if (selectedCheck !== (eff.CHECK || 'info')) patch.CHECK = selectedCheck;
         if (vAuthors.trim() !== String(eff.REVIEW_AUTHORS || '').trim()) patch.REVIEW_AUTHORS = vAuthors;
-        if (vDiagrams !== eff.DIAGRAMS) patch.DIAGRAMS = vDiagrams;
+        if (vDiagrams !== (eff.DIAGRAMS || 'off')) patch.DIAGRAMS = vDiagrams;
         if (vBranch.trim() !== String(eff.DIAGRAM_BRANCH || '').trim()) patch.DIAGRAM_BRANCH = vBranch;
         if (vAdminUsers.trim() !== String(eff.ADMIN_USERS || '').trim()) patch.ADMIN_USERS = vAdminUsers;
         if (vWebhook.trim() !== String(eff.NOTIFY_WEBHOOK || '').trim()) patch.NOTIFY_WEBHOOK = vWebhook;
-        if (normProvider(vProvider) !== normProvider(eff.PROVIDER)) {
-          if (!lintProvider()) {
-            showBanner('Please fix the PROVIDER JSON syntax before saving.', true);
+
+        if (providerDirty) {
+          var builtProvider;
+          try {
+            builtProvider = buildProviderFromForm();
+          } catch (err) {
+            showBanner(err.message, true);
             return;
           }
-          patch.PROVIDER = vProvider;
+          if (normProvider(builtProvider) !== normProvider(eff.PROVIDER)) {
+            patch.PROVIDER = builtProvider;
+          }
         }
-        if (Object.keys(patch).length === 0) {
-          showBanner('No changes to save.', false);
-          return;
-        }
-        var btn = document.getElementById('btn-save');
-        btn.disabled = true;
-        try {
-          var data = await apiPost('/admin/api/settings', patch);
-          if (data.config) state.config = data.config;
-          renderConfigForm();
-          showBanner('Settings saved and applied live.', false);
-        } catch (err) {
-          showBanner(err.message, true);
-        } finally {
-          btn.disabled = false;
-        }
-      });
 
-      document.getElementById('ai-providers-form').addEventListener('submit', async function (ev) {
-        ev.preventDefault();
-        var eff = (state.config && state.config.effective) || {};
         var keys = {};
         var baseUrls = {};
         document.querySelectorAll('[data-ai-key]').forEach(function (el) {
@@ -1117,19 +1673,33 @@ function renderDashboardPage(payload: {
           var val = String(el.value || '').trim();
           if (k && val !== String(eff[k] || '').trim()) baseUrls[k] = val;
         });
-        if (Object.keys(keys).length === 0 && Object.keys(baseUrls).length === 0) {
-          showBanner('No AI provider changes to save.', false);
+
+        var hasAiChanges = Object.keys(keys).length > 0 || Object.keys(baseUrls).length > 0;
+        var hasSettingsChanges = Object.keys(patch).length > 0;
+        if (!hasAiChanges && !hasSettingsChanges) {
+          showBanner('No changes to save.', false);
           return;
         }
-        var btn = document.getElementById('btn-save-ai');
+
+        var btn = document.getElementById('btn-save');
         btn.disabled = true;
+        var aiSaved = false;
         try {
-          var data = await apiPost('/admin/api/ai-secrets', { keys: keys, baseUrls: baseUrls });
-          if (data.config) state.config = data.config;
-          if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
+          if (hasAiChanges) {
+            var aiData = await apiPost('/admin/api/ai-secrets', { keys: keys, baseUrls: baseUrls });
+            if (aiData.config) state.config = aiData.config;
+            if (aiData.aiSecrets) state.aiSecrets = aiData.aiSecrets;
+            aiSaved = true;
+          }
+          if (hasSettingsChanges) {
+            var cfgData = await apiPost('/admin/api/settings', patch);
+            if (cfgData.config) state.config = cfgData.config;
+          }
+          renderConfigForm();
           renderAiProviders();
-          showBanner('AI provider settings saved and applied live.', false);
+          showBanner('Settings saved and applied.', false);
         } catch (err) {
+          if (aiSaved) renderAiProviders();
           showBanner(err.message, true);
         } finally {
           btn.disabled = false;
@@ -1137,16 +1707,17 @@ function renderDashboardPage(payload: {
       });
 
       document.getElementById('btn-reset').addEventListener('click', async function () {
-        if (!window.confirm('Reset all runtime overrides and encrypted AI provider key overrides back to wrangler.jsonc env defaults?')) return;
+        if (!window.confirm('Reset all settings and saved AI API keys back to server defaults?')) return;
         var btn = document.getElementById('btn-reset');
         btn.disabled = true;
         try {
           var data = await apiPost('/admin/api/reset', {});
           if (data.config) state.config = data.config;
           if (data.aiSecrets) state.aiSecrets = data.aiSecrets;
+          expandedEndpoints = {};
           renderConfigForm();
           renderAiProviders();
-          showBanner('All runtime and AI provider overrides cleared. Using wrangler.jsonc env defaults.', false);
+          showBanner('All settings reset to defaults.', false);
         } catch (err) {
           showBanner(err.message, true);
         } finally {
@@ -1164,10 +1735,10 @@ function renderDashboardPage(payload: {
           if (!res.ok) throw new Error(data.error || 'Refresh failed');
           state = data;
           renderStatus();
-          renderSecrets();
+          renderSystem();
           renderConfigForm();
           renderAiProviders();
-          showBanner('Dashboard refreshed.', false);
+          showBanner('Refreshed.', false);
         } catch (err) {
           showBanner(err.message, true);
         } finally {
@@ -1182,7 +1753,7 @@ function renderDashboardPage(payload: {
           var data = await apiPost('/admin/api/reconcile', {});
           if (data.status) state.status = data.status;
           renderStatus();
-          showBanner('Reconciliation complete — ' + (data.created || 0) + ' task(s) queued.', false);
+          showBanner('Scan complete — ' + (data.created || 0) + ' review(s) queued.', false);
         } catch (err) {
           showBanner(err.message, true);
         } finally {
@@ -1191,7 +1762,7 @@ function renderDashboardPage(payload: {
       });
 
       renderStatus();
-      renderSecrets();
+      renderSystem();
       renderConfigForm();
       renderAiProviders();
     })();

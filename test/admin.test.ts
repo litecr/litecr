@@ -436,7 +436,8 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   // Unauthenticated GET /admin shows login page; API returns 401
   const loginPage = await handleAdmin(new Request('https://bot.example.com/admin'), env, fakeHub);
   assert.equal(loginPage.status, 200);
-  assert.match(await loginPage.text(), /LiteCR Admin/);
+  const loginHtml = await loginPage.text();
+  assert.match(loginHtml, /LiteCR — Sign In/);
   assert.equal(loginPage.headers.get('cache-control'), 'no-store');
   assert.equal(loginPage.headers.get('x-frame-options'), 'DENY');
 
@@ -484,8 +485,16 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   }), env, fakeHub);
   assert.equal(dashRes.status, 200);
   const dashHtml = await dashRes.text();
-  assert.ok(dashHtml.includes('Runtime Settings'));
+  assert.ok(dashHtml.includes('Review Behavior'));
+  assert.ok(dashHtml.includes('Execution &amp; AI Model'));
   assert.ok(!dashHtml.includes('sk-ant-do-not-leak'));
+  // Ensure raw env-var names are not shown as user-facing form labels
+  const htmlBeforeScript = dashHtml.split('<script')[0] ?? dashHtml;
+  assert.ok(!htmlBeforeScript.includes('REVIEW_AUTHORS'));
+  assert.ok(!htmlBeforeScript.includes('NOTIFY_WEBHOOK'));
+  assert.ok(!htmlBeforeScript.includes('ADMIN_USERS'));
+  assert.ok(!htmlBeforeScript.includes('ANTHROPIC_API_KEY'));
+  assert.ok(!htmlBeforeScript.includes('PROVIDER (JSON)'));
   assert.ok(!dashHtml.includes('admin-secret-999'));
   assert.ok(!dashHtml.includes('<script>alert(1)</script>'), 'script tag in task detail must be escaped');
 
@@ -1009,7 +1018,7 @@ test('POST /admin/api/ai-secrets encrypts write-only keys, updates Base URLs, cl
   const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
   assert.equal(dashRes.status, 200);
   const dashHtml = await dashRes.text();
-  assert.ok(dashHtml.includes('AI Providers (Vercel AI SDK)'));
+  assert.ok(dashHtml.includes('AI API Keys'));
   assert.ok(dashHtml.includes('Iv23-readonly-client-id'));
   assert.ok(!dashHtml.includes('sk-ant-secret-never-echo'));
   assert.ok(!dashHtml.includes('sk-gateway-secret-never-echo'));
