@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   adminAuthSource,
+  adminGitHubUsers,
   adminSecret,
+  createOAuthSessionCookieValue,
   createSessionCookieValue,
   deriveCsrfToken,
   handleAdmin,
   isAdminEnabled,
+  isGitHubOAuthEnabled,
   secretStatus,
+  verifyOAuthSessionCookieValue,
   verifySessionCookieValue,
   type AdminHubState,
 } from '../worker/src/admin.ts';
@@ -305,7 +309,7 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   }), env, fakeHub);
   assert.equal(badLogin.status, 401);
 
-  // Valid login sets HttpOnly Secure SameSite=Strict cookie
+  // Valid login sets HttpOnly Secure SameSite=Lax cookie
   const goodLogin = await handleAdmin(new Request('https://bot.example.com/admin/login', {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://bot.example.com' },
@@ -316,7 +320,7 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   const setCookie = goodLogin.headers.get('set-cookie') || '';
   assert.match(setCookie, /HttpOnly/);
   assert.match(setCookie, /Secure/);
-  assert.match(setCookie, /SameSite=Strict/);
+  assert.match(setCookie, /SameSite=Lax/);
   assert.match(setCookie, /Path=\/admin/);
   const cookiePair = setCookie.split(';')[0]!;
   const cookieVal = cookiePair.slice('litecr_admin_session='.length);
@@ -408,4 +412,248 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   }), env, fakeHub);
   assert.equal(okLogout.status, 303);
   assert.match(okLogout.headers.get('set-cookie') || '', /Max-Age=0/);
+});
+
+test('GitHub OAuth gating is strictly fail-closed on ADMIN_USERS and supports OAuth-only admin mode', () => {
+  assert.deepEqual(adminGitHubUsers({ ADMIN_USERS: 'Alice, bob, alice, *, bad/user, dependabot[bot], -bad' }), ['alice', 'bob']);
+  assert.equal(isGitHubOAuthEnabled({
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.abc',
+    GITHUB_OAUTH_CLIENT_SECRET: 'sec-1',
+  }), false, 'missing ADMIN_USERS must fail closed');
+  assert.equal(isGitHubOAuthEnabled({
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.abc',
+    GITHUB_OAUTH_CLIENT_SECRET: 'sec-1',
+    ADMIN_USERS: '*',
+  }), false, 'wildcard ADMIN_USERS must not enable OAuth');
+
+  const oauthOnly: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.abc',
+    GITHUB_OAUTH_CLIENT_SECRET: 'sec-1',
+    ADMIN_USERS: 'StKevinTan',
+  };
+  assert.equal(isGitHubOAuthEnabled(oauthOnly), true);
+  assert.equal(isAdminEnabled(oauthOnly), true);
+  assert.equal(isAdminEnabled({ ...oauthOnly, ADMIN_ENABLED: 'off' }), false);
+});
+
+test('OAuth session cookie verifies user allowlist, expiry, secret rotation, and domain separation', async () => {
+  const now = 1_700_000_000;
+  const created = await createOAuthSessionCookieValue('oauth-secret-1', 'StKevinTan', now);
+  assert.equal(created.login, 'stkevintan');
+
+  const ok = await verifyOAuthSessionCookieValue(created.value, 'oauth-secret-1', ['stkevintan'], now + 60);
+  assert.ok(ok);
+  assert.equal(ok.login, 'stkevintan');
+
+  assert.equal(
+    await verifyOAuthSessionCookieValue(created.value, 'oauth-secret-1', ['other-user'], now + 60),
+    null,
+    'removing user from ADMIN_USERS immediately revokes session',
+  );
+  assert.equal(
+    await verifyOAuthSessionCookieValue(created.value, 'oauth-secret-2', ['stkevintan'], now + 60),
+    null,
+    'rotating client secret invalidates session',
+  );
+  assert.equal(
+    await verifyOAuthSessionCookieValue(created.value, 'oauth-secret-1', ['stkevintan'], created.exp + 1),
+    null,
+    'expired OAuth session rejected',
+  );
+  // Domain separation: v1 token cookie cannot verify as OAuth cookie and vice versa
+  const v1 = await createSessionCookieValue('oauth-secret-1', now);
+  assert.equal(await verifyOAuthSessionCookieValue(v1.value, 'oauth-secret-1', ['stkevintan'], now + 1), null);
+  assert.equal(await verifySessionCookieValue(created.value, 'oauth-secret-1', now + 1), null);
+});
+
+test('handleAdmin GitHub OAuth flow: redirect, state CSRF, allowlist, session, API, revocation, and logout', async () => {
+  const env: WorkerEnvVars = {
+    BOT_SLUG: 'sayu-bot',
+    GITHUB_APP_ID: '12345',
+    GITHUB_API: 'https://api.github.test',
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.testclient',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-client-secret-do-not-leak',
+    ADMIN_USERS: 'StKevinTan',
+    CHECK: 'info',
+  };
+  const fakeHub = createFakeHub(env);
+
+  // OAuth-only mode: login page shows GitHub button and omits token form; POST /admin/login rejected
+  const loginRes = await handleAdmin(new Request('https://bot.example.com/admin'), env, fakeHub);
+  assert.equal(loginRes.status, 200);
+  const loginHtml = await loginRes.text();
+  assert.match(loginHtml, /Sign in with GitHub/);
+  assert.ok(!loginHtml.includes('action="/admin/login"'));
+  assert.ok(!loginHtml.includes('gh-client-secret-do-not-leak'));
+
+  const tokenBlocked = await handleAdmin(new Request('https://bot.example.com/admin/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://bot.example.com' },
+    body: new URLSearchParams({ token: 'anything' }),
+  }), env, fakeHub);
+  assert.equal(tokenBlocked.status, 403);
+
+  // Non-document and cross-site requests to /admin/oauth/login blocked
+  const imgDest = await handleAdmin(new Request('https://bot.example.com/admin/oauth/login', {
+    headers: { 'sec-fetch-dest': 'image' },
+  }), env, fakeHub);
+  assert.equal(imgDest.status, 403);
+  const crossSiteStart = await handleAdmin(new Request('https://bot.example.com/admin/oauth/login', {
+    headers: { 'sec-fetch-dest': 'document', 'sec-fetch-site': 'cross-site' },
+  }), env, fakeHub);
+  assert.equal(crossSiteStart.status, 403);
+
+  // GET /admin/oauth/login sets state cookie and redirects to GitHub authorize URL
+  const startRes = await handleAdmin(new Request('https://bot.example.com/admin/oauth/login', {
+    headers: { 'sec-fetch-dest': 'document' },
+  }), env, fakeHub);
+  assert.equal(startRes.status, 302);
+  const authLoc = new URL(startRes.headers.get('location') || '');
+  assert.equal(authLoc.origin, 'https://github.com');
+  assert.equal(authLoc.pathname, '/login/oauth/authorize');
+  assert.equal(authLoc.searchParams.get('client_id'), 'Iv1.testclient');
+  assert.equal(authLoc.searchParams.get('redirect_uri'), 'https://bot.example.com/admin/oauth/callback');
+  assert.equal(authLoc.searchParams.get('scope'), null);
+  const state = authLoc.searchParams.get('state') || '';
+  assert.match(state, /^[0-9a-f]{32}$/);
+  const stateCookie = startRes.headers.get('set-cookie') || '';
+  assert.ok(stateCookie.includes(`litecr_admin_oauth_state=${state}`));
+  assert.match(stateCookie, /HttpOnly/);
+  assert.match(stateCookie, /Secure/);
+  assert.match(stateCookie, /SameSite=Lax/);
+  assert.match(stateCookie, /Path=\/admin\/oauth/);
+
+  // State mismatch rejected without clearing cookie
+  const badState = await handleAdmin(
+    new Request(`https://bot.example.com/admin/oauth/callback?code=abc&state=wrong`, {
+      headers: { cookie: `litecr_admin_oauth_state=${state}` },
+    }),
+    env,
+    fakeHub,
+  );
+  assert.equal(badState.status, 400);
+  assert.equal(badState.headers.get('set-cookie'), null);
+
+  // User cancelled on GitHub
+  const cancelled = await handleAdmin(
+    new Request(`https://bot.example.com/admin/oauth/callback?error=access_denied&state=${state}`, {
+      headers: { cookie: `litecr_admin_oauth_state=${state}` },
+    }),
+    env,
+    fakeHub,
+  );
+  assert.equal(cancelled.status, 400);
+  assert.match(await cancelled.text(), /cancelled/i);
+  assert.match(cancelled.headers.get('set-cookie') || '', /Max-Age=0/);
+
+  // Unauthorized GitHub user rejected with 403 and no session cookie
+  const unauthFetch: typeof fetch = async (input) => {
+    const u = String(input);
+    if (u.endsWith('/login/oauth/access_token')) {
+      return Response.json({ access_token: 'ghu_secret_token_never_leak' });
+    }
+    if (u === 'https://api.github.test/user') {
+      return Response.json({ login: 'random-stranger' });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+  const forbidden = await handleAdmin(
+    new Request(`https://bot.example.com/admin/oauth/callback?code=gh_code_1&state=${state}`, {
+      headers: { cookie: `litecr_admin_oauth_state=${state}` },
+    }),
+    env,
+    fakeHub,
+    unauthFetch,
+  );
+  assert.equal(forbidden.status, 403);
+  const forbiddenBody = await forbidden.text();
+  assert.match(forbiddenBody, /@random-stranger/);
+  assert.ok(!forbiddenBody.includes('ghu_secret_token_never_leak'));
+  assert.ok(!forbiddenBody.includes('gh-client-secret-do-not-leak'));
+  const forbiddenCookies = forbidden.headers.getSetCookie();
+  assert.ok(forbiddenCookies.some(c => c.includes('litecr_admin_oauth_state=') && c.includes('Max-Age=0')));
+  assert.ok(!forbiddenCookies.some(c => c.includes('litecr_admin_session=')));
+
+  // Authorized user completes OAuth callback and receives signed session cookie
+  let tokenReqBody = '';
+  const okFetch: typeof fetch = async (input, init) => {
+    const u = String(input);
+    if (u === 'https://github.com/login/oauth/access_token') {
+      tokenReqBody = String(init?.body || '');
+      return Response.json({ access_token: 'ghu_ok_token_discarded' });
+    }
+    if (u === 'https://api.github.test/user') {
+      const auth = new Headers(init?.headers).get('authorization');
+      assert.equal(auth, 'Bearer ghu_ok_token_discarded');
+      return Response.json({ login: 'StKevinTan' });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+  const cbRes = await handleAdmin(
+    new Request(`https://bot.example.com/admin/oauth/callback?code=gh_code_ok&state=${state}`, {
+      headers: { cookie: `litecr_admin_oauth_state=${state}` },
+    }),
+    env,
+    fakeHub,
+    okFetch,
+  );
+  assert.equal(cbRes.status, 303);
+  assert.equal(cbRes.headers.get('location'), '/admin');
+  const parsedTokenBody = JSON.parse(tokenReqBody) as Record<string, string>;
+  assert.equal(parsedTokenBody.client_id, 'Iv1.testclient');
+  assert.equal(parsedTokenBody.code, 'gh_code_ok');
+  assert.equal(parsedTokenBody.redirect_uri, 'https://bot.example.com/admin/oauth/callback');
+
+  const cookies = cbRes.headers.getSetCookie();
+  assert.ok(cookies.some(c => c.startsWith('litecr_admin_oauth_state=') && c.includes('Max-Age=0')));
+  const sessHeader = cookies.find(c => c.startsWith('litecr_admin_session=')) || '';
+  assert.ok(sessHeader, 'sets litecr_admin_session cookie');
+  assert.match(sessHeader, /HttpOnly/);
+  assert.match(sessHeader, /Secure/);
+  assert.match(sessHeader, /SameSite=Lax/);
+  assert.ok(!sessHeader.includes('ghu_ok_token_discarded'), 'GitHub access token must never be stored in cookie');
+
+  const cookiePair = sessHeader.split(';')[0]!;
+  const cookieVal = cookiePair.slice('litecr_admin_session='.length);
+  const verified = await verifyOAuthSessionCookieValue(cookieVal, env.GITHUB_OAUTH_CLIENT_SECRET!, ['stkevintan']);
+  assert.ok(verified);
+  const csrf = await deriveCsrfToken(env.GITHUB_OAUTH_CLIENT_SECRET!, verified.nonce);
+
+  // Dashboard renders with @stkevintan pill and allows settings update
+  const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', {
+    headers: { cookie: cookiePair },
+  }), env, fakeHub);
+  assert.equal(dashRes.status, 200);
+  const dashHtml = await dashRes.text();
+  assert.ok(dashHtml.includes('@stkevintan'));
+  assert.ok(!dashHtml.includes('gh-client-secret-do-not-leak'));
+
+  const saveRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      origin: 'https://bot.example.com',
+      cookie: cookiePair,
+      'x-csrf-token': csrf,
+    },
+    body: JSON.stringify({ CHECK: 'strict' }),
+  }), env, fakeHub);
+  assert.equal(saveRes.status, 200);
+
+  // Removing user from ADMIN_USERS immediately revokes active OAuth session
+  const revokedRes = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: cookiePair } }),
+    { ...env, ADMIN_USERS: 'someone-else' },
+    fakeHub,
+  );
+  assert.equal(revokedRes.status, 401);
+
+  // Logout works with OAuth session CSRF
+  const logoutRes = await handleAdmin(new Request('https://bot.example.com/admin/logout', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://bot.example.com', cookie: cookiePair },
+    body: new URLSearchParams({ csrf }),
+  }), env, fakeHub);
+  assert.equal(logoutRes.status, 303);
+  assert.match(logoutRes.headers.get('set-cookie') || '', /Max-Age=0/);
 });

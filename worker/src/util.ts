@@ -15,7 +15,10 @@ export interface WorkerEnvVars {
   GITHUB_WEBHOOK_SECRET?: string;
   RUNNER_TOKEN?: string;
   ADMIN_TOKEN?: string;
+  ADMIN_USERS?: string;
   ADMIN_ENABLED?: string;
+  GITHUB_OAUTH_CLIENT_ID?: string;
+  GITHUB_OAUTH_CLIENT_SECRET?: string;
   SETUP_ENABLED?: string;
   NOTIFY_WEBHOOK?: string;
   ANTHROPIC_API_KEY?: string;

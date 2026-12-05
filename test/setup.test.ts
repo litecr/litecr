@@ -30,6 +30,7 @@ test('buildAppManifest includes minimal permissions, events, and optional action
   assert.equal(m.hook_attributes.url, 'https://bot.example.com/webhook');
   assert.equal(m.hook_attributes.active, true);
   assert.equal(m.redirect_url, 'https://bot.example.com/setup/callback');
+  assert.deepEqual(m.callback_urls, ['https://bot.example.com/admin/oauth/callback']);
   assert.equal(m.public, false);
   assert.deepEqual(m.default_permissions, {
     pull_requests: 'write',
@@ -165,6 +166,9 @@ test('GET /setup/callback verifies state & code, converts manifest, escapes outp
       html_url: 'https://github.com/apps/my-litecr-bot',
       webhook_secret: 'whsec_<test>&123',
       pem: '-----BEGIN RSA PRIVATE KEY-----\nMIIE<fake>\n-----END RSA PRIVATE KEY-----\n',
+      client_id: 'Iv1.testclient99',
+      client_secret: 'csec_<oauth>&456',
+      owner: { login: 'StKevinTan', type: 'User' },
     }), { status: 201, headers: { 'content-type': 'application/json' } });
   };
 
@@ -187,6 +191,10 @@ test('GET /setup/callback verifies state & code, converts manifest, escapes outp
   assert.ok(html.includes('whsec_&lt;test&gt;&amp;123'));
   assert.ok(html.includes('MIIE&lt;fake&gt;'));
   assert.ok(!html.includes('whsec_<test>'));
+  assert.ok(html.includes('Iv1.testclient99'));
+  assert.ok(html.includes('stkevintan'));
+  assert.ok(html.includes('csec_&lt;oauth&gt;&amp;456'));
+  assert.ok(!html.includes('csec_<oauth>'));
 });
 
 test('GET /setup/callback handles upstream GitHub errors cleanly', async () => {
