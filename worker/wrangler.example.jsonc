@@ -20,6 +20,8 @@
   "vars": {
     "BOT_SLUG": "my-review-bot",
     "GITHUB_APP_ID": "",
+    "GITHUB_OAUTH_CLIENT_ID": "", // optional: GitHub App Client ID for /admin GitHub sign-in
+    "ADMIN_USERS": "", // optional: comma-separated GitHub logins allowed into /admin (fail-closed; blank disables OAuth)
     "REVIEW_AUTHORS": "",
     "CHECK": "info",
     "DIAGRAMS": "off",
