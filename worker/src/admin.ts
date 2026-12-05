@@ -39,6 +39,7 @@ export interface AdminConfigSnapshot {
   readonly: {
     botSlug: string;
     appId: string;
+    appOwner?: string;
     githubApi: string;
     oauthClientId?: string;
   };
@@ -481,6 +482,22 @@ const ADMIN_CSS = `
   .other-keys-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface2); min-width: 260px; }
   .other-key-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
   .other-key-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--fg); font-weight: 500; }
+  .chip-box { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 9px; min-height: 30px; align-items: center; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    font-size: 12.5px; font-weight: 500; border: 1px solid var(--border); background: var(--surface2); color: var(--fg);
+  }
+  .chip-default { border-color: rgba(16,185,129,0.35); background: var(--badge-ok); color: var(--ok); }
+  .chip-warn { border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.12); color: var(--warn); }
+  .chip-err { border-color: rgba(239,68,68,0.35); background: var(--badge-err); color: var(--err); }
+  .chip-tag { font-size: 11px; font-weight: 400; opacity: 0.82; }
+  .chip-rm {
+    appearance: none; border: none; background: transparent; color: inherit; opacity: 0.7;
+    cursor: pointer; font-size: 15px; line-height: 1; padding: 0 2px; border-radius: 4px;
+  }
+  .chip-rm:hover { opacity: 1; background: rgba(127,127,127,0.18); }
+  .owner-add-row { display: flex; gap: 8px; align-items: center; }
+  .owner-add-row input { flex: 1; min-width: 0; }
   .save-bar {
     display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
     padding: 13px 18px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border);
@@ -880,9 +897,23 @@ function renderDashboardPage(payload: {
           <div class="card-head">
             <div>
               <h2>Access &amp; Notifications</h2>
-              <p class="sub">Control who can sign in to this dashboard and where failure alerts are delivered.</p>
+              <p class="sub">Control which GitHub accounts can use this bot, who can sign in, and where failure alerts go.</p>
             </div>
           </div>
+
+          <div class="field">
+            <div class="field-head">
+              <label for="f-owner-add">Allowed GitHub owners &amp; organizations</label>
+              <span class="pill" id="owners-mode-pill">App owner only</span>
+            </div>
+            <div class="chip-box" id="owners-chips"></div>
+            <div class="owner-add-row">
+              <input id="f-owner-add" type="text" placeholder="Add GitHub user or org (e.g. my-org), or * for all">
+              <button class="btn btn-sec btn-sm" type="button" id="btn-owner-add">Add</button>
+            </div>
+            <div class="hint" id="owners-hint"></div>
+          </div>
+
           <div class="row-2">
             <div class="field">
               <div class="field-head"><label for="f-admin-users">Dashboard admins</label></div>
@@ -998,6 +1029,10 @@ function renderDashboardPage(payload: {
       var draftAiUrls = {};
       var renderedAiSignature = '';
       var lastCustomProviders = [];
+      var OWNER_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+      var allowedOwnersWildcard = false;
+      var allowedOwnersList = [];
+      var allowedOwnersInvalidRaw = '';
 
       var MODEL_PLACEHOLDERS = {
         anthropic: 'claude-sonnet-5-5',
@@ -1437,6 +1472,7 @@ function renderDashboardPage(payload: {
         var ro = (state.config && state.config.readonly) || {};
         [
           ['Bot Account', ro.botSlug ? '@' + ro.botSlug : 'Not set'],
+          ['App Owner', ro.appOwner ? '@' + ro.appOwner : 'Not detected'],
           ['GitHub App ID', ro.appId || 'Not set'],
           ['GitHub OAuth Client ID', ro.oauthClientId || 'Not configured'],
           ['GitHub API', ro.githubApi || 'https://api.github.com']
@@ -1711,6 +1747,193 @@ function renderDashboardPage(payload: {
         selectMode(fallbackToWorker && pf.mode === 'custom' ? 'worker' : pf.mode);
       }
 
+      function getAppOwner() {
+        var ro = (state.config && state.config.readonly) || {};
+        return String(ro.appOwner || '').trim().toLowerCase();
+      }
+
+      function loadAllowedOwners(raw) {
+        var s = String(raw || '').trim();
+        allowedOwnersWildcard = false;
+        allowedOwnersList = [];
+        allowedOwnersInvalidRaw = '';
+        if (!s) {
+          renderAllowedOwners();
+          return;
+        }
+        var items = s.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+        if (items.length === 1 && items[0] === '*') {
+          allowedOwnersWildcard = true;
+          renderAllowedOwners();
+          return;
+        }
+        if (!items.length || items.indexOf('*') !== -1) {
+          allowedOwnersInvalidRaw = s;
+          renderAllowedOwners();
+          return;
+        }
+        var seen = {};
+        for (var i = 0; i < items.length; i++) {
+          var lower = items[i].toLowerCase();
+          if (!OWNER_LOGIN_RE.test(lower)) {
+            allowedOwnersList = [];
+            allowedOwnersInvalidRaw = s;
+            renderAllowedOwners();
+            return;
+          }
+          if (!seen[lower]) {
+            seen[lower] = true;
+            allowedOwnersList.push(lower);
+          }
+        }
+        renderAllowedOwners();
+      }
+
+      function serializeAllowedOwners() {
+        if (allowedOwnersInvalidRaw) return allowedOwnersInvalidRaw;
+        if (allowedOwnersWildcard) return '*';
+        return allowedOwnersList.join(', ');
+      }
+
+      function makeOwnerChip(label, cls, tagText, onRemove) {
+        var el = document.createElement('span');
+        el.className = 'chip' + (cls ? ' ' + cls : '');
+        el.appendChild(document.createTextNode(label));
+        if (tagText) {
+          var tag = document.createElement('span');
+          tag.className = 'chip-tag';
+          tag.textContent = tagText;
+          el.appendChild(tag);
+        }
+        if (onRemove) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'chip-rm';
+          btn.setAttribute('aria-label', 'Remove ' + label);
+          btn.textContent = '×';
+          btn.addEventListener('click', onRemove);
+          el.appendChild(btn);
+        }
+        return el;
+      }
+
+      function renderAllowedOwners() {
+        var box = document.getElementById('owners-chips');
+        var modePill = document.getElementById('owners-mode-pill');
+        var hint = document.getElementById('owners-hint');
+        if (!box || !modePill || !hint) return;
+        clearChildren(box);
+        var appOwner = getAppOwner();
+
+        if (allowedOwnersInvalidRaw) {
+          modePill.className = 'pill pill-err';
+          modePill.textContent = 'Invalid config (blocked)';
+          box.appendChild(makeOwnerChip('Blocked: ' + allowedOwnersInvalidRaw, 'chip-err', 'invalid', function () {
+            allowedOwnersInvalidRaw = '';
+            renderAllowedOwners();
+            setDirty(true);
+          }));
+          hint.textContent = 'The server environment has an invalid owner allowlist, so all reviews are currently blocked. Remove it or add valid GitHub users/orgs and save.';
+          return;
+        }
+
+        if (allowedOwnersWildcard) {
+          modePill.className = 'pill pill-warn';
+          modePill.textContent = 'All accounts (*)';
+          box.appendChild(makeOwnerChip('All GitHub accounts (*)', 'chip-warn', null, function () {
+            allowedOwnersWildcard = false;
+            allowedOwnersList = [];
+            renderAllowedOwners();
+            setDirty(true);
+          }));
+          hint.textContent = 'Any GitHub user or organization that installs this App can trigger reviews. Remove * to restrict access.';
+          return;
+        }
+
+        if (!allowedOwnersList.length) {
+          modePill.className = 'pill pill-ok';
+          modePill.textContent = 'App owner only';
+          if (appOwner) {
+            box.appendChild(makeOwnerChip('@' + appOwner, 'chip-default', 'App owner · default', null));
+            hint.textContent = 'By default, only repositories owned by @' + appOwner + ' are reviewed. Add organizations or other GitHub accounts below, or enter * to allow any installation.';
+          } else {
+            box.appendChild(makeOwnerChip('GitHub App owner', 'chip-default', 'default', null));
+            hint.textContent = 'By default, only repositories owned by the GitHub App owner are reviewed. Add organizations or accounts below, or enter * to allow any installation.';
+          }
+          return;
+        }
+
+        modePill.className = 'pill pill-cyan';
+        modePill.textContent = String(allowedOwnersList.length) + ' allowed';
+        allowedOwnersList.forEach(function (owner) {
+          var isOwner = appOwner && owner === appOwner;
+          box.appendChild(makeOwnerChip('@' + owner, '', isOwner ? 'App owner' : null, function () {
+            allowedOwnersList = allowedOwnersList.filter(function (x) { return x !== owner; });
+            renderAllowedOwners();
+            setDirty(true);
+          }));
+        });
+        hint.textContent = 'Only repositories owned by the accounts above can trigger reviews. Remove all chips to return to the App owner default.';
+      }
+
+      function commitOwnerInput() {
+        var input = document.getElementById('f-owner-add');
+        if (!input) return true;
+        var raw = String(input.value || '').trim();
+        if (!raw) return true;
+
+        var parts = raw.split(/[\\s,]+/).map(function (s) {
+          return s.trim().replace(/^@+/, '');
+        }).filter(Boolean);
+        if (!parts.length) {
+          input.value = '';
+          return true;
+        }
+
+        if (parts.indexOf('*') !== -1) {
+          if (parts.length > 1) {
+            showBanner('Enter "*" by itself to allow all GitHub accounts, or list specific users/organizations.', true);
+            return false;
+          }
+          allowedOwnersInvalidRaw = '';
+          allowedOwnersWildcard = true;
+          allowedOwnersList = [];
+          input.value = '';
+          renderAllowedOwners();
+          setDirty(true);
+          return true;
+        }
+
+        var next = allowedOwnersWildcard || allowedOwnersInvalidRaw ? [] : allowedOwnersList.slice();
+        var wasDefault = !allowedOwnersWildcard && !allowedOwnersInvalidRaw && next.length === 0;
+        var appOwner = getAppOwner();
+        if (wasDefault && appOwner) {
+          next.push(appOwner);
+        }
+
+        for (var i = 0; i < parts.length; i++) {
+          var lower = parts[i].toLowerCase();
+          if (!OWNER_LOGIN_RE.test(lower)) {
+            showBanner('Invalid GitHub user or organization: "' + parts[i] + '"', true);
+            return false;
+          }
+          if (next.indexOf(lower) === -1) next.push(lower);
+        }
+
+        if (next.length > 100) {
+          showBanner('Allowed owners supports at most 100 accounts.', true);
+          return false;
+        }
+
+        allowedOwnersInvalidRaw = '';
+        allowedOwnersWildcard = false;
+        allowedOwnersList = next;
+        input.value = '';
+        renderAllowedOwners();
+        setDirty(true);
+        return true;
+      }
+
       function renderConfigForm() {
         var cfg = state.config || {};
         var eff = cfg.effective || {};
@@ -1720,6 +1943,9 @@ function renderDashboardPage(payload: {
         document.getElementById('f-branch').value = eff.DIAGRAM_BRANCH || 'pr-review-bot-assets';
         document.getElementById('f-admin-users').value = eff.ADMIN_USERS || '';
         document.getElementById('f-webhook').value = eff.NOTIFY_WEBHOOK || '';
+        var ownerAddEl = document.getElementById('f-owner-add');
+        if (ownerAddEl) ownerAddEl.value = '';
+        loadAllowedOwners(eff.ALLOWED_OWNERS || '');
 
         applyProviderForm(eff.PROVIDER || '{"type":"worker"}', false);
         syncConditionalPanels();
@@ -1803,6 +2029,23 @@ function renderDashboardPage(payload: {
         el.addEventListener('change', function () { syncConditionalPanels(); setDirty(true); });
       });
 
+      var ownerAddBtn = document.getElementById('btn-owner-add');
+      if (ownerAddBtn) {
+        ownerAddBtn.addEventListener('click', function () { commitOwnerInput(); });
+      }
+      var ownerAddInput = document.getElementById('f-owner-add');
+      if (ownerAddInput) {
+        ownerAddInput.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            commitOwnerInput();
+          }
+        });
+        ownerAddInput.addEventListener('input', function () {
+          if (String(ownerAddInput.value || '').trim()) setDirty(true);
+        });
+      }
+
       async function apiPost(path, body) {
         var res = await fetch(path, {
           method: 'POST',
@@ -1820,6 +2063,7 @@ function renderDashboardPage(payload: {
 
       document.getElementById('settings-form').addEventListener('submit', async function (ev) {
         ev.preventDefault();
+        if (!commitOwnerInput()) return;
         var eff = (state.config && state.config.effective) || {};
         var patch = {};
         var vAuthors = document.getElementById('f-authors').value;
@@ -1827,9 +2071,13 @@ function renderDashboardPage(payload: {
         var vBranch = document.getElementById('f-branch').value;
         var vAdminUsers = document.getElementById('f-admin-users').value;
         var vWebhook = document.getElementById('f-webhook').value;
+        var vAllowedOwners = serializeAllowedOwners();
 
         if (selectedCheck !== (eff.CHECK || 'info')) patch.CHECK = selectedCheck;
         if (vAuthors.trim() !== String(eff.REVIEW_AUTHORS || '').trim()) patch.REVIEW_AUTHORS = vAuthors;
+        if (!allowedOwnersInvalidRaw && vAllowedOwners !== String(eff.ALLOWED_OWNERS || '').trim()) {
+          patch.ALLOWED_OWNERS = vAllowedOwners;
+        }
         if (vDiagrams !== (eff.DIAGRAMS || 'off')) patch.DIAGRAMS = vDiagrams;
         if (vBranch.trim() !== String(eff.DIAGRAM_BRANCH || '').trim()) patch.DIAGRAM_BRANCH = vBranch;
         if (vAdminUsers.trim() !== String(eff.ADMIN_USERS || '').trim()) patch.ADMIN_USERS = vAdminUsers;

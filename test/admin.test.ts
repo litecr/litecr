@@ -21,13 +21,18 @@ import {
   AI_BASE_URL_KEYS,
   AI_SECRET_KEYS,
   envDefaultsSnapshot,
+  formatAllowedOwners,
+  isOwnerAllowed,
   mergeValidatedOverrides,
   parseAdminUserLogins,
+  parseAllowedOwners,
+  repoOwner,
   sanitizeStoredOverrides,
   settings,
   validateAdminUsers,
   validateAiBaseUrl,
   validateAiSecretValue,
+  validateAllowedOwners,
   validateNotifyWebhook,
   validateProviderJson,
   validateReviewAuthors,
@@ -54,6 +59,7 @@ function sampleHubState(
   env: WorkerEnvVars = {},
   aiEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = {},
   aiUnreadable: readonly AiSecretKey[] = [],
+  appOwner = 'stkevintan',
 ): AdminHubState {
   const defaults = envDefaultsSnapshot(env);
   const eff = settings({ BOT_SLUG: 'sayu-bot', GITHUB_APP_ID: '12345', ...env }, overrides);
@@ -79,6 +85,7 @@ function sampleHubState(
       effective: {
         CHECK: eff.check,
         REVIEW_AUTHORS: eff.authors.join(', '),
+        ALLOWED_OWNERS: overrides.ALLOWED_OWNERS !== undefined ? overrides.ALLOWED_OWNERS : defaults.ALLOWED_OWNERS,
         DIAGRAMS: eff.diagrams ? 'on' : 'off',
         DIAGRAM_BRANCH: eff.diagramBranch,
         ADMIN_USERS: eff.adminUsers.join(', '),
@@ -94,6 +101,7 @@ function sampleHubState(
       readonly: {
         botSlug: eff.bot,
         appId: eff.appId,
+        appOwner,
         githubApi: eff.api,
         oauthClientId: (env.GITHUB_OAUTH_CLIENT_ID || '').trim(),
       },
@@ -1580,6 +1588,271 @@ test('dashboard renders only the API key for the selected AI model and hides unr
   assert.deepEqual(renderedProviders('worker-ai-creds'), []);
   assert.equal(getEl('other-saved-keys').classList.contains('hidden'), false);
 });
+
+test('ALLOWED_OWNERS parsing, validation, policy evaluation, and override merging', () => {
+  assert.deepEqual(parseAllowedOwners(''), { mode: 'default', owners: [] });
+  assert.deepEqual(parseAllowedOwners(undefined), { mode: 'default', owners: [] });
+  assert.deepEqual(parseAllowedOwners('*'), { mode: 'all', owners: [] });
+  assert.deepEqual(parseAllowedOwners(' StKevinTan, litecr, LITECR, mujica-studio '), {
+    mode: 'list',
+    owners: ['stkevintan', 'litecr', 'mujica-studio'],
+  });
+  // Non-empty invalid inputs fail closed rather than reverting to default or open
+  assert.deepEqual(parseAllowedOwners('bad/owner'), { mode: 'list', owners: [] });
+  assert.deepEqual(parseAllowedOwners('*, litecr'), { mode: 'list', owners: [] });
+  assert.deepEqual(parseAllowedOwners(',,,'), { mode: 'list', owners: [] });
+
+  assert.equal(formatAllowedOwners({ mode: 'default', owners: [] }), '');
+  assert.equal(formatAllowedOwners({ mode: 'all', owners: [] }), '*');
+  assert.equal(formatAllowedOwners({ mode: 'list', owners: ['stkevintan', 'litecr'] }), 'stkevintan, litecr');
+
+  assert.equal(validateAllowedOwners(''), '');
+  assert.equal(validateAllowedOwners('*'), '*');
+  assert.equal(validateAllowedOwners('StKevinTan, litecr, litecr'), 'stkevintan, litecr');
+  assert.throws(() => validateAllowedOwners('*, litecr'), /cannot combine/);
+  assert.throws(() => validateAllowedOwners('alice/repo'), /Invalid GitHub owner/);
+  assert.throws(() => validateAllowedOwners('sayu-bot[bot]'), /Invalid GitHub owner/);
+  assert.throws(() => validateAllowedOwners(',,,'), /no valid GitHub owners/);
+  assert.throws(
+    () => validateAllowedOwners(Array.from({ length: 101 }, (_, i) => `org${i}`).join(',')),
+    /at most 100/,
+  );
+
+  assert.equal(repoOwner('LiteCR/litecr'), 'litecr');
+  assert.equal(repoOwner('stkevintan/pr-review-bot'), 'stkevintan');
+  assert.equal(repoOwner('malformed-no-slash'), '');
+  assert.equal(repoOwner('/leading-slash'), '');
+
+  // Default policy: allows only appOwner, fails closed when appOwner is missing
+  const defPol = parseAllowedOwners('');
+  assert.equal(isOwnerAllowed('StKevinTan', defPol, 'stkevintan'), true);
+  assert.equal(isOwnerAllowed('stranger', defPol, 'stkevintan'), false);
+  assert.equal(isOwnerAllowed('stkevintan', defPol, ''), false);
+
+  // Explicit list policy
+  const listPol = parseAllowedOwners('stkevintan, litecr');
+  assert.equal(isOwnerAllowed('stkevintan', listPol, 'other'), true);
+  assert.equal(isOwnerAllowed('LITECR', listPol, ''), true);
+  assert.equal(isOwnerAllowed('stranger', listPol, 'stranger'), false);
+
+  // Wildcard policy allows any valid owner, still rejects empty/malformed
+  const allPol = parseAllowedOwners('*');
+  assert.equal(isOwnerAllowed('anyone-org', allPol, ''), true);
+  assert.equal(isOwnerAllowed('', allPol, ''), false);
+  assert.equal(isOwnerAllowed('bad/name', allPol, ''), false);
+
+  // Failed-closed invalid policy denies everyone
+  const badPol = parseAllowedOwners('bad/owner');
+  assert.equal(isOwnerAllowed('stkevintan', badPol, 'stkevintan'), false);
+
+  // mergeValidatedOverrides + envDefaultsSnapshot + sanitizeStoredOverrides
+  const env: WorkerEnvVars = { BOT_SLUG: 'sayu-bot', ALLOWED_OWNERS: 'StKevinTan, litecr' };
+  assert.equal(envDefaultsSnapshot(env).ALLOWED_OWNERS, 'stkevintan, litecr');
+  assert.deepEqual(mergeValidatedOverrides({}, { ALLOWED_OWNERS: 'stkevintan, LITECR' }, env), {});
+  assert.deepEqual(mergeValidatedOverrides({}, { ALLOWED_OWNERS: 'stkevintan, litecr, mujica-studio' }, env), {
+    ALLOWED_OWNERS: 'stkevintan, litecr, mujica-studio',
+  });
+  assert.deepEqual(mergeValidatedOverrides({ ALLOWED_OWNERS: '*' }, { ALLOWED_OWNERS: '' }, env), {
+    ALLOWED_OWNERS: '',
+  });
+  assert.deepEqual(
+    settings(env, { ALLOWED_OWNERS: '' }).allowedOwners,
+    { mode: 'default', owners: [] },
+  );
+  // Broken env var can be explicitly overridden back to default ("")
+  const brokenEnv: WorkerEnvVars = { BOT_SLUG: 'sayu-bot', ALLOWED_OWNERS: 'bad/owner' };
+  assert.equal(envDefaultsSnapshot(brokenEnv).ALLOWED_OWNERS, 'bad/owner');
+  assert.deepEqual(mergeValidatedOverrides({}, { ALLOWED_OWNERS: '' }, brokenEnv), { ALLOWED_OWNERS: '' });
+  assert.deepEqual(sanitizeStoredOverrides({ ALLOWED_OWNERS: 'StKevinTan, litecr' }), {
+    ALLOWED_OWNERS: 'stkevintan, litecr',
+  });
+  assert.deepEqual(sanitizeStoredOverrides({ ALLOWED_OWNERS: '*, bad' }), {});
+});
+
+test('handleAdmin saves, validates, and resets ALLOWED_OWNERS', async () => {
+  const env: WorkerEnvVars = { ADMIN_TOKEN: 'adm-secret-owners' };
+  const fakeHub = createFakeHub(env);
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const cookie = `litecr_admin_session=${sess.value}`;
+  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+
+  // Save list of owners
+  const saveRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ ALLOWED_OWNERS: 'StKevinTan, litecr, mujica-studio' }),
+  }), env, fakeHub);
+  assert.equal(saveRes.status, 200);
+  const saved = await saveRes.json() as { config: AdminHubState['config'] };
+  assert.equal(saved.config.effective.ALLOWED_OWNERS, 'stkevintan, litecr, mujica-studio');
+  assert.equal(saved.config.readonly.appOwner, 'stkevintan');
+
+  // Reject invalid value
+  const badRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ ALLOWED_OWNERS: '*, litecr' }),
+  }), env, fakeHub);
+  assert.equal(badRes.status, 400);
+
+  // Reset returns to default ("")
+  const resetRes = await handleAdmin(new Request('https://bot.example.com/admin/api/reset', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+  }), env, fakeHub);
+  assert.equal(resetRes.status, 200);
+  const resetBody = await resetRes.json() as { config: AdminHubState['config'] };
+  assert.equal(resetBody.config.effective.ALLOWED_OWNERS, '');
+});
+
+test('dashboard Allowed Owners chip editor preserves App owner default, adds orgs, supports *, and resets cleanly', async () => {
+  const env: WorkerEnvVars = { ADMIN_TOKEN: 'adm-secret-owners-ui' };
+  const fakeHub = createFakeHub(env);
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const cookie = `litecr_admin_session=${sess.value}`;
+  const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+  assert.equal(dashRes.status, 200);
+  const html = await dashRes.text();
+
+  const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+  assert.ok(stateMatch);
+  const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+  const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+  type MockEl = {
+    id: string;
+    value: string;
+    checked: boolean;
+    textContent: string;
+    className: string;
+    placeholder: string;
+    disabled: boolean;
+    style: Record<string, string>;
+    children: MockEl[];
+    listeners: Record<string, Array<(e?: unknown) => unknown>>;
+    attrs: Record<string, string>;
+    classList: { toggle: (c: string, f?: boolean) => void; add: (c: string) => void; remove: (c: string) => void };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void;
+    appendChild: (c: MockEl) => MockEl;
+    removeChild: (c: MockEl) => MockEl;
+    focus: () => void;
+    firstChild: MockEl | null;
+  };
+  const elements = new Map<string, MockEl>();
+  const makeEl = (id = ''): MockEl => {
+    const classes = new Set<string>();
+    const el: MockEl = {
+      id,
+      value: '',
+      checked: false,
+      textContent: '',
+      className: '',
+      placeholder: '',
+      disabled: false,
+      style: {},
+      children: [],
+      listeners: {},
+      attrs: {},
+      classList: {
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      getAttribute(k) { return el.attrs[k] ?? null; },
+      addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+      appendChild(c) { el.children.push(c); return c; },
+      removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+      focus() {},
+      get firstChild() { return el.children[0] ?? null; },
+    };
+    return el;
+  };
+  const getEl = (id: string): MockEl => {
+    let el = elements.get(id);
+    if (!el) { el = makeEl(id); elements.set(id, el); }
+    return el;
+  };
+  getEl('initial-state').textContent = stateMatch[1]!;
+
+  const postedPatches: Array<Record<string, unknown>> = [];
+  let currentOverrides: RuntimeSettingsOverrides = {};
+  const sandbox = {
+    console,
+    JSON,
+    Math,
+    Number,
+    Boolean,
+    String,
+    Array,
+    Object,
+    Date,
+    Error,
+    parseInt,
+    confirm: () => true,
+    fetch: async (url: string, init?: { body?: string }) => {
+      if (url === '/admin/api/settings') {
+        const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        postedPatches.push(patch);
+        currentOverrides = mergeValidatedOverrides(currentOverrides, patch, env);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, config: sampleHubState(currentOverrides, env).config, aiSecrets: [] }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl(),
+      createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+      querySelector: () => makeEl(),
+      querySelectorAll: () => [],
+    },
+    window: { location: { href: 'https://bot.example.com/admin' } },
+  };
+  vm.runInNewContext(inlineScript, sandbox);
+
+  const chipTexts = () => getEl('owners-chips').children.map(c => c.children.map(x => x.textContent).join(' '));
+
+  // 1. Default state shows App owner chip and "App owner only" pill
+  assert.equal(getEl('owners-mode-pill').textContent, 'App owner only');
+  assert.deepEqual(chipTexts(), ['@stkevintan App owner · default']);
+
+  // 2. Typing "@litecr, mujica-studio" and submitting directly auto-commits AND keeps @stkevintan
+  getEl('f-owner-add').value = '@litecr, mujica-studio';
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(postedPatches.length, 1);
+  assert.equal(postedPatches[0]!.ALLOWED_OWNERS, 'stkevintan, litecr, mujica-studio');
+  assert.equal(getEl('owners-mode-pill').textContent, '3 allowed');
+  assert.equal(getEl('owners-chips').children.length, 3);
+
+  // 3. Invalid owner input shows error banner and does NOT submit
+  getEl('f-owner-add').value = 'bad/owner';
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(postedPatches.length, 1);
+  assert.match(getEl('banner').textContent, /Invalid GitHub user or organization/);
+
+  // 4. Entering "*" switches to wildcard and saves "*"
+  getEl('f-owner-add').value = '*';
+  getEl('btn-owner-add').listeners.click![0]!();
+  assert.equal(getEl('owners-mode-pill').textContent, 'All accounts (*)');
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(postedPatches.length, 2);
+  assert.equal(postedPatches[1]!.ALLOWED_OWNERS, '*');
+
+  // 5. Clicking remove on "*" reverts to default ("") and saves ""
+  const rmWildcard = getEl('owners-chips').children[0]!.children.find(c => c.className === 'chip-rm')!;
+  rmWildcard.listeners.click![0]!();
+  assert.equal(getEl('owners-mode-pill').textContent, 'App owner only');
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(postedPatches.length, 3);
+  assert.equal(postedPatches[2]!.ALLOWED_OWNERS, '');
+});
+
 
 
 

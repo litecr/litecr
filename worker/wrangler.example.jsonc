@@ -22,6 +22,7 @@
     "GITHUB_APP_ID": "",
     "GITHUB_OAUTH_CLIENT_ID": "", // optional: GitHub App Client ID for /admin GitHub sign-in
     "ADMIN_USERS": "", // optional: comma-separated GitHub logins allowed into /admin (fail-closed; blank disables OAuth)
+    "ALLOWED_OWNERS": "", // optional: comma-separated GitHub users/orgs allowed to use the bot (blank = App owner only; "*" = all)
     "REVIEW_AUTHORS": "",
     "CHECK": "info",
     "DIAGRAMS": "off",

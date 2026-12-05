@@ -15,8 +15,11 @@ import {
   AI_SECRET_KEYS,
   envDefaultsSnapshot,
   graphqlAuthorAllowed,
+  isOwnerAllowed,
   mergeValidatedOverrides,
+  parseAllowedOwners,
   reopenWaitMs,
+  repoOwner,
   safeEqual,
   sanitizeStoredOverrides,
   settings,
@@ -78,6 +81,7 @@ const ORPHAN_MS = 2 * 60 * 1000;        // a task whose self-hosted runner dropp
 const POOL_ORPHAN_MS = 30 * 1000;       // ephemeral Actions pool VMs rarely reconnect after dropping
 const TICK_MS = 15 * 1000;              // alarm cadence while tasks are pending or assigned
 const KEEP_MS = 14 * 24 * 3600 * 1000;  // finished tasks are kept this long
+const APP_OWNER_TTL_MS = 24 * 3600 * 1000; // cached GET /app owner login for default ALLOWED_OWNERS
 const TERMINAL: readonly TaskState[] = ['done', 'skipped', 'failed'];
 const CHECK_NAME = 'pr-review-bot';
 // What runners may do with a task's token (never push code), and what reconciliation needs.
@@ -317,6 +321,8 @@ export class Hub extends DurableObject<WorkerEnv> {
   dispatching = false;
   redispatch = false;
   poolDemandMap = new Map<string, number>();
+  appOwnerCache: { appId: string; login: string; at: number } | null = null;
+  appOwnerPending: Promise<string> | null = null;
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -394,12 +400,76 @@ export class Hub extends DurableObject<WorkerEnv> {
     }
   }
 
+  cachedAppOwner(): string {
+    const appId = this.cfg.appId;
+    if (!appId) return '';
+    if (this.appOwnerCache && this.appOwnerCache.appId === appId) return this.appOwnerCache.login;
+    const raw = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'app_owner'`).toArray()[0]?.v;
+    if (!raw) return '';
+    try {
+      const parsed = JSON.parse(raw) as { appId?: unknown; login?: unknown; at?: unknown };
+      const login = typeof parsed.login === 'string' ? parsed.login.trim().toLowerCase() : '';
+      const at = Number(parsed.at) || 0;
+      const check = parseAllowedOwners(login);
+      if (parsed.appId === appId && check.mode === 'list' && check.owners.length === 1) {
+        this.appOwnerCache = { appId, login: check.owners[0]!, at };
+        return this.appOwnerCache.login;
+      }
+    } catch {}
+    return '';
+  }
+
+  /**
+   * Resolves the GitHub App's owner login via GET /app (cached 24h in SQLite + memory per appId).
+   * Used when ALLOWED_OWNERS is unset so public Apps default to reviewing only their own owner's repos.
+   */
+  async resolveAppOwner(): Promise<string> {
+    const appId = this.cfg.appId;
+    if (!appId || !this.env.GITHUB_APP_PRIVATE_KEY) return '';
+    const cached = this.cachedAppOwner();
+    if (cached && this.appOwnerCache && Date.now() - this.appOwnerCache.at < APP_OWNER_TTL_MS) {
+      return cached;
+    }
+    if (this.appOwnerPending) return this.appOwnerPending;
+    this.appOwnerPending = (async () => {
+      try {
+        const res = await this.app.request<{ owner?: { login?: string } }>('GET', '/app');
+        const rawLogin = String(res?.owner?.login || '').trim().toLowerCase();
+        const check = parseAllowedOwners(rawLogin);
+        if (check.mode === 'list' && check.owners.length === 1) {
+          const entry = { appId, login: check.owners[0]!, at: Date.now() };
+          this.appOwnerCache = entry;
+          this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('app_owner', ?)`, JSON.stringify(entry));
+          return entry.login;
+        }
+        return cached;
+      } catch {
+        return cached;
+      } finally {
+        this.appOwnerPending = null;
+      }
+    })();
+    return this.appOwnerPending;
+  }
+
+  async checkOwnerAllowed(owner: string): Promise<'allowed' | 'denied' | 'error'> {
+    const policy = this.cfg.allowedOwners;
+    if (policy.mode !== 'default') {
+      return isOwnerAllowed(owner, policy) ? 'allowed' : 'denied';
+    }
+    if (!owner) return 'denied';
+    const appOwner = await this.resolveAppOwner();
+    if (!appOwner) return 'error';
+    return isOwnerAllowed(owner, policy, appOwner) ? 'allowed' : 'denied';
+  }
+
   configSnapshot(): AdminConfigSnapshot {
     const defaults = envDefaultsSnapshot(this.env);
     return {
       effective: {
         CHECK: this.cfg.check,
         REVIEW_AUTHORS: this.cfg.authors.join(', '),
+        ALLOWED_OWNERS: this.overrides.ALLOWED_OWNERS !== undefined ? this.overrides.ALLOWED_OWNERS : defaults.ALLOWED_OWNERS,
         ADMIN_USERS: this.cfg.adminUsers.join(', '),
         DIAGRAMS: this.cfg.diagrams ? 'on' : 'off',
         DIAGRAM_BRANCH: this.cfg.diagramBranch,
@@ -415,6 +485,7 @@ export class Hub extends DurableObject<WorkerEnv> {
       readonly: {
         botSlug: this.cfg.bot,
         appId: this.cfg.appId,
+        appOwner: this.cachedAppOwner(),
         githubApi: this.cfg.api,
         oauthClientId: (this.env.GITHUB_OAUTH_CLIENT_ID || '').trim(),
       },
@@ -446,6 +517,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.cfg = nextCfg;
     this.provider = nextProvider;
     await this.dispatch();
+    if (!this.cachedAppOwner()) await this.resolveAppOwner().catch(() => '');
     return this.configSnapshot();
   }
 
@@ -578,6 +650,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     if (secretsChanged || overridesTouched) {
       await this.dispatch();
     }
+    if (!this.cachedAppOwner()) await this.resolveAppOwner().catch(() => '');
 
     return { config: this.configSnapshot(), aiSecrets: this.aiSecretsSnapshot() };
   }
@@ -589,6 +662,13 @@ export class Hub extends DurableObject<WorkerEnv> {
     if (p === '/connect') return this.accept();
     if (p === '/event') {
       const ev = await req.json<HubEventPayload>();
+      const ownerCheck = await this.checkOwnerAllowed(repoOwner(ev.repo));
+      if (ownerCheck === 'error') {
+        return new Response('unable to verify allowed owners', { status: 503 });
+      }
+      if (ownerCheck === 'denied') {
+        return new Response(null, { status: 204 });
+      }
       if (ev.trigger === 'auto' && ev.prAuthor !== undefined && this.cfg.authors.length &&
           !this.cfg.authors.includes(String(ev.prAuthor).toLowerCase())) {
         return new Response(null, { status: 204 });
@@ -613,6 +693,7 @@ export class Hub extends DurableObject<WorkerEnv> {
       });
     }
     if (p === '/admin/state' && req.method === 'GET') {
+      await this.resolveAppOwner().catch(() => '');
       return Response.json({
         status: this.status(),
         config: this.configSnapshot(),
@@ -816,11 +897,26 @@ export class Hub extends DurableObject<WorkerEnv> {
           .toArray()
           .map(r => this.load(r))
           .filter((t): t is LoadedTask => t !== null);
-        for (const t of pending) {
-          try {
-            const r = await this.provider.offer(t);
-            if (r !== 'assigned') this.save(t, {}); // keep the cascade's stage
-          } catch (e) { this.notify(`dispatching ${t.repo}#${t.pr} failed: ${e instanceof Error ? e.message : String(e)}`, 'dispatch-error'); }
+        if (pending.length) {
+          const policy = this.cfg.allowedOwners;
+          let appOwner = '';
+          if (policy.mode === 'default') {
+            appOwner = await this.resolveAppOwner();
+            if (!appOwner) {
+              this.notify('could not resolve GitHub App owner for default ALLOWED_OWNERS; pausing dispatch', 'app-owner');
+              break;
+            }
+          }
+          for (const t of pending) {
+            if (!isOwnerAllowed(repoOwner(t.repo), policy, appOwner)) {
+              this.save(t, { state: 'skipped', detail: 'owner not in ALLOWED_OWNERS' });
+              continue;
+            }
+            try {
+              const r = await this.provider.offer(t);
+              if (r !== 'assigned') this.save(t, {}); // keep the cascade's stage
+            } catch (e) { this.notify(`dispatching ${t.repo}#${t.pr} failed: ${e instanceof Error ? e.message : String(e)}`, 'dispatch-error'); }
+          }
         }
       } while (this.redispatch);
       this.shrinkExcessPoolRunners();
@@ -1415,10 +1511,20 @@ export class Hub extends DurableObject<WorkerEnv> {
       const l = String(login || '').toLowerCase();
       return l === bot || l === `${bot}[bot]`;
     };
+    const policy = this.cfg.allowedOwners;
+    let appOwner = '';
+    if (policy.mode === 'default') {
+      appOwner = await this.resolveAppOwner();
+      if (!appOwner) {
+        this.notify('reconciliation skipped: could not resolve GitHub App owner for default ALLOWED_OWNERS', 'reconcile:app-owner');
+        return 0;
+      }
+    }
     let created = 0;
     const installs = await this.app.request<InstallationSummary[]>('GET', '/app/installations?per_page=100');
     for (const inst of installs) {
       if (inst.suspended_at) continue;
+      if (!isOwnerAllowed(inst.account?.login, policy, appOwner)) continue;
       try { created += await this.reconcileInstallation(inst, { since, isBot }); }
       catch (e) { this.notify(`reconciliation of ${inst.account?.login} failed: ${e instanceof Error ? e.message : String(e)}`, 'reconcile:' + inst.id); }
     }
@@ -1451,6 +1557,7 @@ export class Hub extends DurableObject<WorkerEnv> {
       for (const pr of prs) {
         if (!pr?.repository) continue;
         const repo = pr.repository.nameWithOwner;
+        if (repoOwner(repo) !== String(inst.account?.login || '').toLowerCase()) continue;
         const repoPrivate = typeof pr.repository.isPrivate === 'boolean' ? pr.repository.isPrivate : undefined;
         // A thread reply is a review with an empty body on GitHub; only real reviews count.
         const reviews = pr.reviews.nodes.filter(r => isBot(r.author?.login) && String(r.body || '').trim());

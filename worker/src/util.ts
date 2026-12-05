@@ -8,6 +8,7 @@ export interface WorkerEnvVars {
   DIAGRAMS?: string;
   DIAGRAM_BRANCH?: string;
   REVIEW_AUTHORS?: string;
+  ALLOWED_OWNERS?: string;
   GITHUB_API?: string;
   PROVIDER?: string;
   GITHUB_APP_ID?: string;
@@ -96,10 +97,16 @@ export const AI_BASE_URL_KEYS = [
 ] as const;
 export type AiBaseUrlKey = (typeof AI_BASE_URL_KEYS)[number];
 
+export interface AllowedOwnersPolicy {
+  mode: 'default' | 'all' | 'list';
+  owners: string[];
+}
+
 export interface WorkerSettings {
   bot: string;
   command: string;
   authors: string[];
+  allowedOwners: AllowedOwnersPolicy;
   adminUsers: string[];
   api: string;
   provider: string;
@@ -113,6 +120,7 @@ export interface WorkerSettings {
 export interface RuntimeSettingsOverrides {
   CHECK?: CheckLevel;
   REVIEW_AUTHORS?: string;
+  ALLOWED_OWNERS?: string;
   ADMIN_USERS?: string;
   DIAGRAMS?: 'on' | 'off';
   DIAGRAM_BRANCH?: string;
@@ -127,6 +135,7 @@ export interface RuntimeSettingsOverrides {
 export interface EffectiveAdminSettings {
   CHECK: CheckLevel;
   REVIEW_AUTHORS: string;
+  ALLOWED_OWNERS: string;
   ADMIN_USERS: string;
   DIAGRAMS: 'on' | 'off';
   DIAGRAM_BRANCH: string;
@@ -141,6 +150,7 @@ export interface EffectiveAdminSettings {
 export const OVERRIDE_KEYS = [
   'CHECK',
   'REVIEW_AUTHORS',
+  'ALLOWED_OWNERS',
   'ADMIN_USERS',
   'DIAGRAMS',
   'DIAGRAM_BRANCH',
@@ -186,6 +196,84 @@ export function validateAdminUsers(raw: unknown): string {
     }
   }
   return out.join(', ');
+}
+
+/**
+ * Parses ALLOWED_OWNERS into an access policy:
+ *   - unset / blank: default to the GitHub App's own owner (resolved via GET /app)
+ *   - "*": allow all GitHub users and organizations that install the App
+ *   - comma-separated GitHub user/org logins: allow only those owners (case-insensitive)
+ * Non-empty strings containing invalid entries fail closed (empty allowlist) rather than falling back.
+ */
+export function parseAllowedOwners(raw: unknown): AllowedOwnersPolicy {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return { mode: 'default', owners: [] };
+  const items = list(trimmed);
+  if (!items.length) return { mode: 'list', owners: [] };
+  if (items.length === 1 && items[0] === '*') return { mode: 'all', owners: [] };
+  if (items.includes('*')) return { mode: 'list', owners: [] };
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const lower = item.toLowerCase();
+    if (!ADMIN_LOGIN_RE.test(lower)) return { mode: 'list', owners: [] };
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(lower);
+    }
+  }
+  return { mode: 'list', owners: out };
+}
+
+export function formatAllowedOwners(policy: AllowedOwnersPolicy): string {
+  if (policy.mode === 'default') return '';
+  if (policy.mode === 'all') return '*';
+  return policy.owners.join(', ');
+}
+
+export function validateAllowedOwners(raw: unknown): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  const items = list(trimmed);
+  if (!items.length) throw new Error('ALLOWED_OWNERS contains no valid GitHub owners or organizations');
+  if (items.includes('*')) {
+    if (items.length > 1) throw new Error('ALLOWED_OWNERS cannot combine "*" with specific owners or organizations');
+    return '*';
+  }
+  if (items.length > 100) throw new Error('ALLOWED_OWNERS supports at most 100 owners or organizations');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const lower = item.toLowerCase();
+    if (!ADMIN_LOGIN_RE.test(lower)) {
+      throw new Error(`Invalid GitHub owner or organization in ALLOWED_OWNERS: "${item}"`);
+    }
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(lower);
+    }
+  }
+  return out.join(', ');
+}
+
+export function repoOwner(repo: string | undefined | null): string {
+  const s = String(repo || '').trim();
+  const slash = s.indexOf('/');
+  if (slash <= 0) return '';
+  return s.slice(0, slash).toLowerCase();
+}
+
+export function isOwnerAllowed(
+  owner: string | undefined | null,
+  policy: AllowedOwnersPolicy,
+  appOwner?: string | null,
+): boolean {
+  const norm = String(owner || '').trim().toLowerCase();
+  if (!norm || !ADMIN_LOGIN_RE.test(norm)) return false;
+  if (policy.mode === 'all') return true;
+  if (policy.mode === 'list') return policy.owners.includes(norm);
+  const normAppOwner = String(appOwner || '').trim().toLowerCase();
+  return Boolean(normAppOwner && ADMIN_LOGIN_RE.test(normAppOwner) && norm === normAppOwner);
 }
 
 export function validateReviewAuthors(raw: unknown): string {
@@ -367,9 +455,13 @@ export function envDefaultsSnapshot(env: WorkerEnvVars): EffectiveAdminSettings 
   try { diagrams = parseDiagramFlag(env.DIAGRAMS); } catch {}
   let diagramBranch = DEFAULT_DIAGRAM_BRANCH;
   try { diagramBranch = validateDiagramBranch(env.DIAGRAM_BRANCH || DEFAULT_DIAGRAM_BRANCH); } catch {}
+  let allowedOwners = '';
+  try { allowedOwners = validateAllowedOwners(env.ALLOWED_OWNERS); }
+  catch { allowedOwners = String(env.ALLOWED_OWNERS || '').trim(); }
   return {
     CHECK: check,
     REVIEW_AUTHORS: logins(env.REVIEW_AUTHORS).join(', '),
+    ALLOWED_OWNERS: allowedOwners,
     ADMIN_USERS: parseAdminUserLogins(env.ADMIN_USERS).join(', '),
     DIAGRAMS: diagrams ? 'on' : 'off',
     DIAGRAM_BRANCH: diagramBranch,
@@ -392,6 +484,9 @@ export function sanitizeStoredOverrides(raw: unknown): RuntimeSettingsOverrides 
   }
   if (typeof obj.REVIEW_AUTHORS === 'string') {
     try { out.REVIEW_AUTHORS = validateReviewAuthors(obj.REVIEW_AUTHORS); } catch {}
+  }
+  if (typeof obj.ALLOWED_OWNERS === 'string') {
+    try { out.ALLOWED_OWNERS = validateAllowedOwners(obj.ALLOWED_OWNERS); } catch {}
   }
   if (typeof obj.ADMIN_USERS === 'string') {
     try { out.ADMIN_USERS = validateAdminUsers(obj.ADMIN_USERS); } catch {}
@@ -451,6 +546,15 @@ export function mergeValidatedOverrides(
         if (v === defaults.REVIEW_AUTHORS) delete next.REVIEW_AUTHORS;
         else next.REVIEW_AUTHORS = v;
       }
+    }
+  }
+
+  if ('ALLOWED_OWNERS' in patch) {
+    if (patch.ALLOWED_OWNERS === null) delete next.ALLOWED_OWNERS;
+    else {
+      const v = validateAllowedOwners(patch.ALLOWED_OWNERS);
+      if (v === defaults.ALLOWED_OWNERS) delete next.ALLOWED_OWNERS;
+      else next.ALLOWED_OWNERS = v;
     }
   }
 
@@ -546,6 +650,7 @@ export function settings(env: WorkerEnvVars, overrides?: RuntimeSettingsOverride
     bot: eff.BOT_SLUG,
     command: `@${eff.BOT_SLUG} review`,
     authors: logins(eff.REVIEW_AUTHORS),
+    allowedOwners: parseAllowedOwners(eff.ALLOWED_OWNERS),
     adminUsers: parseAdminUserLogins(eff.ADMIN_USERS),
     api: eff.GITHUB_API || 'https://api.github.com',
     provider: eff.PROVIDER || '{"type":"worker"}',
