@@ -66,13 +66,12 @@ export const AI_PROVIDER_SPECS: readonly AiProviderSpec[] = [
   },
 ] as const;
 
-export type MasterKeyId = 'enc' | 'app' | 'wh' | 'adm' | 'run' | 'oauth';
+export type MasterKeyId = 'enc' | 'app' | 'wh' | 'run' | 'oauth';
 
 const MASTER_KEY_SOURCES: ReadonlyArray<readonly [MasterKeyId, (env: WorkerEnvVars) => string | undefined]> = [
   ['enc', e => e.ADMIN_ENCRYPTION_KEY],
   ['app', e => e.GITHUB_APP_PRIVATE_KEY],
   ['wh', e => e.GITHUB_WEBHOOK_SECRET],
-  ['adm', e => e.ADMIN_TOKEN],
   ['run', e => e.RUNNER_TOKEN],
   ['oauth', e => e.GITHUB_OAUTH_CLIENT_SECRET],
 ];

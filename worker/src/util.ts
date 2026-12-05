@@ -15,7 +15,6 @@ export interface WorkerEnvVars {
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   RUNNER_TOKEN?: string;
-  ADMIN_TOKEN?: string;
   ADMIN_USERS?: string;
   ADMIN_ENABLED?: string;
   ADMIN_ENCRYPTION_KEY?: string;
@@ -254,6 +253,48 @@ export function validateAllowedOwners(raw: unknown): string {
     }
   }
   return out.join(', ');
+}
+
+export interface AppOwnerInfo {
+  v: 2;
+  appId: string;
+  login: string;
+  type: 'User' | 'Organization' | '';
+  typeKnown: boolean;
+  at: number;
+}
+
+export function normalizeAppOwnerResponse(
+  appId: string,
+  res: { owner?: { login?: unknown; type?: unknown } } | null | undefined,
+  now = Date.now(),
+): AppOwnerInfo | null {
+  if (!appId) return null;
+  const rawLogin = String(res?.owner?.login || '').trim().toLowerCase();
+  const check = parseAllowedOwners(rawLogin);
+  if (check.mode !== 'list' || check.owners.length !== 1) return null;
+  const rawType = res?.owner?.type === 'User' || res?.owner?.type === 'Organization' ? res.owner.type : '';
+  return { v: 2, appId, login: check.owners[0]!, type: rawType, typeKnown: true, at: now };
+}
+
+export function parseCachedAppOwnerInfo(raw: string | undefined | null, appId: string): AppOwnerInfo | null {
+  if (!appId || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { v?: unknown; appId?: unknown; login?: unknown; type?: unknown; at?: unknown };
+    const login = typeof parsed.login === 'string' ? parsed.login.trim().toLowerCase() : '';
+    const type = parsed.type === 'User' || parsed.type === 'Organization' ? parsed.type : '';
+    const typeKnown = parsed.v === 2;
+    const at = Number(parsed.at) || 0;
+    const check = parseAllowedOwners(login);
+    if (parsed.appId === appId && check.mode === 'list' && check.owners.length === 1) {
+      return { v: 2, appId, login: check.owners[0]!, type, typeKnown, at };
+    }
+  } catch {}
+  return null;
+}
+
+export function isAppOwnerCacheFresh(cached: AppOwnerInfo | null | undefined, ttlMs: number, now = Date.now()): boolean {
+  return Boolean(cached && cached.typeKnown && now - cached.at < ttlMs);
 }
 
 export function repoOwner(repo: string | undefined | null): string {

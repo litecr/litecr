@@ -1,6 +1,8 @@
 // Built-in self-hosted Settings & Status Panel (/admin) backed by the Hub Durable Object.
-// Disabled (404) unless ADMIN_TOKEN / RUNNER_TOKEN or GitHub OAuth (GITHUB_OAUTH_CLIENT_ID +
-// GITHUB_OAUTH_CLIENT_SECRET + ADMIN_USERS) is configured (and ADMIN_ENABLED !== 'off').
+// Uses GitHub OAuth exclusively (GITHUB_OAUTH_CLIENT_ID + GITHUB_OAUTH_CLIENT_SECRET).
+// Disabled (404) when OAuth client credentials are missing, ADMIN_ENABLED === 'off', or no
+// authorized admin user exists (ADMIN_USERS blank defaults to a personal App owner via GET /app;
+// org-owned Apps stay fail-closed until ADMIN_USERS is configured).
 // Root Worker secrets stay strictly in Cloudflare Secrets; AI provider keys saved via /admin
 // are write-only and encrypted at rest (AES-256-GCM) in Durable Object SQLite.
 import {
@@ -18,7 +20,6 @@ const SESSION_COOKIE = 'litecr_admin_session';
 const OAUTH_STATE_COOKIE = 'litecr_admin_oauth_state';
 const SESSION_TTL_SEC = 12 * 3600;
 const OAUTH_STATE_TTL_SEC = 600;
-const COOKIE_RE = /^(\d{1,12})\.([0-9a-f]{32})\.([0-9a-f]{64})$/;
 const OAUTH_COOKIE_RE = /^(\d{1,12})\.([0-9a-f]{32})\.gh\.([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)\.([0-9a-f]{64})$/;
 const GITHUB_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
 const OAUTH_CODE_RE = /^[A-Za-z0-9_-]{1,200}$/;
@@ -40,6 +41,7 @@ export interface AdminConfigSnapshot {
     botSlug: string;
     appId: string;
     appOwner?: string;
+    appOwnerType?: string;
     githubApi: string;
     oauthClientId?: string;
   };
@@ -78,16 +80,6 @@ export interface AdminHubState {
   aiSecrets?: AiSecretStatusItem[];
 }
 
-export function adminSecret(env: WorkerEnvVars): string {
-  return (env.ADMIN_TOKEN || '').trim() || (env.RUNNER_TOKEN || '').trim();
-}
-
-export function adminAuthSource(env: WorkerEnvVars): 'ADMIN_TOKEN' | 'RUNNER_TOKEN' | 'none' {
-  if ((env.ADMIN_TOKEN || '').trim()) return 'ADMIN_TOKEN';
-  if ((env.RUNNER_TOKEN || '').trim()) return 'RUNNER_TOKEN';
-  return 'none';
-}
-
 export function adminGitHubUsers(env: WorkerEnvVars): string[] {
   return parseAdminUserLogins(env.ADMIN_USERS);
 }
@@ -101,23 +93,14 @@ export function isGitHubOAuthEnabled(env: WorkerEnvVars, effectiveAdminUsers?: r
   return hasOAuthClient(env) && users.length > 0;
 }
 
-function isGitHubOAuthPartial(env: WorkerEnvVars, oauthEnabled: boolean): boolean {
-  if (oauthEnabled) return false;
-  return Boolean(
-    (env.GITHUB_OAUTH_CLIENT_ID || '').trim() ||
-    (env.GITHUB_OAUTH_CLIENT_SECRET || '').trim() ||
-    (env.ADMIN_USERS || '').trim(),
-  );
-}
-
-export function isAdminEnabled(env: WorkerEnvVars): boolean {
+export function isAdminEnabled(env: WorkerEnvVars, effectiveAdminUsers?: readonly string[]): boolean {
   if (String(env.ADMIN_ENABLED || '').trim().toLowerCase() === 'off') return false;
-  return Boolean(adminSecret(env) || isGitHubOAuthEnabled(env));
+  return isGitHubOAuthEnabled(env, effectiveAdminUsers);
 }
 
 export function canRouteAdmin(env: WorkerEnvVars): boolean {
   if (String(env.ADMIN_ENABLED || '').trim().toLowerCase() === 'off') return false;
-  return Boolean(adminSecret(env) || hasOAuthClient(env));
+  return hasOAuthClient(env);
 }
 
 export function secretStatus(env: WorkerEnvVars): SecretStatusItem[] {
@@ -126,8 +109,7 @@ export function secretStatus(env: WorkerEnvVars): SecretStatusItem[] {
     { name: 'GITHUB_APP_PRIVATE_KEY', group: 'github', configured: has(env.GITHUB_APP_PRIVATE_KEY), note: 'GitHub App PEM key' },
     { name: 'GITHUB_WEBHOOK_SECRET', group: 'github', configured: has(env.GITHUB_WEBHOOK_SECRET), note: 'Webhook HMAC verification' },
     { name: 'RUNNER_TOKEN', group: 'auth', configured: has(env.RUNNER_TOKEN), note: 'Runner WS & API auth' },
-    { name: 'ADMIN_TOKEN', group: 'auth', configured: has(env.ADMIN_TOKEN), note: 'Dedicated panel password (optional)' },
-    { name: 'GITHUB_OAUTH_CLIENT_SECRET', group: 'auth', configured: has(env.GITHUB_OAUTH_CLIENT_SECRET), note: 'GitHub App Client Secret for /admin OAuth (optional)' },
+    { name: 'GITHUB_OAUTH_CLIENT_SECRET', group: 'auth', configured: has(env.GITHUB_OAUTH_CLIENT_SECRET), note: 'GitHub App Client Secret for /admin sign-in' },
   ];
 }
 
@@ -171,32 +153,6 @@ function oauthStateCookieHeader(value: string, isHttps: boolean, maxAge: number)
   return attrs.join('; ');
 }
 
-export async function createSessionCookieValue(
-  secret: string,
-  nowSec = Math.floor(Date.now() / 1000),
-): Promise<{ value: string; nonce: string; exp: number }> {
-  const exp = nowSec + SESSION_TTL_SEC;
-  const nonce = randomHex(16);
-  const sig = await hmacHex(secret, enc.encode(`litecr-admin-v1:${exp}:${nonce}`));
-  return { value: `${exp}.${nonce}.${sig}`, nonce, exp };
-}
-
-export async function verifySessionCookieValue(
-  cookieVal: string,
-  secret: string,
-  nowSec = Math.floor(Date.now() / 1000),
-): Promise<{ nonce: string; exp: number } | null> {
-  const m = COOKIE_RE.exec(cookieVal);
-  if (!m) return null;
-  const exp = Number(m[1]);
-  const nonce = m[2]!;
-  const sig = m[3]!;
-  if (!Number.isSafeInteger(exp) || exp <= nowSec) return null;
-  const expected = await hmacHex(secret, enc.encode(`litecr-admin-v1:${exp}:${nonce}`));
-  if (!safeEqual(sig, expected)) return null;
-  return { nonce, exp };
-}
-
 export async function createOAuthSessionCookieValue(
   secret: string,
   login: string,
@@ -230,22 +186,21 @@ export async function verifyOAuthSessionCookieValue(
 }
 
 interface VerifiedAdminSession {
-  auth: 'token' | 'github';
+  auth: 'github';
   label: string;
-  login: string | null;
+  login: string;
   nonce: string;
   exp: number;
   signingKey: string;
 }
 
 async function fetchEffectiveAdminUsers(env: WorkerEnvVars, hub: AdminHubStub): Promise<string[]> {
-  if (!hasOAuthClient(env)) return adminGitHubUsers(env);
+  if (!hasOAuthClient(env)) return [];
   try {
     const res = await hub.fetch('https://hub/admin/auth-config', { method: 'GET' });
     if (res.status === 404) return adminGitHubUsers(env);
     if (!res.ok) return [];
-    const data = await res.json() as { hasOverride?: boolean; adminUsers?: unknown };
-    if (!data.hasOverride) return adminGitHubUsers(env);
+    const data = await res.json() as { adminUsers?: unknown };
     if (!Array.isArray(data.adminUsers)) return [];
     return parseAdminUserLogins(data.adminUsers.join(','));
   } catch {
@@ -260,35 +215,18 @@ async function resolveAdminSession(
 ): Promise<VerifiedAdminSession | null> {
   const cookieVal = readCookie(req, SESSION_COOKIE);
   if (!cookieVal) return null;
-  const tokenSecret = adminSecret(env);
-  if (tokenSecret) {
-    const verified = await verifySessionCookieValue(cookieVal, tokenSecret);
-    if (verified) {
-      return {
-        auth: 'token',
-        label: adminAuthSource(env),
-        login: null,
-        nonce: verified.nonce,
-        exp: verified.exp,
-        signingKey: tokenSecret,
-      };
-    }
-  }
-  if (isGitHubOAuthEnabled(env, effectiveAdminUsers)) {
-    const oauthSecret = (env.GITHUB_OAUTH_CLIENT_SECRET || '').trim();
-    const verified = await verifyOAuthSessionCookieValue(cookieVal, oauthSecret, effectiveAdminUsers);
-    if (verified) {
-      return {
-        auth: 'github',
-        label: `GitHub @${verified.login}`,
-        login: verified.login,
-        nonce: verified.nonce,
-        exp: verified.exp,
-        signingKey: oauthSecret,
-      };
-    }
-  }
-  return null;
+  if (!isGitHubOAuthEnabled(env, effectiveAdminUsers)) return null;
+  const oauthSecret = (env.GITHUB_OAUTH_CLIENT_SECRET || '').trim();
+  const verified = await verifyOAuthSessionCookieValue(cookieVal, oauthSecret, effectiveAdminUsers);
+  if (!verified) return null;
+  return {
+    auth: 'github',
+    label: `GitHub @${verified.login}`,
+    login: verified.login,
+    nonce: verified.nonce,
+    exp: verified.exp,
+    signingKey: oauthSecret,
+  };
 }
 
 export async function deriveCsrfToken(secret: string, nonce: string): Promise<string> {
@@ -404,8 +342,6 @@ const ADMIN_CSS = `
     .btn-gh { background: #1f2328; color: #ffffff; border-color: #1f2328; }
     .btn-gh:hover { background: #32383f; }
   }
-  .divider { display: flex; align-items: center; gap: 10px; margin: 16px 0; color: var(--muted); font-size: 12px; }
-  .divider::before, .divider::after { content: ''; flex: 1; height: 1px; background: var(--border); }
   .field { margin-bottom: 16px; }
   .field:last-child { margin-bottom: 0; }
   .field-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
@@ -538,50 +474,17 @@ const ADMIN_CSS = `
 
 const GITHUB_ICON_SVG = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>';
 
-function renderLoginPage(opts: {
-  authSource: 'ADMIN_TOKEN' | 'RUNNER_TOKEN' | 'none';
-  oauthEnabled: boolean;
-  oauthPartial?: boolean;
-  error?: string;
-}): string {
+function renderLoginPage(opts: { error?: string }): string {
   const errHtml = opts.error ? `<p class="err">${escapeHtml(opts.error)}</p>` : '';
-  const hasToken = opts.authSource !== 'none';
-  const hint = opts.oauthEnabled && !hasToken
-    ? 'Sign in with an authorized GitHub account to manage LiteCR.'
-    : opts.oauthEnabled
-      ? 'Sign in with your GitHub account or access token to manage LiteCR.'
-      : 'Sign in with your dashboard access token to manage LiteCR.';
-
-  const oauthBlock = opts.oauthEnabled
-    ? `<a class="btn btn-gh" href="/admin/oauth/login">${GITHUB_ICON_SVG}<span>Sign in with GitHub</span></a>`
-    : '';
-  const dividerBlock = opts.oauthEnabled && hasToken
-    ? '<div class="divider">or sign in with access token</div>'
-    : '';
-  const tokenBlock = hasToken
-    ? `<form method="POST" action="/admin/login">
-          <div class="field">
-            <div class="field-head"><label for="token">Access Token</label></div>
-            <input id="token" name="token" type="password" required${opts.oauthEnabled ? '' : ' autofocus'} autocomplete="current-password" placeholder="Enter your access token…">
-          </div>
-          <button class="btn" type="submit" style="width:100%">Sign In</button>
-        </form>`
-    : '';
-  const partialHint = opts.oauthPartial
-    ? '<p class="hint" style="margin-top:12px">GitHub sign-in is only partially set up. Add the OAuth client credentials and at least one admin username to enable it.</p>'
-    : '';
 
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiteCR — Sign In</title><style>${ADMIN_CSS}</style></head><body>
     <div class="login-wrap">
       <div class="card">
         <div class="brand" style="margin-bottom:6px"><h1>LiteCR</h1><span class="pill pill-cyan">Dashboard</span></div>
-        <p class="sub" style="margin-bottom:16px">${hint}</p>
+        <p class="sub" style="margin-bottom:16px">Sign in with an authorized GitHub account to manage LiteCR.</p>
         ${errHtml}
-        ${oauthBlock}
-        ${dividerBlock}
-        ${tokenBlock}
-        ${partialHint}
-        <p class="hint" style="margin-top:14px">Sessions stay signed in for 12 hours using an encrypted browser cookie.</p>
+        <a class="btn btn-gh" href="/admin/oauth/login">${GITHUB_ICON_SVG}<span>Sign in with GitHub</span></a>
+        <p class="hint" style="margin-top:14px">Sessions stay signed in for 12 hours using a signed HttpOnly cookie.</p>
       </div>
     </div>
   </body></html>`;
@@ -591,9 +494,8 @@ function renderDashboardPage(payload: {
   state: AdminHubState;
   secrets: SecretStatusItem[];
   aiSecrets: AiSecretStatusItem[];
-  authSource: 'ADMIN_TOKEN' | 'RUNNER_TOKEN' | 'none';
   authLabel: string;
-  authUser: string | null;
+  authUser: string;
   csrf: string;
 }, nonce: string): string {
   const botSlug = payload.state.config.readonly.botSlug || 'litecr';
@@ -602,13 +504,10 @@ function renderDashboardPage(payload: {
     config: payload.state.config,
     secrets: payload.secrets,
     aiSecrets: payload.aiSecrets,
-    authSource: payload.authSource,
     authLabel: payload.authLabel,
     authUser: payload.authUser,
   });
-  const authPill = payload.authUser
-    ? `<span class="pill pill-ok" id="hdr-auth">@${escapeHtml(payload.authUser)}</span>`
-    : `<span class="pill" id="hdr-auth">Token session</span>`;
+  const authPill = `<span class="pill pill-ok" id="hdr-auth">@${escapeHtml(payload.authUser)}</span>`;
 
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LiteCR Settings — ${escapeHtml(botSlug)}</title><style>${ADMIN_CSS}</style></head><body>
   <div class="wrap">
@@ -917,8 +816,8 @@ function renderDashboardPage(payload: {
           <div class="row-2">
             <div class="field">
               <div class="field-head"><label for="f-admin-users">Dashboard admins</label></div>
-              <input id="f-admin-users" type="text" placeholder="alice, bob">
-              <div class="hint">Comma-separated GitHub usernames allowed to sign in with GitHub.</div>
+              <input id="f-admin-users" type="text" placeholder="App owner by default (or alice, bob)">
+              <div class="hint" id="admin-users-hint">Comma-separated GitHub usernames allowed to sign in with GitHub.</div>
             </div>
             <div class="field">
               <div class="field-head"><label for="f-webhook">Failure alert webhook</label></div>
@@ -1050,8 +949,7 @@ function renderDashboardPage(payload: {
         GITHUB_APP_PRIVATE_KEY: ['GitHub App Key', 'Signs GitHub API requests as your bot'],
         GITHUB_WEBHOOK_SECRET: ['Webhook Verification', 'Verifies incoming GitHub webhook payloads'],
         RUNNER_TOKEN: ['Runner Authentication', 'Authenticates connected self-hosted runners'],
-        ADMIN_TOKEN: ['Access Token Sign-In', 'Optional token password for this dashboard'],
-        GITHUB_OAUTH_CLIENT_SECRET: ['GitHub Sign-In', 'Allows admins to sign in with their GitHub account']
+        GITHUB_OAUTH_CLIENT_SECRET: ['GitHub Sign-In', 'Authenticates dashboard admins via GitHub OAuth']
       };
 
       function showBanner(msg, isError) {
@@ -1954,6 +1852,21 @@ function renderDashboardPage(payload: {
         document.getElementById('f-diagrams').checked = (eff.DIAGRAMS || 'off') === 'on';
         document.getElementById('f-branch').value = eff.DIAGRAM_BRANCH || 'pr-review-bot-assets';
         document.getElementById('f-admin-users').value = eff.ADMIN_USERS || '';
+        var adminUsersInput = document.getElementById('f-admin-users');
+        var adminUsersHint = document.getElementById('admin-users-hint');
+        var ro = cfg.readonly || {};
+        if (adminUsersInput && adminUsersHint) {
+          if (ro.appOwner && ro.appOwnerType === 'User') {
+            adminUsersInput.placeholder = '@' + ro.appOwner + ' (App owner default)';
+            adminUsersHint.textContent = 'Leave blank to allow only the App owner (@' + ro.appOwner + '). Or enter comma-separated GitHub usernames.';
+          } else if (ro.appOwnerType === 'Organization') {
+            adminUsersInput.placeholder = 'alice, bob (required for org App)';
+            adminUsersHint.textContent = 'Organization-owned Apps require explicit personal GitHub usernames allowed to sign in.';
+          } else {
+            adminUsersInput.placeholder = 'App owner by default (or alice, bob)';
+            adminUsersHint.textContent = 'Comma-separated GitHub usernames allowed to sign in with GitHub (blank defaults to a personal App owner).';
+          }
+        }
         document.getElementById('f-webhook').value = eff.NOTIFY_WEBHOOK || '';
         var ownerAddEl = document.getElementById('f-owner-add');
         if (ownerAddEl) ownerAddEl.value = '';
@@ -2238,21 +2151,17 @@ export async function handleAdmin(
     return new Response('not found', { status: 404 });
   }
 
-  const tokenSecret = adminSecret(env);
-  const authSource = adminAuthSource(env);
+  if (!hasOAuthClient(env)) return new Response('not found', { status: 404 });
   const effectiveAdminUsers = await fetchEffectiveAdminUsers(env, hub);
-  const oauthEnabled = isGitHubOAuthEnabled(env, effectiveAdminUsers);
-  if (!tokenSecret && !oauthEnabled) return new Response('not found', { status: 404 });
+  if (!isGitHubOAuthEnabled(env, effectiveAdminUsers)) return new Response('not found', { status: 404 });
 
-  const oauthPartial = isGitHubOAuthPartial(env, oauthEnabled);
   const url = new URL(req.url);
   const path = url.pathname === '/admin/' ? '/admin' : url.pathname;
   const isHttps = url.protocol === 'https:';
   const loginPage = (error?: string, status = 200, headers?: Record<string, string>): Response =>
-    htmlResponse(renderLoginPage({ authSource, oauthEnabled, oauthPartial, error }), { status, headers });
+    htmlResponse(renderLoginPage({ error }), { status, headers });
 
   if (path === '/admin/oauth/login') {
-    if (!oauthEnabled) return new Response('not found', { status: 404 });
     if (req.method !== 'GET') return new Response('method not allowed', { status: 405 });
     if (!checkSameOrigin(req, url)) return new Response('forbidden', { status: 403 });
     const dest = (req.headers.get('sec-fetch-dest') || '').toLowerCase();
@@ -2272,7 +2181,6 @@ export async function handleAdmin(
   }
 
   if (path === '/admin/oauth/callback') {
-    if (!oauthEnabled) return new Response('not found', { status: 404 });
     if (req.method !== 'GET') return new Response('method not allowed', { status: 405 });
 
     const state = url.searchParams.get('state') || '';
@@ -2386,34 +2294,6 @@ export async function handleAdmin(
     return new Response(null, { status: 303, headers });
   }
 
-  if (path === '/admin/login') {
-    if (req.method !== 'POST') return new Response('method not allowed', { status: 405 });
-    if (!tokenSecret) {
-      return loginPage('Token sign-in is not configured; use Sign in with GitHub.', 403);
-    }
-    if (!checkSameOrigin(req, url)) {
-      return loginPage('Cross-origin sign-in is not allowed.', 403);
-    }
-    let form: FormData;
-    try {
-      form = await req.formData();
-    } catch {
-      return loginPage('Invalid form submission.', 400);
-    }
-    const token = String(form.get('token') ?? '').trim();
-    if (!safeEqual(token, tokenSecret)) {
-      return loginPage('Invalid token.', 401);
-    }
-    const session = await createSessionCookieValue(tokenSecret);
-    return new Response(null, {
-      status: 303,
-      headers: securityHeaders({
-        location: '/admin',
-        'set-cookie': sessionCookieHeader(session.value, isHttps, SESSION_TTL_SEC),
-      }),
-    });
-  }
-
   const session = await resolveAdminSession(req, env, effectiveAdminUsers);
 
   if (path === '/admin/logout') {
@@ -2455,7 +2335,6 @@ export async function handleAdmin(
         state: hubState,
         secrets: secretStatus(env),
         aiSecrets,
-        authSource,
         authLabel: session.label,
         authUser: session.login,
         csrf,
@@ -2476,7 +2355,6 @@ export async function handleAdmin(
       config: hubState.config,
       secrets: secretStatus(env),
       aiSecrets,
-      authSource,
       authLabel: session.label,
       authUser: session.login,
     });

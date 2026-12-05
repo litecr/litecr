@@ -2,19 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import {
-  adminAuthSource,
   adminGitHubUsers,
-  adminSecret,
   canRouteAdmin,
   createOAuthSessionCookieValue,
-  createSessionCookieValue,
   deriveCsrfToken,
   handleAdmin,
   isAdminEnabled,
   isGitHubOAuthEnabled,
   secretStatus,
   verifyOAuthSessionCookieValue,
-  verifySessionCookieValue,
   type AdminHubState,
 } from '../worker/src/admin.ts';
 import {
@@ -22,10 +18,13 @@ import {
   AI_SECRET_KEYS,
   envDefaultsSnapshot,
   formatAllowedOwners,
+  isAppOwnerCacheFresh,
   isOwnerAllowed,
   mergeValidatedOverrides,
+  normalizeAppOwnerResponse,
   parseAdminUserLogins,
   parseAllowedOwners,
+  parseCachedAppOwnerInfo,
   repoOwner,
   sanitizeStoredOverrides,
   settings,
@@ -60,6 +59,7 @@ function sampleHubState(
   aiEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = {},
   aiUnreadable: readonly AiSecretKey[] = [],
   appOwner = 'stkevintan',
+  appOwnerType: 'User' | 'Organization' | '' = appOwner ? 'User' : '',
 ): AdminHubState {
   const defaults = envDefaultsSnapshot(env);
   const eff = settings({ BOT_SLUG: 'sayu-bot', GITHUB_APP_ID: '12345', ...env }, overrides);
@@ -102,6 +102,7 @@ function sampleHubState(
         botSlug: eff.bot,
         appId: eff.appId,
         appOwner,
+        appOwnerType,
         githubApi: eff.api,
         oauthClientId: (env.GITHUB_OAUTH_CLIENT_ID || '').trim(),
       },
@@ -115,13 +116,28 @@ function createFakeHub(
   init?: {
     overrides?: RuntimeSettingsOverrides;
     aiUnreadable?: AiSecretKey[];
+    appOwner?: string;
+    appOwnerType?: 'User' | 'Organization' | '';
   },
 ) {
   let overrides: RuntimeSettingsOverrides = { ...(init?.overrides || {}) };
   let aiEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = {};
   let aiValues: Partial<Record<AiSecretKey, string>> = {};
   let aiUnreadable: AiSecretKey[] = [...(init?.aiUnreadable || [])];
+  const appOwner = init?.appOwner !== undefined ? init.appOwner : 'stkevintan';
+  const appOwnerType: 'User' | 'Organization' | '' = init?.appOwnerType !== undefined
+    ? init.appOwnerType
+    : (appOwner ? 'User' : '');
   let reconcileCalls = 0;
+
+  const resolveAdminUsers = (ov: RuntimeSettingsOverrides) => {
+    const hasOverride = Object.prototype.hasOwnProperty.call(ov, 'ADMIN_USERS');
+    const explicit = parseAdminUserLogins(hasOverride ? ov.ADMIN_USERS : env.ADMIN_USERS);
+    if (explicit.length > 0) return { hasOverride, users: explicit, isDefault: false };
+    if (appOwner && appOwnerType === 'User') return { hasOverride, users: [appOwner], isDefault: true };
+    return { hasOverride, users: [] as string[], isDefault: true };
+  };
+
   return {
     get overrides() { return overrides; },
     get aiEnvelopes() { return aiEnvelopes; },
@@ -131,14 +147,17 @@ function createFakeHub(
       const req = input instanceof Request ? input : new Request(String(input), init);
       const url = new URL(req.url);
       if (url.pathname === '/admin/auth-config' && req.method === 'GET') {
-        const hasOverride = Object.prototype.hasOwnProperty.call(overrides, 'ADMIN_USERS');
+        const res = resolveAdminUsers(overrides);
         return Response.json({
-          hasOverride,
-          adminUsers: parseAdminUserLogins(hasOverride ? overrides.ADMIN_USERS : env.ADMIN_USERS),
+          hasOverride: res.hasOverride,
+          adminUsers: res.users,
+          isDefault: res.isDefault,
+          appOwner,
+          appOwnerType,
         });
       }
       if (url.pathname === '/admin/state' && req.method === 'GET') {
-        return Response.json(sampleHubState(overrides, env, aiEnvelopes, aiUnreadable));
+        return Response.json(sampleHubState(overrides, env, aiEnvelopes, aiUnreadable, appOwner, appOwnerType));
       }
       if (url.pathname === '/admin/settings' && req.method === 'POST') {
         const body = await req.json() as { reset?: boolean; patch?: Record<string, unknown>; actorLogin?: unknown };
@@ -151,10 +170,9 @@ function createFakeHub(
             assertBaseUrlOverridesHaveKeys(next, aiValues, touchedBaseUrls);
           }
           if (actor) {
-            const hasOverride = Object.prototype.hasOwnProperty.call(next, 'ADMIN_USERS');
-            const nextUsers = parseAdminUserLogins(hasOverride ? next.ADMIN_USERS : env.ADMIN_USERS);
-            if (!nextUsers.includes(actor)) {
-              const action = body.reset ? 'resetting ADMIN_USERS to env defaults' : 'removing your own GitHub account';
+            const nextRes = resolveAdminUsers(next);
+            if (!nextRes.users.includes(actor)) {
+              const action = body.reset ? 'resetting ADMIN_USERS to defaults' : 'removing your own GitHub account';
               return Response.json(
                 { error: `Cannot complete ${action}: @${actor} would lose GitHub OAuth access.` },
                 { status: 400 },
@@ -169,7 +187,7 @@ function createFakeHub(
           }
           return Response.json({
             ok: true,
-            config: sampleHubState(overrides, env, aiEnvelopes, aiUnreadable).config,
+            config: sampleHubState(overrides, env, aiEnvelopes, aiUnreadable, appOwner, appOwnerType).config,
             aiSecrets: aiSecretStatus(env, aiEnvelopes, aiUnreadable),
           });
         } catch (err) {
@@ -250,7 +268,7 @@ function createFakeHub(
           overrides = nextOverrides;
           return Response.json({
             ok: true,
-            config: sampleHubState(overrides, env, aiEnvelopes, aiUnreadable).config,
+            config: sampleHubState(overrides, env, aiEnvelopes, aiUnreadable, appOwner, appOwnerType).config,
             aiSecrets: aiSecretStatus(env, aiEnvelopes, aiUnreadable),
           });
         } catch (err) {
@@ -266,20 +284,29 @@ function createFakeHub(
   };
 }
 
-test('isAdminEnabled and adminAuthSource enforce fail-closed token gating', () => {
+async function makeOAuthSession(env: WorkerEnvVars, login = 'stkevintan') {
+  const secret = env.GITHUB_OAUTH_CLIENT_SECRET!;
+  const sess = await createOAuthSessionCookieValue(secret, login);
+  const csrf = await deriveCsrfToken(secret, sess.nonce);
+  return { sess, cookie: `litecr_admin_session=${sess.value}`, csrf };
+}
+
+test('isAdminEnabled and canRouteAdmin require GitHub OAuth and never fall back to RUNNER_TOKEN', () => {
   assert.equal(isAdminEnabled({}), false);
-  assert.equal(adminAuthSource({}), 'none');
-  assert.equal(isAdminEnabled({ RUNNER_TOKEN: '   ' }), false);
+  assert.equal(canRouteAdmin({}), false);
+  assert.equal(isAdminEnabled({ RUNNER_TOKEN: 'rt-secret' }), false, 'RUNNER_TOKEN must never enable /admin');
+  assert.equal(canRouteAdmin({ RUNNER_TOKEN: 'rt-secret' }), false, 'RUNNER_TOKEN must never route /admin');
 
-  assert.equal(isAdminEnabled({ RUNNER_TOKEN: 'rt-secret' }), true);
-  assert.equal(adminSecret({ RUNNER_TOKEN: 'rt-secret' }), 'rt-secret');
-  assert.equal(adminAuthSource({ RUNNER_TOKEN: 'rt-secret' }), 'RUNNER_TOKEN');
-
-  assert.equal(adminSecret({ RUNNER_TOKEN: 'rt-secret', ADMIN_TOKEN: 'adm-secret' }), 'adm-secret');
-  assert.equal(adminAuthSource({ RUNNER_TOKEN: 'rt-secret', ADMIN_TOKEN: 'adm-secret' }), 'ADMIN_TOKEN');
-
-  assert.equal(isAdminEnabled({ RUNNER_TOKEN: 'rt-secret', ADMIN_ENABLED: 'off' }), false);
-  assert.equal(isAdminEnabled({ ADMIN_TOKEN: 'adm-secret', ADMIN_ENABLED: 'OFF' }), false);
+  const clientOnly: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.abc',
+    GITHUB_OAUTH_CLIENT_SECRET: 'sec-1',
+  };
+  assert.equal(canRouteAdmin(clientOnly), true);
+  assert.equal(isAdminEnabled(clientOnly), false, 'empty effective admin list fails closed');
+  assert.equal(isAdminEnabled(clientOnly, ['stkevintan']), true, 'resolved personal App owner enables /admin');
+  assert.equal(isAdminEnabled({ ...clientOnly, ADMIN_USERS: 'stkevintan' }), true);
+  assert.equal(isAdminEnabled({ ...clientOnly, ADMIN_USERS: 'stkevintan', ADMIN_ENABLED: 'off' }), false);
+  assert.equal(canRouteAdmin({ ...clientOnly, ADMIN_ENABLED: 'OFF' }), false);
 });
 
 test('secretStatus reports only root Worker secrets as booleans and never leaks values', () => {
@@ -295,7 +322,7 @@ test('secretStatus reports only root Worker secrets as booleans and never leaks 
   assert.ok(!serialized.includes('sk-ant-secret-value'));
   assert.deepEqual(
     items.map(i => i.name),
-    ['GITHUB_APP_PRIVATE_KEY', 'GITHUB_WEBHOOK_SECRET', 'RUNNER_TOKEN', 'ADMIN_TOKEN', 'GITHUB_OAUTH_CLIENT_SECRET'],
+    ['GITHUB_APP_PRIVATE_KEY', 'GITHUB_WEBHOOK_SECRET', 'RUNNER_TOKEN', 'GITHUB_OAUTH_CLIENT_SECRET'],
   );
   assert.equal(items.find(i => i.name === 'GITHUB_APP_PRIVATE_KEY')?.configured, true);
   assert.equal(items.find(i => i.name === 'GITHUB_WEBHOOK_SECRET')?.configured, false);
@@ -305,19 +332,6 @@ test('secretStatus reports only root Worker secrets as booleans and never leaks 
   assert.ok(!aiSerialized.includes('sk-ant-secret-value'));
   assert.equal(aiItems.find(i => i.keyName === 'ANTHROPIC_API_KEY')?.source, 'env');
   assert.equal(aiItems.find(i => i.keyName === 'OPENAI_API_KEY')?.source, 'none');
-});
-
-test('session cookie HMAC verification detects expiry, tampering, and secret rotation', async () => {
-  const now = 1_700_000_000;
-  const created = await createSessionCookieValue('secret-1', now);
-  const ok = await verifySessionCookieValue(created.value, 'secret-1', now + 60);
-  assert.ok(ok);
-  assert.equal(ok.nonce, created.nonce);
-
-  assert.equal(await verifySessionCookieValue(created.value, 'secret-2', now + 60), null, 'secret rotation invalidates cookie');
-  assert.equal(await verifySessionCookieValue(created.value, 'secret-1', created.exp + 1), null, 'expired cookie rejected');
-  assert.equal(await verifySessionCookieValue(created.value.slice(0, -1) + (created.value.endsWith('0') ? '1' : '0'), 'secret-1', now + 60), null, 'tampered signature rejected');
-  assert.equal(await verifySessionCookieValue('malformed', 'secret-1', now + 60), null);
 });
 
 test('validators enforce strict bounds on authors, webhooks, and provider JSON', () => {
@@ -449,61 +463,41 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
     BOT_SLUG: 'sayu-bot',
     GITHUB_APP_ID: '12345',
     RUNNER_TOKEN: 'runner-secret-xyz',
-    ADMIN_TOKEN: 'admin-secret-999',
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.testclient',
+    GITHUB_OAUTH_CLIENT_SECRET: 'oauth-secret-999',
+    ADMIN_USERS: 'stkevintan',
     ANTHROPIC_API_KEY: 'sk-ant-do-not-leak',
     CHECK: 'info',
   };
   const fakeHub = createFakeHub(env);
 
-  // Disabled when no token
-  const disabled = await handleAdmin(new Request('https://bot.example.com/admin'), {}, fakeHub);
-  assert.equal(disabled.status, 404);
+  // Disabled when GitHub OAuth is not configured (even if RUNNER_TOKEN is set)
+  assert.equal((await handleAdmin(new Request('https://bot.example.com/admin'), {}, fakeHub)).status, 404);
+  assert.equal((await handleAdmin(new Request('https://bot.example.com/admin'), { RUNNER_TOKEN: 'runner-secret-xyz' }, fakeHub)).status, 404);
 
-  // Unauthenticated GET /admin shows login page; API returns 401
+  // Unauthenticated GET /admin shows GitHub-only login page; API returns 401
   const loginPage = await handleAdmin(new Request('https://bot.example.com/admin'), env, fakeHub);
   assert.equal(loginPage.status, 200);
   const loginHtml = await loginPage.text();
   assert.match(loginHtml, /LiteCR — Sign In/);
+  assert.match(loginHtml, /Sign in with GitHub/);
+  assert.ok(!loginHtml.includes('action="/admin/login"'));
+  assert.ok(!loginHtml.includes('name="token"'));
   assert.equal(loginPage.headers.get('cache-control'), 'no-store');
   assert.equal(loginPage.headers.get('x-frame-options'), 'DENY');
 
   const unauthApi = await handleAdmin(new Request('https://bot.example.com/admin/api/state'), env, fakeHub);
   assert.equal(unauthApi.status, 401);
 
-  // Cross-origin login blocked
-  const crossLogin = await handleAdmin(new Request('https://bot.example.com/admin/login', {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://evil.example' },
-    body: new URLSearchParams({ token: 'admin-secret-999' }),
-  }), env, fakeHub);
-  assert.equal(crossLogin.status, 403);
-
-  // Wrong token rejected (including RUNNER_TOKEN when ADMIN_TOKEN is set)
-  const badLogin = await handleAdmin(new Request('https://bot.example.com/admin/login', {
+  // Legacy POST /admin/login endpoint is removed (404)
+  const removedLogin = await handleAdmin(new Request('https://bot.example.com/admin/login', {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://bot.example.com' },
     body: new URLSearchParams({ token: 'runner-secret-xyz' }),
   }), env, fakeHub);
-  assert.equal(badLogin.status, 401);
+  assert.equal(removedLogin.status, 404);
 
-  // Valid login sets HttpOnly Secure SameSite=Lax cookie
-  const goodLogin = await handleAdmin(new Request('https://bot.example.com/admin/login', {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://bot.example.com' },
-    body: new URLSearchParams({ token: 'admin-secret-999' }),
-  }), env, fakeHub);
-  assert.equal(goodLogin.status, 303);
-  assert.equal(goodLogin.headers.get('location'), '/admin');
-  const setCookie = goodLogin.headers.get('set-cookie') || '';
-  assert.match(setCookie, /HttpOnly/);
-  assert.match(setCookie, /Secure/);
-  assert.match(setCookie, /SameSite=Lax/);
-  assert.match(setCookie, /Path=\/admin/);
-  const cookiePair = setCookie.split(';')[0]!;
-  const cookieVal = cookiePair.slice('litecr_admin_session='.length);
-  const verified = await verifySessionCookieValue(cookieVal, 'admin-secret-999');
-  assert.ok(verified);
-  const csrf = await deriveCsrfToken('admin-secret-999', verified.nonce);
+  const { cookie: cookiePair, csrf } = await makeOAuthSession(env, 'stkevintan');
 
   // Authenticated GET /admin renders dashboard without leaking secrets or unescaped script tags
   const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', {
@@ -513,6 +507,7 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   const dashHtml = await dashRes.text();
   assert.ok(dashHtml.includes('Review Behavior'));
   assert.ok(dashHtml.includes('Execution &amp; AI Model'));
+  assert.ok(dashHtml.includes('@stkevintan'));
   assert.ok(!dashHtml.includes('sk-ant-do-not-leak'));
   // Ensure raw env-var names are not shown as user-facing form labels
   const htmlBeforeScript = dashHtml.split('<script')[0] ?? dashHtml;
@@ -521,7 +516,7 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   assert.ok(!htmlBeforeScript.includes('ADMIN_USERS'));
   assert.ok(!htmlBeforeScript.includes('ANTHROPIC_API_KEY'));
   assert.ok(!htmlBeforeScript.includes('PROVIDER (JSON)'));
-  assert.ok(!dashHtml.includes('admin-secret-999'));
+  assert.ok(!dashHtml.includes('oauth-secret-999'));
   assert.ok(!dashHtml.includes('<script>alert(1)</script>'), 'script tag in task detail must be escaped');
 
   // Missing CSRF on settings POST returns 403
@@ -645,10 +640,21 @@ test('OAuth session cookie verifies user allowlist, expiry, secret rotation, and
     null,
     'expired OAuth session rejected',
   );
-  // Domain separation: v1 token cookie cannot verify as OAuth cookie and vice versa
-  const v1 = await createSessionCookieValue('oauth-secret-1', now);
-  assert.equal(await verifyOAuthSessionCookieValue(v1.value, 'oauth-secret-1', ['stkevintan'], now + 1), null);
-  assert.equal(await verifySessionCookieValue(created.value, 'oauth-secret-1', now + 1), null);
+  assert.equal(
+    await verifyOAuthSessionCookieValue(
+      created.value.slice(0, -1) + (created.value.endsWith('0') ? '1' : '0'),
+      'oauth-secret-1',
+      ['stkevintan'],
+      now + 1,
+    ),
+    null,
+    'tampered signature rejected',
+  );
+  // Legacy v1 token cookie format is rejected
+  assert.equal(
+    await verifyOAuthSessionCookieValue(`${created.exp}.${created.nonce}.${'a'.repeat(64)}`, 'oauth-secret-1', ['stkevintan'], now + 1),
+    null,
+  );
 });
 
 test('handleAdmin GitHub OAuth flow: redirect, state CSRF, allowlist, session, API, revocation, and logout', async () => {
@@ -676,7 +682,7 @@ test('handleAdmin GitHub OAuth flow: redirect, state CSRF, allowlist, session, A
     headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://bot.example.com' },
     body: new URLSearchParams({ token: 'anything' }),
   }), env, fakeHub);
-  assert.equal(tokenBlocked.status, 403);
+  assert.equal(tokenBlocked.status, 404);
 
   // Non-document and cross-site requests to /admin/oauth/login blocked
   const imgDest = await handleAdmin(new Request('https://bot.example.com/admin/oauth/login', {
@@ -826,10 +832,11 @@ test('handleAdmin GitHub OAuth flow: redirect, state CSRF, allowlist, session, A
   assert.equal(saveRes.status, 200);
 
   // Removing user from ADMIN_USERS immediately revokes active OAuth session
+  const revokedEnv = { ...env, ADMIN_USERS: 'someone-else' };
   const revokedRes = await handleAdmin(
     new Request('https://bot.example.com/admin/api/state', { headers: { cookie: cookiePair } }),
-    { ...env, ADMIN_USERS: 'someone-else' },
-    fakeHub,
+    revokedEnv,
+    createFakeHub(revokedEnv),
   );
   assert.equal(revokedRes.status, 401);
 
@@ -974,27 +981,163 @@ test('dynamic ADMIN_USERS override supports live add/revoke and prevents GitHub 
   );
   assert.equal(bobRevoked.status, 401);
 
-  // canRouteAdmin allows OAuth-client-configured Worker through to Hub, while handleAdmin stays 404 if allowlist is empty
+  // canRouteAdmin allows OAuth-client-configured Worker through to Hub, while handleAdmin stays 404 when no owner or ADMIN_USERS is available
   const oauthNoUsersEnv: WorkerEnvVars = {
     GITHUB_OAUTH_CLIENT_ID: 'Iv1.testclient',
     GITHUB_OAUTH_CLIENT_SECRET: 'gh-client-secret-live',
   };
   assert.equal(canRouteAdmin(oauthNoUsersEnv), true);
   assert.equal(canRouteAdmin({ ...oauthNoUsersEnv, ADMIN_ENABLED: 'off' }), false);
-  const disabledRes = await handleAdmin(new Request('https://bot.example.com/admin'), oauthNoUsersEnv, createFakeHub(oauthNoUsersEnv));
+  const disabledRes = await handleAdmin(
+    new Request('https://bot.example.com/admin'),
+    oauthNoUsersEnv,
+    createFakeHub(oauthNoUsersEnv, { appOwner: '', appOwnerType: '' }),
+  );
   assert.equal(disabledRes.status, 404);
+});
+
+test('blank ADMIN_USERS defaults to personal App owner (User) and fails closed for Organization Apps', async () => {
+  const env: WorkerEnvVars = {
+    BOT_SLUG: 'sayu-bot',
+    GITHUB_APP_ID: '12345',
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.testclient',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-owner-default',
+  };
+
+  // 1. Personal User App owner is authorized automatically when ADMIN_USERS is blank
+  const personalHub = createFakeHub(env, { appOwner: 'stkevintan', appOwnerType: 'User' });
+  const loginRes = await handleAdmin(new Request('https://bot.example.com/admin'), env, personalHub);
+  assert.equal(loginRes.status, 200);
+
+  const ownerAuth = await makeOAuthSession(env, 'stkevintan');
+  const strangerAuth = await makeOAuthSession(env, 'stranger');
+
+  const ownerState = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: ownerAuth.cookie } }),
+    env,
+    personalHub,
+  );
+  assert.equal(ownerState.status, 200);
+
+  const strangerState = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: strangerAuth.cookie } }),
+    env,
+    personalHub,
+  );
+  assert.equal(strangerState.status, 401);
+
+  // Owner adds a collaborator, collaborator can sign in, then owner clears ADMIN_USERS back to default ("")
+  const addCollab = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie: ownerAuth.cookie, 'x-csrf-token': ownerAuth.csrf },
+    body: JSON.stringify({ ADMIN_USERS: 'stkevintan, collab' }),
+  }), env, personalHub);
+  assert.equal(addCollab.status, 200);
+
+  const collabAuth = await makeOAuthSession(env, 'collab');
+  // Collaborator cannot clear ADMIN_USERS (would fall back to personal App owner only and lock collaborator out)
+  const collabClear = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie: collabAuth.cookie, 'x-csrf-token': collabAuth.csrf },
+    body: JSON.stringify({ ADMIN_USERS: '' }),
+  }), env, personalHub);
+  assert.equal(collabClear.status, 400);
+  assert.match(await collabClear.text(), /@collab/);
+
+  // Personal App owner CAN clear ADMIN_USERS back to default (""), revoking collaborator while keeping owner access
+  const ownerClear = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie: ownerAuth.cookie, 'x-csrf-token': ownerAuth.csrf },
+    body: JSON.stringify({ ADMIN_USERS: '' }),
+  }), env, personalHub);
+  assert.equal(ownerClear.status, 200);
+
+  const collabRevoked = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: collabAuth.cookie } }),
+    env,
+    personalHub,
+  );
+  assert.equal(collabRevoked.status, 401);
+
+  // 2. Organization-owned App fails closed (404) when ADMIN_USERS is blank
+  const orgHub = createFakeHub(env, { appOwner: 'litecr', appOwnerType: 'Organization' });
+  const orgDisabled = await handleAdmin(new Request('https://bot.example.com/admin'), env, orgHub);
+  assert.equal(orgDisabled.status, 404);
+
+  // Even an explicit session forged with the org name is rejected
+  const orgNameAuth = await makeOAuthSession(env, 'litecr');
+  const orgState = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: orgNameAuth.cookie } }),
+    env,
+    orgHub,
+  );
+  assert.equal(orgState.status, 404);
+
+  // With explicit ADMIN_USERS on an org App, admin works, and clearing ADMIN_USERS is blocked (anti-lockout)
+  const orgEnv: WorkerEnvVars = { ...env, ADMIN_USERS: 'alice' };
+  const orgHubExplicit = createFakeHub(orgEnv, { appOwner: 'litecr', appOwnerType: 'Organization' });
+  const aliceAuth = await makeOAuthSession(orgEnv, 'alice');
+  const aliceOk = await handleAdmin(
+    new Request('https://bot.example.com/admin/api/state', { headers: { cookie: aliceAuth.cookie } }),
+    orgEnv,
+    orgHubExplicit,
+  );
+  assert.equal(aliceOk.status, 200);
+
+  const aliceClear = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie: aliceAuth.cookie, 'x-csrf-token': aliceAuth.csrf },
+    body: JSON.stringify({ ADMIN_USERS: '' }),
+  }), orgEnv, orgHubExplicit);
+  assert.equal(aliceClear.status, 400);
+  assert.match(await aliceClear.text(), /@alice/);
+});
+
+test('app_owner cache preserves 24h TTL for non-User/Org owner types (e.g. Enterprise) while refreshing legacy entries', () => {
+  const TTL = 24 * 60 * 60 * 1000;
+  const t0 = 1_700_000_000_000;
+
+  // Legacy cache entry (written before v:2, no type field) parses login for ALLOWED_OWNERS but is NOT fresh
+  const legacyRaw = JSON.stringify({ appId: '12345', login: 'stkevintan', at: t0 });
+  const legacy = parseCachedAppOwnerInfo(legacyRaw, '12345');
+  assert.ok(legacy);
+  assert.equal(legacy.login, 'stkevintan');
+  assert.equal(legacy.type, '');
+  assert.equal(legacy.typeKnown, false);
+  assert.equal(isAppOwnerCacheFresh(legacy, TTL, t0 + 1000), false, 'legacy entry without v:2 must refresh once');
+
+  // Enterprise-owned App: GET /app returns owner.type = "Enterprise" -> normalized to type: "" with v:2
+  const enterprise = normalizeAppOwnerResponse('12345', { owner: { login: 'Acme-Ent', type: 'Enterprise' } }, t0);
+  assert.ok(enterprise);
+  assert.equal(enterprise.login, 'acme-ent');
+  assert.equal(enterprise.type, '');
+  assert.equal(enterprise.typeKnown, true);
+  const entSerialized = JSON.stringify({ v: enterprise.v, appId: enterprise.appId, login: enterprise.login, type: enterprise.type, at: enterprise.at });
+  const entReloaded = parseCachedAppOwnerInfo(entSerialized, '12345');
+  assert.ok(entReloaded);
+  assert.equal(entReloaded.type, '');
+  assert.equal(entReloaded.typeKnown, true);
+  assert.equal(isAppOwnerCacheFresh(entReloaded, TTL, t0 + 60_000), true, 'v:2 Enterprise entry stays cached for full TTL');
+  assert.equal(isAppOwnerCacheFresh(entReloaded, TTL, t0 + TTL), false, 'expires after TTL');
+
+  // User-owned App stays fresh within TTL and mismatched appId returns null
+  const personal = normalizeAppOwnerResponse('12345', { owner: { login: 'StKevinTan', type: 'User' } }, t0);
+  assert.ok(personal);
+  assert.equal(personal.type, 'User');
+  const personalReloaded = parseCachedAppOwnerInfo(JSON.stringify(personal), '12345');
+  assert.equal(isAppOwnerCacheFresh(personalReloaded, TTL, t0 + 60_000), true);
+  assert.equal(parseCachedAppOwnerInfo(JSON.stringify(personal), '99999'), null);
 });
 
 test('POST /admin/api/ai-secrets encrypts write-only keys, updates Base URLs, clears individually, and never leaks plaintext', async () => {
   const env: WorkerEnvVars = {
-    ADMIN_TOKEN: 'adm-secret-ai-test',
     GITHUB_OAUTH_CLIENT_ID: 'Iv23-readonly-client-id',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-ai-test',
+    ADMIN_USERS: 'stkevintan',
     OPENAI_API_KEY: 'sk-openai-from-env',
   };
   const fakeHub = createFakeHub(env);
-  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
-  const cookie = `litecr_admin_session=${sess.value}`;
-  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+  const { cookie, csrf } = await makeOAuthSession(env);
 
   // CSRF check enforced
   const badCsrf = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
@@ -1079,7 +1222,9 @@ test('POST /admin/api/ai-secrets encrypts write-only keys, updates Base URLs, cl
 
 test('buildEffectiveModelEnv and admin endpoints prevent exfiltrating Worker env API keys via *_BASE_URL overrides', async () => {
   const env: WorkerEnvVars = {
-    ADMIN_TOKEN: 'adm-secret-base-url-guard',
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.base-url-guard',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-base-url-guard',
+    ADMIN_USERS: 'stkevintan',
     OPENAI_API_KEY: 'sk-openai-worker-secret',
     ANTHROPIC_API_KEY: 'sk-anthropic-worker-secret',
     ANTHROPIC_BASE_URL: 'https://corp-proxy.example.com/v1',
@@ -1125,9 +1270,7 @@ test('buildEffectiveModelEnv and admin endpoints prevent exfiltrating Worker env
 
   // Write-time enforcement through both /admin/api/ai-secrets and /admin/api/settings
   const fakeHub = createFakeHub(env);
-  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
-  const cookie = `litecr_admin_session=${sess.value}`;
-  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+  const { cookie, csrf } = await makeOAuthSession(env);
 
   const rejectAiUrlOnly = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
     method: 'POST',
@@ -1192,7 +1335,8 @@ test('buildEffectiveModelEnv and admin endpoints prevent exfiltrating Worker env
 
 test('orphaned *_BASE_URL override does not block unrelated settings or AI key saves', async () => {
   const env: WorkerEnvVars = {
-    ADMIN_TOKEN: 'adm-secret-rotated',
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.rotated',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-rotated',
     OPENAI_API_KEY: 'sk-openai-worker-secret',
     ADMIN_USERS: 'stkevintan, compromised-user',
   };
@@ -1200,9 +1344,7 @@ test('orphaned *_BASE_URL override does not block unrelated settings or AI key s
     overrides: { OPENAI_BASE_URL: 'https://stale-gateway.example.com/v1' },
     aiUnreadable: ['OPENAI_API_KEY'],
   });
-  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
-  const cookie = `litecr_admin_session=${sess.value}`;
-  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+  const { cookie, csrf } = await makeOAuthSession(env);
 
   // Runtime defense in depth still drops env OPENAI_API_KEY while OPENAI_BASE_URL is orphaned
   const effectiveEnv = buildEffectiveModelEnv(env, fakeHub.overrides, fakeHub.aiValues);
@@ -1243,12 +1385,13 @@ test('dashboard execution-mode editor round-trips hidden PROVIDER fields lossles
     editInput: { id: string; value: string },
   ): Promise<Record<string, unknown>> {
     const env: WorkerEnvVars = {
-      ADMIN_TOKEN: 'adm-secret-provider-rt',
+      GITHUB_OAUTH_CLIENT_ID: 'Iv1.provider-rt',
+      GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-provider-rt',
+      ADMIN_USERS: 'stkevintan',
       PROVIDER: JSON.stringify(initialProvider),
     };
     const fakeHub = createFakeHub(env);
-    const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
-    const cookie = `litecr_admin_session=${sess.value}`;
+    const { cookie } = await makeOAuthSession(env);
     const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
     assert.equal(dashRes.status, 200);
     const html = await dashRes.text();
@@ -1432,13 +1575,13 @@ test('dashboard execution-mode editor round-trips hidden PROVIDER fields lossles
 
 test('dashboard renders only the API key for the selected AI model and hides unrelated providers', async () => {
   const env: WorkerEnvVars = {
-    ADMIN_TOKEN: 'adm-secret-contextual-ai',
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.contextual-ai',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-contextual-ai',
+    ADMIN_USERS: 'stkevintan',
     PROVIDER: JSON.stringify({ type: 'worker', model: 'anthropic:claude-sonnet-5-5' }),
   };
   const fakeHub = createFakeHub(env);
-  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
-  const cookie = `litecr_admin_session=${sess.value}`;
-  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+  const { cookie, csrf } = await makeOAuthSession(env);
   const seedKeyRes = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
@@ -1670,11 +1813,13 @@ test('ALLOWED_OWNERS parsing, validation, policy evaluation, and override mergin
 });
 
 test('handleAdmin saves, validates, and resets ALLOWED_OWNERS', async () => {
-  const env: WorkerEnvVars = { ADMIN_TOKEN: 'adm-secret-owners' };
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.owners',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-owners',
+    ADMIN_USERS: 'stkevintan',
+  };
   const fakeHub = createFakeHub(env);
-  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
-  const cookie = `litecr_admin_session=${sess.value}`;
-  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+  const { cookie, csrf } = await makeOAuthSession(env);
 
   // Save list of owners
   const saveRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
@@ -1706,10 +1851,13 @@ test('handleAdmin saves, validates, and resets ALLOWED_OWNERS', async () => {
 });
 
 test('dashboard Allowed Owners chip editor preserves App owner default, adds orgs, supports *, and resets cleanly', async () => {
-  const env: WorkerEnvVars = { ADMIN_TOKEN: 'adm-secret-owners-ui' };
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.owners-ui',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-owners-ui',
+    ADMIN_USERS: 'stkevintan',
+  };
   const fakeHub = createFakeHub(env);
-  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
-  const cookie = `litecr_admin_session=${sess.value}`;
+  const { cookie } = await makeOAuthSession(env);
   const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
   assert.equal(dashRes.status, 200);
   const html = await dashRes.text();
@@ -1854,22 +2002,27 @@ test('dashboard Allowed Owners chip editor preserves App owner default, adds org
 });
 
 test('dashboard Allowed Owners chip editor warns before saving an owner-less list when App owner is undetected', async () => {
-  const env: WorkerEnvVars = { ADMIN_TOKEN: 'adm-secret-owners-no-app' };
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.owners-no-app',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-owners-no-app',
+    ADMIN_USERS: 'stkevintan',
+  };
   const fakeHub = {
     async fetch(input: string | URL | Request) {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
       if (url.pathname === '/admin/state') {
-        const st = sampleHubState({}, env);
-        st.config.readonly.appOwner = '';
+        const st = sampleHubState({}, env, {}, [], '', '');
         return Response.json(st);
       }
-      if (url.pathname === '/admin/auth-config') return Response.json({ adminUsers: [], hasAdminUsersOverride: false });
+      if (url.pathname === '/admin/auth-config') {
+        return Response.json({ hasOverride: false, adminUsers: ['stkevintan'], isDefault: false, appOwner: '', appOwnerType: '' });
+      }
       return Response.json({ ok: true });
     },
   } as unknown as Parameters<typeof handleAdmin>[2];
-  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const { cookie } = await makeOAuthSession(env);
   const dashRes = await handleAdmin(
-    new Request('https://bot.example.com/admin', { headers: { cookie: `litecr_admin_session=${sess.value}` } }),
+    new Request('https://bot.example.com/admin', { headers: { cookie } }),
     env,
     fakeHub,
   );

@@ -4,10 +4,9 @@
 // automatically disables /setup):
 //   GITHUB_WEBHOOK_SECRET   the App's webhook secret
 //   GITHUB_APP_PRIVATE_KEY  the App's private key (PEM as downloaded from GitHub)
-//   RUNNER_TOKEN                 shared with your runners (any long random string; also unlocks /admin)
-//   ADMIN_TOKEN                  (optional) dedicated password for the built-in /admin settings panel
+//   RUNNER_TOKEN                 shared with your runners (any long random string)
 //   GITHUB_OAUTH_CLIENT_SECRET   (optional) GitHub App Client Secret for "Sign in with GitHub" on /admin
-//                                (also set GITHUB_OAUTH_CLIENT_ID and ADMIN_USERS vars below)
+//                                (also set GITHUB_OAUTH_CLIENT_ID below; ADMIN_USERS defaults to the personal App owner)
 {
   "name": "litecr",
   "main": "src/index.ts",
@@ -21,7 +20,7 @@
     "BOT_SLUG": "my-review-bot",
     "GITHUB_APP_ID": "",
     "GITHUB_OAUTH_CLIENT_ID": "", // optional: GitHub App Client ID for /admin GitHub sign-in
-    "ADMIN_USERS": "", // optional: comma-separated GitHub logins allowed into /admin (fail-closed; blank disables OAuth)
+    "ADMIN_USERS": "", // optional: comma-separated GitHub logins allowed into /admin (blank = personal App owner; required for org-owned Apps)
     "ALLOWED_OWNERS": "", // optional: comma-separated GitHub users/orgs allowed to use the bot (blank = App owner only; "*" = all)
     "REVIEW_AUTHORS": "",
     "CHECK": "info",
