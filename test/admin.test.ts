@@ -18,10 +18,13 @@ import {
   AI_SECRET_KEYS,
   envDefaultsSnapshot,
   formatAllowedOwners,
+  isAppOwnerCacheFresh,
   isOwnerAllowed,
   mergeValidatedOverrides,
+  normalizeAppOwnerResponse,
   parseAdminUserLogins,
   parseAllowedOwners,
+  parseCachedAppOwnerInfo,
   repoOwner,
   sanitizeStoredOverrides,
   settings,
@@ -1088,6 +1091,42 @@ test('blank ADMIN_USERS defaults to personal App owner (User) and fails closed f
   }), orgEnv, orgHubExplicit);
   assert.equal(aliceClear.status, 400);
   assert.match(await aliceClear.text(), /@alice/);
+});
+
+test('app_owner cache preserves 24h TTL for non-User/Org owner types (e.g. Enterprise) while refreshing legacy entries', () => {
+  const TTL = 24 * 60 * 60 * 1000;
+  const t0 = 1_700_000_000_000;
+
+  // Legacy cache entry (written before v:2, no type field) parses login for ALLOWED_OWNERS but is NOT fresh
+  const legacyRaw = JSON.stringify({ appId: '12345', login: 'stkevintan', at: t0 });
+  const legacy = parseCachedAppOwnerInfo(legacyRaw, '12345');
+  assert.ok(legacy);
+  assert.equal(legacy.login, 'stkevintan');
+  assert.equal(legacy.type, '');
+  assert.equal(legacy.typeKnown, false);
+  assert.equal(isAppOwnerCacheFresh(legacy, TTL, t0 + 1000), false, 'legacy entry without v:2 must refresh once');
+
+  // Enterprise-owned App: GET /app returns owner.type = "Enterprise" -> normalized to type: "" with v:2
+  const enterprise = normalizeAppOwnerResponse('12345', { owner: { login: 'Acme-Ent', type: 'Enterprise' } }, t0);
+  assert.ok(enterprise);
+  assert.equal(enterprise.login, 'acme-ent');
+  assert.equal(enterprise.type, '');
+  assert.equal(enterprise.typeKnown, true);
+  const entSerialized = JSON.stringify({ v: enterprise.v, appId: enterprise.appId, login: enterprise.login, type: enterprise.type, at: enterprise.at });
+  const entReloaded = parseCachedAppOwnerInfo(entSerialized, '12345');
+  assert.ok(entReloaded);
+  assert.equal(entReloaded.type, '');
+  assert.equal(entReloaded.typeKnown, true);
+  assert.equal(isAppOwnerCacheFresh(entReloaded, TTL, t0 + 60_000), true, 'v:2 Enterprise entry stays cached for full TTL');
+  assert.equal(isAppOwnerCacheFresh(entReloaded, TTL, t0 + TTL), false, 'expires after TTL');
+
+  // User-owned App stays fresh within TTL and mismatched appId returns null
+  const personal = normalizeAppOwnerResponse('12345', { owner: { login: 'StKevinTan', type: 'User' } }, t0);
+  assert.ok(personal);
+  assert.equal(personal.type, 'User');
+  const personalReloaded = parseCachedAppOwnerInfo(JSON.stringify(personal), '12345');
+  assert.equal(isAppOwnerCacheFresh(personalReloaded, TTL, t0 + 60_000), true);
+  assert.equal(parseCachedAppOwnerInfo(JSON.stringify(personal), '99999'), null);
 });
 
 test('POST /admin/api/ai-secrets encrypts write-only keys, updates Base URLs, clears individually, and never leaks plaintext', async () => {

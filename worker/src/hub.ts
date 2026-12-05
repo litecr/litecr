@@ -15,9 +15,12 @@ import {
   AI_SECRET_KEYS,
   envDefaultsSnapshot,
   graphqlAuthorAllowed,
+  isAppOwnerCacheFresh,
   isOwnerAllowed,
   mergeValidatedOverrides,
+  normalizeAppOwnerResponse,
   parseAllowedOwners,
+  parseCachedAppOwnerInfo,
   reopenWaitMs,
   repoOwner,
   safeEqual,
@@ -27,6 +30,7 @@ import {
   validateAiSecretValue,
   type AiBaseUrlKey,
   type AiSecretKey,
+  type AppOwnerInfo,
   type RuntimeSettingsOverrides,
   type WorkerEnvVars,
   type WorkerSettings,
@@ -307,13 +311,6 @@ interface CheckRunOutcome {
   };
 }
 
-interface AppOwnerInfo {
-  appId: string;
-  login: string;
-  type: 'User' | 'Organization' | '';
-  at: number;
-}
-
 export class Hub extends DurableObject<WorkerEnv> {
   declare env: WorkerEnv;
   sql: SqlStorage;
@@ -412,19 +409,9 @@ export class Hub extends DurableObject<WorkerEnv> {
     if (!appId) return null;
     if (this.appOwnerCache && this.appOwnerCache.appId === appId) return this.appOwnerCache;
     const raw = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'app_owner'`).toArray()[0]?.v;
-    if (!raw) return null;
-    try {
-      const parsed = JSON.parse(raw) as { appId?: unknown; login?: unknown; type?: unknown; at?: unknown };
-      const login = typeof parsed.login === 'string' ? parsed.login.trim().toLowerCase() : '';
-      const type = parsed.type === 'User' || parsed.type === 'Organization' ? parsed.type : '';
-      const at = Number(parsed.at) || 0;
-      const check = parseAllowedOwners(login);
-      if (parsed.appId === appId && check.mode === 'list' && check.owners.length === 1) {
-        this.appOwnerCache = { appId, login: check.owners[0]!, type, at };
-        return this.appOwnerCache;
-      }
-    } catch {}
-    return null;
+    const parsed = parseCachedAppOwnerInfo(raw, appId);
+    if (parsed) this.appOwnerCache = parsed;
+    return parsed;
   }
 
   cachedAppOwner(): string {
@@ -439,20 +426,20 @@ export class Hub extends DurableObject<WorkerEnv> {
     const appId = this.cfg.appId;
     if (!appId || !this.env.GITHUB_APP_PRIVATE_KEY) return null;
     const cached = this.cachedAppOwnerInfo();
-    if (cached && cached.type && Date.now() - cached.at < APP_OWNER_TTL_MS) {
+    if (isAppOwnerCacheFresh(cached, APP_OWNER_TTL_MS)) {
       return cached;
     }
     if (this.appOwnerPending) return this.appOwnerPending;
     this.appOwnerPending = (async () => {
       try {
         const res = await this.app.request<{ owner?: { login?: string; type?: string } }>('GET', '/app');
-        const rawLogin = String(res?.owner?.login || '').trim().toLowerCase();
-        const rawType = res?.owner?.type === 'User' || res?.owner?.type === 'Organization' ? res.owner.type : '';
-        const check = parseAllowedOwners(rawLogin);
-        if (check.mode === 'list' && check.owners.length === 1) {
-          const entry: AppOwnerInfo = { appId, login: check.owners[0]!, type: rawType, at: Date.now() };
+        const entry = normalizeAppOwnerResponse(appId, res);
+        if (entry) {
           this.appOwnerCache = entry;
-          this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('app_owner', ?)`, JSON.stringify(entry));
+          this.sql.exec(
+            `INSERT OR REPLACE INTO kv (k, v) VALUES ('app_owner', ?)`,
+            JSON.stringify({ v: entry.v, appId: entry.appId, login: entry.login, type: entry.type, at: entry.at }),
+          );
           return entry;
         }
         return cached;
