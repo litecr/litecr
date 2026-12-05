@@ -531,7 +531,16 @@ export class Hub extends DurableObject<WorkerEnv> {
       ? mergeValidatedOverrides(baseOverrides, validatedBaseUrls, this.env)
       : baseOverrides;
 
-    assertBaseUrlOverridesHaveKeys(nextOverrides, nextValues);
+    const touchedBaseUrls = new Set<AiBaseUrlKey>(Object.keys(validatedBaseUrls) as AiBaseUrlKey[]);
+    for (const keyName of clearedKeys) {
+      const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+      if (spec) touchedBaseUrls.add(spec.baseUrlKey);
+    }
+    for (const keyName of encryptedUpdates.keys()) {
+      const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+      if (spec) touchedBaseUrls.add(spec.baseUrlKey);
+    }
+    assertBaseUrlOverridesHaveKeys(nextOverrides, nextValues, touchedBaseUrls);
 
     let nextCfg = this.cfg;
     let nextProvider = this.provider;
@@ -618,11 +627,13 @@ export class Hub extends DurableObject<WorkerEnv> {
         return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
       }
       try {
+        const patch = body.patch || {};
         const nextOverrides = body.reset
           ? {}
-          : mergeValidatedOverrides(this.overrides, body.patch || {}, this.env);
+          : mergeValidatedOverrides(this.overrides, patch, this.env);
         if (!body.reset) {
-          assertBaseUrlOverridesHaveKeys(nextOverrides, this.aiSecretValues);
+          const touchedBaseUrls = AI_BASE_URL_KEYS.filter(k => Object.prototype.hasOwnProperty.call(patch, k));
+          assertBaseUrlOverridesHaveKeys(nextOverrides, this.aiSecretValues, touchedBaseUrls);
         }
         const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
         if (actor) {

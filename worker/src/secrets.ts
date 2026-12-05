@@ -272,12 +272,16 @@ export function aiSecretStatus(
 
 // Prevent exfiltrating Cloudflare Worker env API keys to an admin-chosen Base URL host:
 // any active *_BASE_URL override in /admin requires an admin-saved encrypted API key override
-// for the same provider.
+// for the same provider. When `onlyKeys` is supplied, only those Base URL keys are checked so
+// an unrelated orphaned override (e.g. after secret rotation) cannot block other saves.
 export function assertBaseUrlOverridesHaveKeys(
   overrides: RuntimeSettingsOverrides,
   aiSecretValues: Partial<Record<AiSecretKey, string>>,
+  onlyKeys?: Iterable<AiBaseUrlKey>,
 ): void {
+  const filter = onlyKeys ? new Set<AiBaseUrlKey>(onlyKeys) : null;
   for (const spec of AI_PROVIDER_SPECS) {
+    if (filter && !filter.has(spec.baseUrlKey)) continue;
     if (!Object.prototype.hasOwnProperty.call(overrides, spec.baseUrlKey)) continue;
     const keyVal = (aiSecretValues[spec.keyName] || '').trim();
     if (!keyVal) {

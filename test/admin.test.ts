@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import vm from 'node:vm';
 import {
   adminAuthSource,
   adminGitHubUsers,
@@ -101,11 +102,17 @@ function sampleHubState(
   };
 }
 
-function createFakeHub(env: WorkerEnvVars) {
-  let overrides: RuntimeSettingsOverrides = {};
+function createFakeHub(
+  env: WorkerEnvVars,
+  init?: {
+    overrides?: RuntimeSettingsOverrides;
+    aiUnreadable?: AiSecretKey[];
+  },
+) {
+  let overrides: RuntimeSettingsOverrides = { ...(init?.overrides || {}) };
   let aiEnvelopes: Partial<Record<AiSecretKey, EncryptedSecretEnvelope>> = {};
   let aiValues: Partial<Record<AiSecretKey, string>> = {};
-  let aiUnreadable: AiSecretKey[] = [];
+  let aiUnreadable: AiSecretKey[] = [...(init?.aiUnreadable || [])];
   let reconcileCalls = 0;
   return {
     get overrides() { return overrides; },
@@ -129,9 +136,11 @@ function createFakeHub(env: WorkerEnvVars) {
         const body = await req.json() as { reset?: boolean; patch?: Record<string, unknown>; actorLogin?: unknown };
         const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
         try {
-          const next = body.reset ? {} : mergeValidatedOverrides(overrides, body.patch || {}, env);
+          const patch = body.patch || {};
+          const next = body.reset ? {} : mergeValidatedOverrides(overrides, patch, env);
           if (!body.reset) {
-            assertBaseUrlOverridesHaveKeys(next, aiValues);
+            const touchedBaseUrls = AI_BASE_URL_KEYS.filter(k => Object.prototype.hasOwnProperty.call(patch, k));
+            assertBaseUrlOverridesHaveKeys(next, aiValues, touchedBaseUrls);
           }
           if (actor) {
             const hasOverride = Object.prototype.hasOwnProperty.call(next, 'ADMIN_USERS');
@@ -216,7 +225,16 @@ function createFakeHub(env: WorkerEnvVars) {
           const nextOverrides = Object.keys(validatedBaseUrls).length > 0
             ? mergeValidatedOverrides(baseOverrides, validatedBaseUrls, env)
             : baseOverrides;
-          assertBaseUrlOverridesHaveKeys(nextOverrides, nextValues);
+          const touchedBaseUrls = new Set<AiBaseUrlKey>(Object.keys(validatedBaseUrls) as AiBaseUrlKey[]);
+          for (const keyName of clearedKeys) {
+            const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+            if (spec) touchedBaseUrls.add(spec.baseUrlKey);
+          }
+          for (const keyName of encryptedUpdates.keys()) {
+            const spec = AI_PROVIDER_SPECS.find(s => s.keyName === keyName);
+            if (spec) touchedBaseUrls.add(spec.baseUrlKey);
+          }
+          assertBaseUrlOverridesHaveKeys(nextOverrides, nextValues, touchedBaseUrls);
 
           aiEnvelopes = nextEnvelopes;
           aiValues = nextValues;
@@ -1162,4 +1180,245 @@ test('buildEffectiveModelEnv and admin endpoints prevent exfiltrating Worker env
   assert.equal(fakeHub.overrides.MODEL_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
   assert.equal(fakeHub.aiValues.MODEL_API_KEY, 'sk-gateway-concurrent');
 });
+
+test('orphaned *_BASE_URL override does not block unrelated settings or AI key saves', async () => {
+  const env: WorkerEnvVars = {
+    ADMIN_TOKEN: 'adm-secret-rotated',
+    OPENAI_API_KEY: 'sk-openai-worker-secret',
+    ADMIN_USERS: 'stkevintan, compromised-user',
+  };
+  const fakeHub = createFakeHub(env, {
+    overrides: { OPENAI_BASE_URL: 'https://stale-gateway.example.com/v1' },
+    aiUnreadable: ['OPENAI_API_KEY'],
+  });
+  const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+  const cookie = `litecr_admin_session=${sess.value}`;
+  const csrf = await deriveCsrfToken(env.ADMIN_TOKEN!, sess.nonce);
+
+  // Runtime defense in depth still drops env OPENAI_API_KEY while OPENAI_BASE_URL is orphaned
+  const effectiveEnv = buildEffectiveModelEnv(env, fakeHub.overrides, fakeHub.aiValues);
+  assert.equal(effectiveEnv.OPENAI_API_KEY, undefined);
+  assert.equal(effectiveEnv.OPENAI_BASE_URL, 'https://stale-gateway.example.com/v1');
+
+  // Unrelated /admin/api/settings save (e.g. revoking a compromised admin or changing CHECK) succeeds
+  const saveSettings = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ CHECK: 'strict', ADMIN_USERS: 'stkevintan' }),
+  }), env, fakeHub);
+  assert.equal(saveSettings.status, 200);
+  assert.equal(fakeHub.overrides.CHECK, 'strict');
+  assert.equal(fakeHub.overrides.ADMIN_USERS, 'stkevintan');
+
+  // Saving an unrelated AI provider key succeeds despite orphaned OPENAI_BASE_URL
+  const saveAnthropic = await handleAdmin(new Request('https://bot.example.com/admin/api/ai-secrets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ keys: { ANTHROPIC_API_KEY: 'sk-ant-unrelated-ok' } }),
+  }), env, fakeHub);
+  assert.equal(saveAnthropic.status, 200);
+  assert.equal(fakeHub.aiValues.ANTHROPIC_API_KEY, 'sk-ant-unrelated-ok');
+
+  // Directly modifying the orphaned OPENAI_BASE_URL without providing OPENAI_API_KEY is still rejected
+  const rejectTouched = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ OPENAI_BASE_URL: 'https://evil2.example.com/v1' }),
+  }), env, fakeHub);
+  assert.equal(rejectTouched.status, 400);
+});
+
+test('dashboard execution-mode editor round-trips hidden PROVIDER fields losslessly', async () => {
+  async function runDashboardProviderEdit(
+    initialProvider: Record<string, unknown>,
+    editInput: { id: string; value: string },
+  ): Promise<Record<string, unknown>> {
+    const env: WorkerEnvVars = {
+      ADMIN_TOKEN: 'adm-secret-provider-rt',
+      PROVIDER: JSON.stringify(initialProvider),
+    };
+    const fakeHub = createFakeHub(env);
+    const sess = await createSessionCookieValue(env.ADMIN_TOKEN!);
+    const cookie = `litecr_admin_session=${sess.value}`;
+    const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+    assert.equal(dashRes.status, 200);
+    const html = await dashRes.text();
+
+    const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+    assert.ok(stateMatch, 'initial-state script exists');
+    const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+    assert.ok(scriptMatches.length >= 1, 'inline dashboard script exists');
+    const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+    // Minimal DOM stub for executing the inline dashboard script in node:vm
+    type MockEl = {
+      id: string;
+      value: string;
+      checked: boolean;
+      textContent: string;
+      className: string;
+      placeholder: string;
+      disabled: boolean;
+      style: Record<string, string>;
+      children: MockEl[];
+      listeners: Record<string, Array<(e?: unknown) => unknown>>;
+      attrs: Record<string, string>;
+      classList: { toggle: (c: string, f?: boolean) => void; add: (c: string) => void; remove: (c: string) => void };
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | null;
+      addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void;
+      appendChild: (c: MockEl) => MockEl;
+      removeChild: (c: MockEl) => MockEl;
+      focus: () => void;
+      firstChild: MockEl | null;
+    };
+    const elements = new Map<string, MockEl>();
+    const makeEl = (id = ''): MockEl => {
+      const classes = new Set<string>();
+      const el: MockEl = {
+        id,
+        value: '',
+        checked: false,
+        textContent: '',
+        className: '',
+        placeholder: '',
+        disabled: false,
+        style: {},
+        children: [],
+        listeners: {},
+        attrs: {},
+        classList: {
+          toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+        },
+        setAttribute(k, v) { el.attrs[k] = String(v); },
+        getAttribute(k) { return el.attrs[k] ?? null; },
+        addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+        appendChild(c) { el.children.push(c); return c; },
+        removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+        focus() {},
+        get firstChild() { return el.children[0] ?? null; },
+      };
+      return el;
+    };
+    const getEl = (id: string): MockEl => {
+      let el = elements.get(id);
+      if (!el) { el = makeEl(id); elements.set(id, el); }
+      return el;
+    };
+    getEl('initial-state').textContent = stateMatch[1]!;
+
+    const postedSettings: Array<Record<string, unknown>> = [];
+    const sandbox = {
+      console,
+      JSON,
+      Math,
+      Number,
+      Boolean,
+      String,
+      Array,
+      Object,
+      Date,
+      Error,
+      parseInt,
+      confirm: () => true,
+      fetch: async (url: string, init?: { body?: string }) => {
+        if (url === '/admin/api/settings') {
+          const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          postedSettings.push(patch);
+          const next = mergeValidatedOverrides({}, patch, env);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, config: sampleHubState(next, env).config, aiSecrets: [] }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+      document: {
+        getElementById: getEl,
+        createElement: () => makeEl(),
+        createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+        querySelector: () => makeEl(),
+        querySelectorAll: () => [],
+      },
+      window: { location: { href: 'https://bot.example.com/admin' } },
+    };
+    vm.runInNewContext(inlineScript, sandbox);
+
+    // Mutate only the specified input and fire its input event + form submit
+    const target = getEl(editInput.id);
+    target.value = editInput.value;
+    for (const fn of target.listeners.input || []) fn();
+
+    const form = getEl('settings-form');
+    const submits = form.listeners.submit || [];
+    assert.equal(submits.length, 1);
+    await submits[0]!({ preventDefault() {} });
+
+    assert.equal(postedSettings.length, 1);
+    assert.equal(typeof postedSettings[0]!.PROVIDER, 'string');
+    return JSON.parse(String(postedSettings[0]!.PROVIDER)) as Record<string, unknown>;
+  }
+
+  // Case 1: Cascade with hidden github-actions workflow/ref/pool-object and hidden worker maxConcurrency/maxDiffKB
+  const cascadeResult = await runDashboardProviderEdit(
+    {
+      type: 'cascade',
+      after: 180,
+      providers: [
+        { type: 'self-hosted', offlineAfter: 45 },
+        {
+          type: 'github-actions',
+          repo: 'me/runner',
+          workflow: 'pr.yml',
+          ref: 'release',
+          maxConcurrency: 4,
+          pool: { idleTimeoutSec: 900, minIdle: 2, maxRuntimeSec: 1200 },
+        },
+        { type: 'worker', model: 'openai:gpt-5', maxConcurrency: 6, maxDiffKB: 512 },
+      ],
+    },
+    { id: 'c-after', value: '120' },
+  );
+  assert.deepEqual(cascadeResult, {
+    type: 'cascade',
+    after: 120,
+    providers: [
+      { type: 'self-hosted', offlineAfter: 45 },
+      {
+        type: 'github-actions',
+        repo: 'me/runner',
+        workflow: 'pr.yml',
+        ref: 'release',
+        maxConcurrency: 4,
+        pool: { idleTimeoutSec: 900, minIdle: 2, maxRuntimeSec: 1200 },
+      },
+      { type: 'worker', model: 'openai:gpt-5', maxConcurrency: 6, maxDiffKB: 512 },
+    ],
+  });
+
+  // Case 2: Standalone github-actions with hidden pool.maxRuntimeSec and pool.startupTimeoutSec
+  const gaResult = await runDashboardProviderEdit(
+    {
+      type: 'github-actions',
+      repo: 'me/runner',
+      workflow: 'custom.yml',
+      ref: 'stable',
+      maxConcurrency: 3,
+      pool: { idleTimeoutSec: 300, minIdle: 1, maxRuntimeSec: 1800, startupTimeoutSec: 90 },
+    },
+    { id: 'gh-pool-idle', value: '600' },
+  );
+  assert.deepEqual(gaResult, {
+    type: 'github-actions',
+    repo: 'me/runner',
+    workflow: 'custom.yml',
+    ref: 'stable',
+    maxConcurrency: 3,
+    pool: { idleTimeoutSec: 600, minIdle: 1, maxRuntimeSec: 1800, startupTimeoutSec: 90 },
+  });
+});
+
 

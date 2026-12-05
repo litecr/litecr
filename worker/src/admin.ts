@@ -981,6 +981,7 @@ function renderDashboardPage(payload: {
       var state = JSON.parse(document.getElementById('initial-state').textContent || '{}');
       var selectedCheck = 'info';
       var selectedMode = 'worker';
+      var originalProviderSpec = null;
       var providerDirty = false;
       var formDirty = false;
       var expandedEndpoints = {};
@@ -1063,6 +1064,10 @@ function renderDashboardPage(payload: {
         document.getElementById(inputId).placeholder = MODEL_PLACEHOLDERS[p] || 'model-id';
       }
 
+      function cloneObj(o) {
+        return (o && typeof o === 'object' && !Array.isArray(o)) ? JSON.parse(JSON.stringify(o)) : {};
+      }
+
       function parseProviderToForm(raw) {
         var obj;
         try { obj = JSON.parse(raw || '{"type":"worker"}'); } catch (_) { return { mode: 'custom', raw: String(raw || '') }; }
@@ -1073,6 +1078,7 @@ function renderDashboardPage(payload: {
           var wm = splitModel(obj.model);
           return {
             mode: 'worker',
+            base: cloneObj(obj),
             provider: wm.provider,
             model: wm.id,
             maxConcurrency: obj.maxConcurrency || 2,
@@ -1080,12 +1086,13 @@ function renderDashboardPage(payload: {
           };
         }
         if (obj.type === 'self-hosted') {
-          return { mode: 'self-hosted', offlineAfter: obj.offlineAfter || 60 };
+          return { mode: 'self-hosted', base: cloneObj(obj), offlineAfter: obj.offlineAfter || 60 };
         }
         if (obj.type === 'github-actions') {
-          var poolObj = obj.pool && typeof obj.pool === 'object' ? obj.pool : {};
+          var poolObj = obj.pool && typeof obj.pool === 'object' && !Array.isArray(obj.pool) ? obj.pool : {};
           return {
             mode: 'github-actions',
+            base: cloneObj(obj),
             repo: obj.repo || '',
             workflow: obj.workflow || 'review.yml',
             ref: obj.ref || 'main',
@@ -1101,7 +1108,7 @@ function renderDashboardPage(payload: {
           var sh = null; var gh = null; var wk = null;
           for (var i = 0; i < obj.providers.length; i++) {
             var child = obj.providers[i];
-            if (!child || typeof child !== 'object' || child.visibility || !order[child.type] || order[child.type] <= lastOrd) {
+            if (!child || typeof child !== 'object' || Array.isArray(child) || child.visibility || !order[child.type] || order[child.type] <= lastOrd) {
               return { mode: 'custom', raw: JSON.stringify(obj, null, 2) };
             }
             lastOrd = order[child.type];
@@ -1112,6 +1119,7 @@ function renderDashboardPage(payload: {
           var cwm = splitModel(wk && wk.model);
           return {
             mode: 'cascade',
+            base: cloneObj(obj),
             after: obj.after || 180,
             useSh: Boolean(sh),
             shOffline: (sh && sh.offlineAfter) || 60,
@@ -1137,63 +1145,84 @@ function renderDashboardPage(payload: {
         if (selectedMode === 'worker') {
           var wConc = Math.max(1, parseInt(document.getElementById('w-concurrency').value, 10) || 2);
           var wDiff = Math.max(10, parseInt(document.getElementById('w-maxdiff').value, 10) || 300);
-          return JSON.stringify({
-            type: 'worker',
-            model: joinModel(document.getElementById('w-provider').value, document.getElementById('w-model').value),
-            maxConcurrency: wConc,
-            maxDiffKB: wDiff
-          });
+          var wSpec = (originalProviderSpec && originalProviderSpec.type === 'worker') ? cloneObj(originalProviderSpec) : {};
+          wSpec.type = 'worker';
+          wSpec.model = joinModel(document.getElementById('w-provider').value, document.getElementById('w-model').value);
+          wSpec.maxConcurrency = wConc;
+          wSpec.maxDiffKB = wDiff;
+          return JSON.stringify(wSpec);
         }
         if (selectedMode === 'self-hosted') {
           var off = Math.max(5, parseInt(document.getElementById('sh-offline').value, 10) || 60);
-          return JSON.stringify({ type: 'self-hosted', offlineAfter: off });
+          var shSpec = (originalProviderSpec && originalProviderSpec.type === 'self-hosted') ? cloneObj(originalProviderSpec) : {};
+          shSpec.type = 'self-hosted';
+          shSpec.offlineAfter = off;
+          return JSON.stringify(shSpec);
         }
         if (selectedMode === 'github-actions') {
           var repo = document.getElementById('gh-repo').value.trim();
           if (!repo) throw new Error('Please enter a GitHub Actions runner repository (e.g. owner/pr-review-runner).');
-          var spec = {
-            type: 'github-actions',
-            repo: repo,
-            workflow: document.getElementById('gh-workflow').value.trim() || 'review.yml',
-            ref: document.getElementById('gh-ref').value.trim() || 'main',
-            maxConcurrency: Math.max(1, parseInt(document.getElementById('gh-concurrency').value, 10) || 2)
-          };
+          var spec = (originalProviderSpec && originalProviderSpec.type === 'github-actions') ? cloneObj(originalProviderSpec) : {};
+          spec.type = 'github-actions';
+          spec.repo = repo;
+          spec.workflow = document.getElementById('gh-workflow').value.trim() || 'review.yml';
+          spec.ref = document.getElementById('gh-ref').value.trim() || 'main';
+          spec.maxConcurrency = Math.max(1, parseInt(document.getElementById('gh-concurrency').value, 10) || 2);
           if (document.getElementById('gh-pool').checked) {
-            spec.pool = {
-              idleTimeoutSec: Math.max(10, parseInt(document.getElementById('gh-pool-idle').value, 10) || 300),
-              minIdle: Math.max(0, parseInt(document.getElementById('gh-pool-min').value, 10) || 0)
-            };
+            var poolSpec = (spec.pool && typeof spec.pool === 'object' && !Array.isArray(spec.pool)) ? cloneObj(spec.pool) : {};
+            poolSpec.idleTimeoutSec = Math.max(10, parseInt(document.getElementById('gh-pool-idle').value, 10) || 300);
+            poolSpec.minIdle = Math.max(0, parseInt(document.getElementById('gh-pool-min').value, 10) || 0);
+            spec.pool = poolSpec;
+          } else {
+            delete spec.pool;
           }
           return JSON.stringify(spec);
         }
         if (selectedMode === 'cascade') {
+          var cSpec = (originalProviderSpec && originalProviderSpec.type === 'cascade') ? cloneObj(originalProviderSpec) : {};
+          var origChildren = Array.isArray(cSpec.providers) ? cSpec.providers : [];
+          var origSh = null; var origGa = null; var origWk = null;
+          for (var j = 0; j < origChildren.length; j++) {
+            var oc = origChildren[j];
+            if (!oc || typeof oc !== 'object' || Array.isArray(oc)) continue;
+            if (oc.type === 'self-hosted' && !origSh) origSh = oc;
+            if (oc.type === 'github-actions' && !origGa) origGa = oc;
+            if (oc.type === 'worker' && !origWk) origWk = oc;
+          }
           var list = [];
           if (document.getElementById('c-use-sh').checked) {
-            list.push({ type: 'self-hosted', offlineAfter: Math.max(5, parseInt(document.getElementById('c-sh-offline').value, 10) || 60) });
+            var cShSpec = origSh ? cloneObj(origSh) : {};
+            cShSpec.type = 'self-hosted';
+            cShSpec.offlineAfter = Math.max(5, parseInt(document.getElementById('c-sh-offline').value, 10) || 60);
+            list.push(cShSpec);
           }
           if (document.getElementById('c-use-gh').checked) {
             var cRepo = document.getElementById('c-gh-repo').value.trim();
             if (!cRepo) throw new Error('Please enter a GitHub Actions runner repository for the fallback chain.');
-            var ghSpec = {
-              type: 'github-actions',
-              repo: cRepo,
-              maxConcurrency: Math.max(1, parseInt(document.getElementById('c-gh-concurrency').value, 10) || 2)
-            };
-            if (document.getElementById('c-gh-pool').checked) ghSpec.pool = true;
+            var ghSpec = origGa ? cloneObj(origGa) : {};
+            ghSpec.type = 'github-actions';
+            ghSpec.repo = cRepo;
+            ghSpec.maxConcurrency = Math.max(1, parseInt(document.getElementById('c-gh-concurrency').value, 10) || 2);
+            if (document.getElementById('c-gh-pool').checked) {
+              if (!ghSpec.pool || typeof ghSpec.pool !== 'object' || Array.isArray(ghSpec.pool)) {
+                ghSpec.pool = true;
+              }
+            } else {
+              delete ghSpec.pool;
+            }
             list.push(ghSpec);
           }
           if (document.getElementById('c-use-w').checked) {
-            list.push({
-              type: 'worker',
-              model: joinModel(document.getElementById('c-w-provider').value, document.getElementById('c-w-model').value)
-            });
+            var cWkSpec = origWk ? cloneObj(origWk) : {};
+            cWkSpec.type = 'worker';
+            cWkSpec.model = joinModel(document.getElementById('c-w-provider').value, document.getElementById('c-w-model').value);
+            list.push(cWkSpec);
           }
           if (!list.length) throw new Error('Select at least one runner in Automatic Fallback.');
-          return JSON.stringify({
-            type: 'cascade',
-            after: Math.max(10, parseInt(document.getElementById('c-after').value, 10) || 180),
-            providers: list
-          });
+          cSpec.type = 'cascade';
+          cSpec.after = Math.max(10, parseInt(document.getElementById('c-after').value, 10) || 180);
+          cSpec.providers = list;
+          return JSON.stringify(cSpec);
         }
         return '{"type":"worker"}';
       }
@@ -1490,18 +1519,10 @@ function renderDashboardPage(payload: {
         });
       }
 
-      function renderConfigForm() {
-        var cfg = state.config || {};
-        var eff = cfg.effective || {};
-        selectCheck(eff.CHECK || 'info');
-        document.getElementById('f-authors').value = eff.REVIEW_AUTHORS || '';
-        document.getElementById('f-diagrams').checked = (eff.DIAGRAMS || 'off') === 'on';
-        document.getElementById('f-branch').value = eff.DIAGRAM_BRANCH || 'pr-review-bot-assets';
-        document.getElementById('f-admin-users').value = eff.ADMIN_USERS || '';
-        document.getElementById('f-webhook').value = eff.NOTIFY_WEBHOOK || '';
-
-        var pf = parseProviderToForm(eff.PROVIDER || '{"type":"worker"}');
-        document.getElementById('f-provider-raw').value = pf.raw || (eff.PROVIDER || '{"type":"worker"}');
+      function applyProviderForm(raw, fallbackToWorker) {
+        var pf = parseProviderToForm(raw);
+        originalProviderSpec = pf.base || null;
+        document.getElementById('f-provider-raw').value = pf.raw || raw;
         document.getElementById('w-provider').value = pf.mode === 'worker' ? pf.provider : 'anthropic';
         document.getElementById('w-model').value = pf.mode === 'worker' ? pf.model : 'claude-sonnet-5-5';
         document.getElementById('w-concurrency').value = String(pf.mode === 'worker' ? pf.maxConcurrency : 2);
@@ -1529,7 +1550,20 @@ function renderDashboardPage(payload: {
         document.getElementById('c-w-provider').value = pf.mode === 'cascade' ? pf.wProvider : 'anthropic';
         document.getElementById('c-w-model').value = pf.mode === 'cascade' ? pf.wModel : 'claude-sonnet-5-5';
         updateModelPlaceholder('c-w-provider', 'c-w-model');
-        selectMode(pf.mode);
+        selectMode(fallbackToWorker && pf.mode === 'custom' ? 'worker' : pf.mode);
+      }
+
+      function renderConfigForm() {
+        var cfg = state.config || {};
+        var eff = cfg.effective || {};
+        selectCheck(eff.CHECK || 'info');
+        document.getElementById('f-authors').value = eff.REVIEW_AUTHORS || '';
+        document.getElementById('f-diagrams').checked = (eff.DIAGRAMS || 'off') === 'on';
+        document.getElementById('f-branch').value = eff.DIAGRAM_BRANCH || 'pr-review-bot-assets';
+        document.getElementById('f-admin-users').value = eff.ADMIN_USERS || '';
+        document.getElementById('f-webhook').value = eff.NOTIFY_WEBHOOK || '';
+
+        applyProviderForm(eff.PROVIDER || '{"type":"worker"}', false);
         syncConditionalPanels();
         providerDirty = false;
         setDirty(false);
@@ -1575,8 +1609,7 @@ function renderDashboardPage(payload: {
 
       document.getElementById('btn-toggle-custom').addEventListener('click', function () {
         if (selectedMode === 'custom') {
-          var pf = parseProviderToForm(document.getElementById('f-provider-raw').value);
-          selectMode(pf.mode === 'custom' ? 'worker' : pf.mode);
+          applyProviderForm(document.getElementById('f-provider-raw').value, true);
         } else {
           try {
             var built = buildProviderFromForm();
