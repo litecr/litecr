@@ -190,16 +190,20 @@ npx wrangler deploy
 | `DIAGRAMS` | feature flag for orphan-branch PR visual diagrams: `off` (default) or `on`. When `on`, checkout runners may return validated SVGs that the Worker commits to `DIAGRAM_BRANCH` and embeds in a sticky PR comment. |
 | `DIAGRAM_BRANCH` | orphan branch name used to store PR diagram SVGs when `DIAGRAMS=on` (default `pr-review-bot-assets`). Must not be the repository's default branch; existing branches without a `.pr-review-bot-assets` root marker are never touched. |
 | `SETUP_ENABLED` | optional: set `"off"` to disable `/setup` even before secrets are configured. Automatically off once `GITHUB_APP_PRIVATE_KEY` or `GITHUB_WEBHOOK_SECRET` is set. |
-| `ADMIN_TOKEN` | optional Cloudflare Secret: dedicated password for the built-in `/admin` panel. When unset, `/admin` uses `RUNNER_TOKEN`. If neither is set, `/admin` returns `404`. |
+| `ADMIN_TOKEN` | optional Cloudflare Secret: dedicated password for the built-in `/admin` panel. When unset, `/admin` uses `RUNNER_TOKEN`. |
+| `GITHUB_OAUTH_CLIENT_ID` | optional: your GitHub App's Client ID to enable **Sign in with GitHub** on `/admin` (reuses the same GitHub App — no separate OAuth App needed). |
+| `GITHUB_OAUTH_CLIENT_SECRET` | optional Cloudflare Secret: your GitHub App's Client Secret for `/admin` GitHub OAuth sign-in. |
+| `ADMIN_USERS` | optional: comma-separated GitHub usernames allowed to sign in to `/admin` via GitHub OAuth (fail-closed — OAuth sign-in stays disabled when empty). |
 | `ADMIN_ENABLED` | optional: set `"off"` to disable `/admin` completely (returns `404`). |
 
 ### Built-in `/admin` Settings & Status Panel
 
-Once `RUNNER_TOKEN` (or a dedicated `ADMIN_TOKEN` secret) is configured, open `https://<your-worker-url>/admin` to manage your deployment directly from the Worker:
+Once `RUNNER_TOKEN`, `ADMIN_TOKEN`, or GitHub OAuth (`GITHUB_OAUTH_CLIENT_ID` + `GITHUB_OAUTH_CLIENT_SECRET` + `ADMIN_USERS`) is configured, open `https://<your-worker-url>/admin` to manage your deployment directly from the Worker:
 
+- **Token or GitHub OAuth sign-in**: sign in with `RUNNER_TOKEN`/`ADMIN_TOKEN`, or click **Sign in with GitHub** using your existing GitHub App (register `https://<your-worker-url>/admin/oauth/callback` as the App's Callback URL — `/setup` pre-registers this automatically — and list allowed logins in `ADMIN_USERS`). No repo OAuth scopes are requested; the short-lived token is used once for `GET /user` and discarded immediately.
 - **Live runtime settings (stored in Durable Object SQLite, no redeploy needed)**: change `CHECK`, `REVIEW_AUTHORS`, `DIAGRAMS`, `DIAGRAM_BRANCH`, `NOTIFY_WEBHOOK`, and `PROVIDER` (with presets & JSON validation), or reset back to `wrangler.jsonc` defaults anytime. Fields matching your env defaults remain inherited automatically.
 - **Live operations dashboard**: inspect task counts, connected WebSocket runners, booting warm-pool workers, recent review tasks, and trigger `Reconcile` in one click.
-- **Zero secret leakage**: GitHub App keys, webhook secrets, tokens, and AI API keys stay strictly in Cloudflare Secrets — `/admin` only displays configured/not-set indicators. Sessions use `HttpOnly; Secure; SameSite=Strict` HMAC cookies + CSRF tokens + CSP nonces; rotating the token secret invalidates all sessions immediately.
+- **Zero secret leakage**: GitHub App keys, webhook secrets, OAuth secrets, tokens, and AI API keys stay strictly in Cloudflare Secrets — `/admin` only displays configured/not-set indicators. Sessions use `HttpOnly; Secure; SameSite=Lax` HMAC cookies + same-origin checks + CSRF tokens + CSP nonces; rotating your Worker secret or removing a user from `ADMIN_USERS` invalidates affected sessions immediately.
 
 `PROVIDER` examples:
 
