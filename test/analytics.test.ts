@@ -880,8 +880,10 @@ test('Phase 2 SQLite: v1-to-v2 schema migration, byAgent/byModel/hotspots, agent
 
   // Record a Phase 2 live round with tokens, cost, stage timings, coding agent, and file hotspots
   const p2Metrics = buildReviewRoundMetrics({
+    pr: { title: 'AI Auth Refactor', user: { login: 'bob' } },
     head: 'new2222',
     diff: 'diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1,1 +1,2 @@\n-a\n+b\n+c\n',
+    produced: { complexity: 3, review_minutes: 15 },
     verdict: 'blocking',
     comments: [
       { path: 'src/auth.ts', severity: 'blocking', category: 'security', body: '**[P1] Missing auth** Check token' },
@@ -899,8 +901,6 @@ test('Phase 2 SQLite: v1-to-v2 schema migration, byAgent/byModel/hotspots, agent
   recordReviewRound(sql, {
     repo: 'acme/app',
     pr: 2,
-    title: 'AI Auth Refactor',
-    author: 'bob',
     metrics: p2Metrics,
     source: 'live',
   });
