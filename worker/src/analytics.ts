@@ -996,7 +996,7 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
       if (rd.verifyChecked > 0) {
         acc.droppedChecked += rd.verifyDropped;
         acc.verifyChecked += rd.verifyChecked;
-      } else {
+      } else if (rd.verifyMs > 0 || rd.verifyDropped > 0) {
         acc.legacyFindings += roundFindings;
         acc.legacyDropped += rd.verifyDropped;
       }

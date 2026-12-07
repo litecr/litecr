@@ -1312,6 +1312,59 @@ test('Batch 2 edge cases: notes-only merged PR is not mergedWithBlocking and mix
     source: 'live',
   });
 
+  // PR #22: verifier never ran (verifyChecked=0, verifyDropped=0, verifyMs=0) on same model
+  // Must NOT dilute claude-opus-5-5's verifyDropRate
+  const unverifiedRound = buildReviewRoundMetrics({
+    pr: { title: 'Unverified PR', user: { login: 'carol' } },
+    head: '333cccc',
+    diff: 'diff --git a/src/c.ts b/src/c.ts\n--- a/src/c.ts\n+++ b/src/c.ts\n@@ -1,1 +1,2 @@\n-m\n+n\n',
+    produced: { complexity: 2, review_minutes: 8 },
+    verdict: 'notes',
+    comments: [
+      { path: 'src/c.ts', severity: 'note', category: 'style', body: '**[P3] Nit 1**' },
+      { path: 'src/c.ts', severity: 'note', category: 'style', body: '**[P3] Nit 2**' },
+      { path: 'src/c.ts', severity: 'note', category: 'style', body: '**[P3] Nit 3**' },
+    ],
+    verifyDropped: 0,
+    verifyChecked: 0,
+    durationMs: 9_000,
+    model: 'claude-opus-5-5',
+    reviewedAt: now - 1200_000,
+  });
+  recordReviewRound(sql, {
+    repo: 'acme/app',
+    pr: 22,
+    prState: 'merged',
+    mergedAt: now - 600_000,
+    metrics: unverifiedRound,
+    source: 'live',
+  });
+
+  // PR #23: model used ONLY on repos with verify off -> verifyDropRate must be null (not 0)
+  const verifyOffModelRound = buildReviewRoundMetrics({
+    pr: { title: 'Verify-off model PR', user: { login: 'dave' } },
+    head: '444dddd',
+    diff: 'diff --git a/src/d.ts b/src/d.ts\n--- a/src/d.ts\n+++ b/src/d.ts\n@@ -1,1 +1,2 @@\n-p\n+q\n',
+    produced: { complexity: 2, review_minutes: 8 },
+    verdict: 'notes',
+    comments: [
+      { path: 'src/d.ts', severity: 'note', category: 'style', body: '**[P3] Nit**' },
+    ],
+    verifyDropped: 0,
+    verifyChecked: 0,
+    durationMs: 8_000,
+    model: 'gpt-5-mini',
+    reviewedAt: now - 900_000,
+  });
+  recordReviewRound(sql, {
+    repo: 'acme/app',
+    pr: 23,
+    prState: 'merged',
+    mergedAt: now - 300_000,
+    metrics: verifyOffModelRound,
+    source: 'live',
+  });
+
   const report = queryAnalytics(sql, { days: 30 }, now);
   // PR #20 was notes-only with prevStillPresent=1; must NOT count as mergedWithBlocking
   assert.equal(report.summary.mergedWithBlockingCount, 0);
@@ -1323,8 +1376,12 @@ test('Batch 2 edge cases: notes-only merged PR is not mergedWithBlocking and mix
   assert.equal(report.summary.verifyDropRate, 0);
   assert.equal(report.summary.verifyDowngradeRate, 0.25);
 
-  // Model drop rate combines checked & legacy denominators cleanly: (0 + 5) / (4 + 1 + 5) = 0.5 <= 1
-  assert.equal(report.byModel[0]!.verifyDropRate, 0.5);
-  assert.ok((report.byModel[0]!.verifyDropRate ?? 0) <= 1);
+  // Model drop rate excludes PR #22 (verify off) and combines checked & legacy cleanly: (0 + 5) / (4 + 1 + 5) = 0.5 <= 1
+  const opusModel = report.byModel.find(m => m.model === 'claude-opus-5-5')!;
+  assert.equal(opusModel.verifyDropRate, 0.5);
+  assert.ok((opusModel.verifyDropRate ?? 0) <= 1);
+  // Model used exclusively with verify off has verifyDropRate === null
+  const miniModel = report.byModel.find(m => m.model === 'gpt-5-mini')!;
+  assert.equal(miniModel.verifyDropRate, null);
 });
 
