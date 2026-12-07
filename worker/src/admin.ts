@@ -15,6 +15,7 @@ import {
 } from './util.ts';
 import { aiSecretStatus, type AiSecretStatusItem } from './secrets.ts';
 import { escapeHtml } from './setup.ts';
+import { serializeAnalyticsCsv, type AnalyticsResponse } from '../../core/metrics.ts';
 
 const SESSION_COOKIE = 'litecr_admin_session';
 const OAUTH_STATE_COOKIE = 'litecr_admin_oauth_state';
@@ -286,15 +287,15 @@ const ADMIN_CSS = `
     color-scheme: light dark;
     --bg: #0b0f17; --surface: #111827; --surface2: #0d1424; --border: #243045;
     --fg: #f1f5f9; --muted: #94a3b8; --accent: #10b981; --accent-soft: rgba(16,185,129,0.12);
-    --cyan: #06b6d4; --warn: #f59e0b; --danger: #f87171; --ok: #34d399;
-    --badge-bg: rgba(148,163,184,0.15); --badge-ok: rgba(16,185,129,0.18);
+    --cyan: #06b6d4; --warn: #f59e0b; --danger: #f87171; --err: #f87171; --ok: #34d399;
+    --badge-bg: rgba(148,163,184,0.15); --badge-ok: rgba(16,185,129,0.18); --badge-err: rgba(248,113,113,0.18);
   }
   @media (prefers-color-scheme: light) {
     :root {
       --bg: #f8fafc; --surface: #ffffff; --surface2: #f8fafc; --border: #dbe3ee;
       --fg: #0f172a; --muted: #64748b; --accent: #059669; --accent-soft: rgba(5,150,105,0.08);
-      --cyan: #0891b2; --warn: #d97706; --danger: #dc2626; --ok: #059669;
-      --badge-bg: rgba(100,116,139,0.12); --badge-ok: rgba(5,150,105,0.14);
+      --cyan: #0891b2; --warn: #d97706; --danger: #dc2626; --err: #dc2626; --ok: #059669;
+      --badge-bg: rgba(100,116,139,0.12); --badge-ok: rgba(5,150,105,0.14); --badge-err: rgba(220,38,38,0.14);
     }
   }
   * { box-sizing: border-box; }
@@ -470,6 +471,56 @@ const ADMIN_CSS = `
   .err { color: var(--danger); font-weight: 600; font-size: 13px; margin: 0 0 12px; }
   .empty { padding: 14px 4px; color: var(--muted); font-size: 13px; }
   .inline-form { margin: 0; display: inline; }
+  /* Analytics tab */
+  .an-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .an-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg-group { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
+  .seg-btn { appearance: none; border: none; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 600; padding: 6px 11px; cursor: pointer; border-right: 1px solid var(--border); }
+  .seg-btn:last-child { border-right: none; }
+  .seg-btn:hover { color: var(--fg); background: var(--surface2); }
+  .seg-btn.active { background: var(--accent); color: #ffffff; }
+  .an-select { width: auto !important; min-width: 140px; max-width: 220px; padding: 6px 10px !important; font-size: 12.5px !important; }
+  #an-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 640px) { #an-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+  .an-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
+  .an-grid-2 .card { margin-bottom: 0; }
+  @media (max-width: 760px) { .an-grid-2 { grid-template-columns: 1fr; } }
+  .an-svg-wrap { width: 100%; overflow-x: auto; }
+  .an-svg { width: 100%; height: 175px; display: block; }
+  .an-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 8px; }
+  .an-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .an-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  .bar-list { display: flex; flex-direction: column; gap: 7px; }
+  .bar-row { display: grid; grid-template-columns: 118px 1fr 34px; align-items: center; gap: 10px; font-size: 12.5px; }
+  .bar-label { color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-track { height: 9px; border-radius: 999px; background: var(--surface2); overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width 0.2s ease; }
+  .bar-fill-ok { background: var(--ok); }
+  .bar-fill-warn { background: var(--warn); }
+  .bar-fill-err { background: var(--err); }
+  .bar-fill-cyan { background: var(--cyan); }
+  .bar-val { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+  .grade-badge { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 6px; font-weight: 700; font-size: 12.5px; }
+  .grade-A { background: var(--badge-ok); color: var(--ok); }
+  .grade-B { background: var(--accent-soft); color: var(--accent); }
+  .grade-C { background: rgba(245,158,11,0.16); color: var(--warn); }
+  .grade-D { background: var(--badge-err); color: var(--err); }
+  .an-pr-row { cursor: pointer; }
+  .an-pr-row:hover td { background: var(--surface2); }
+  .an-pr-title { font-weight: 600; color: var(--fg); max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .an-pr-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .an-pr-meta a { color: var(--accent); text-decoration: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .an-pr-meta a:hover { text-decoration: underline; }
+  .an-expand-row td { background: var(--surface2); padding: 12px 14px; }
+  .an-reasons { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .an-round-tbl { width: 100%; border-collapse: collapse; font-size: 12px; background: var(--surface); border-radius: 8px; overflow: hidden; border: 1px solid var(--border); }
+  .an-round-tbl th, .an-round-tbl td { padding: 6px 9px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  .an-round-tbl tr:last-child td { border-bottom: none; }
+  .an-nowrap { white-space: nowrap; }
+  .an-dist-split { display: flex; flex-direction: column; gap: 14px; }
+  .an-subhead { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 8px; }
+  .an-empty-box { padding: 26px 16px; text-align: center; color: var(--muted); font-size: 13px; border: 1px dashed var(--border); border-radius: 10px; background: var(--surface2); }
 `;
 
 const GITHUB_ICON_SVG = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>';
@@ -528,6 +579,7 @@ function renderDashboardPage(payload: {
     <nav class="tabs" role="tablist" aria-label="Dashboard sections">
       <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="settings">Settings</button>
       <button class="tab" type="button" role="tab" aria-selected="false" data-tab="activity">Activity <span class="tab-count" id="tab-activity-count">0</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="analytics">Analytics</button>
       <button class="tab" type="button" role="tab" aria-selected="false" data-tab="system">System</button>
     </nav>
 
@@ -885,6 +937,136 @@ function renderDashboardPage(payload: {
           <table>
             <thead><tr><th>ID</th><th>Pull Request</th><th>Commit</th><th>Trigger</th><th>Status</th><th>Attempts</th><th>Detail</th><th>Updated</th></tr></thead>
             <tbody id="tasks-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <div class="tab-panel" id="panel-analytics" role="tabpanel">
+      <div class="an-toolbar">
+        <div class="an-filters">
+          <div class="seg-group" id="an-days-group" role="group" aria-label="Time window">
+            <button class="seg-btn" type="button" data-days="7">7d</button>
+            <button class="seg-btn active" type="button" data-days="30">30d</button>
+            <button class="seg-btn" type="button" data-days="90">90d</button>
+            <button class="seg-btn" type="button" data-days="0">All</button>
+          </div>
+          <select id="an-filter-repo" class="an-select" aria-label="Filter by repository">
+            <option value="">All repositories</option>
+          </select>
+          <select id="an-filter-author" class="an-select" aria-label="Filter by author">
+            <option value="">All authors</option>
+          </select>
+        </div>
+        <div class="actions">
+          <button class="btn btn-sec btn-sm" type="button" id="btn-an-backfill">Sync 30d history</button>
+          <a class="btn btn-sec btn-sm" id="btn-an-csv" href="/admin/api/analytics.csv?days=30">Export CSV</a>
+          <button class="btn btn-sec btn-sm" type="button" id="btn-an-refresh">Refresh</button>
+        </div>
+      </div>
+
+      <section class="kpis" id="an-kpis">
+        <div class="kpi"><div class="kpi-label">Reviewed PRs</div><div class="kpi-val" id="an-kpi-prs">—</div><div class="kpi-sub" id="an-kpi-prs-sub"></div></div>
+        <div class="kpi"><div class="kpi-label">Avg Rounds / PR</div><div class="kpi-val" id="an-kpi-rounds">—</div><div class="kpi-sub" id="an-kpi-rounds-sub"></div></div>
+        <div class="kpi"><div class="kpi-label">First-Pass Clean</div><div class="kpi-val" id="an-kpi-clean">—</div><div class="kpi-sub" id="an-kpi-clean-sub"></div></div>
+        <div class="kpi"><div class="kpi-label">Findings &amp; Fix Rate</div><div class="kpi-val" id="an-kpi-findings">—</div><div class="kpi-sub" id="an-kpi-findings-sub"></div></div>
+        <div class="kpi"><div class="kpi-label">Avg Complexity</div><div class="kpi-val" id="an-kpi-complexity">—</div><div class="kpi-sub" id="an-kpi-complexity-sub"></div></div>
+        <div class="kpi"><div class="kpi-label">Avg Quality Score</div><div class="kpi-val" id="an-kpi-quality">—</div><div class="kpi-sub" id="an-kpi-quality-sub"></div></div>
+      </section>
+
+      <div class="an-grid-2">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>PR Throughput &amp; First-Pass Trend</h2>
+              <p class="sub">Reviewed PRs over time, split by first-round clean vs. needed fixes.</p>
+            </div>
+          </div>
+          <div class="an-svg-wrap" id="an-trend-chart"></div>
+          <div class="an-legend">
+            <span class="an-legend-item"><span class="an-dot" style="background:var(--ok)"></span>First-pass clean</span>
+            <span class="an-legend-item"><span class="an-dot" style="background:var(--warn)"></span>Had blocking findings</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Complexity &amp; Quality Grades</h2>
+              <p class="sub">Distribution across complexity levels (1–5) and explainable PR quality grades.</p>
+            </div>
+          </div>
+          <div class="an-dist-split">
+            <div>
+              <div class="an-subhead">Complexity (1–5)</div>
+              <div class="bar-list" id="an-complexity-bars"></div>
+            </div>
+            <div>
+              <div class="an-subhead">Quality Grade (A–D)</div>
+              <div class="bar-list" id="an-grade-bars"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="an-grid-2">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Finding Categories</h2>
+              <p class="sub">Issue breakdown tagged by AI during live reviews.</p>
+            </div>
+          </div>
+          <div class="bar-list" id="an-category-bars"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Breakdown</h2>
+              <p class="sub">Compare volume, review rounds, and quality score.</p>
+            </div>
+            <div class="seg-group" id="an-group-toggle" role="group" aria-label="Group breakdown by">
+              <button class="seg-btn active" type="button" data-group="repo">Repos</button>
+              <button class="seg-btn" type="button" data-group="author">Authors</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th id="an-group-col">Repository</th><th>PRs</th><th>Avg Rounds</th><th>Clean %</th><th>Avg Cpx</th><th>Score</th></tr></thead>
+              <tbody id="an-group-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Pull Request Quality Details</h2>
+            <p class="sub" id="an-prs-sub">Click any row to inspect transparent quality factors and per-round review history.</p>
+          </div>
+          <select id="an-sort" class="an-select" aria-label="Sort pull requests">
+            <option value="recent">Most recent</option>
+            <option value="quality_asc">Lowest quality first</option>
+            <option value="complexity_desc">Highest complexity</option>
+            <option value="rounds_desc">Most review rounds</option>
+            <option value="findings_desc">Most findings</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Pull Request</th>
+                <th>Author</th>
+                <th>Size &amp; Complexity</th>
+                <th>Rounds</th>
+                <th>Findings</th>
+                <th>Quality</th>
+              </tr>
+            </thead>
+            <tbody id="an-prs-body"></tbody>
           </table>
         </div>
       </section>
@@ -1879,6 +2061,18 @@ function renderDashboardPage(payload: {
       }
 
       // Tab navigation
+      var analyticsState = {
+        days: 30,
+        repo: '',
+        author: '',
+        groupBy: 'repo',
+        sortBy: 'recent',
+        loaded: false,
+        loading: false,
+        data: null,
+        expanded: {}
+      };
+
       document.querySelectorAll('.tab').forEach(function (tab) {
         tab.addEventListener('click', function () {
           var target = tab.getAttribute('data-tab');
@@ -1890,7 +2084,611 @@ function renderDashboardPage(payload: {
           document.querySelectorAll('.tab-panel').forEach(function (p) {
             p.classList.toggle('active', p.id === 'panel-' + target);
           });
+          if (target === 'analytics' && !analyticsState.loaded && !analyticsState.loading) {
+            loadAnalytics(false);
+          }
         });
+      });
+
+      var COMPLEXITY_NAMES = { 1: '1 Trivial', 2: '2 Small', 3: '3 Moderate', 4: '4 Complex', 5: '5 High-Risk' };
+
+      function safeHttpsUrl(u) {
+        var s = String(u || '').trim();
+        return /^https:\/\//i.test(s) ? s : '';
+      }
+
+      function fmtPct(v) {
+        if (v === null || v === undefined || isNaN(v)) return '—';
+        return Math.round(Number(v) * 100) + '%';
+      }
+
+      function fmtDuration(ms) {
+        var n = Number(ms) || 0;
+        if (!n) return '—';
+        if (n < 60000) return Math.round(n / 1000) + 's';
+        return (n / 60000).toFixed(1) + 'm';
+      }
+
+      function analyticsQueryString() {
+        var params = new URLSearchParams();
+        params.set('days', String(analyticsState.days));
+        if (analyticsState.repo) params.set('repo', analyticsState.repo);
+        if (analyticsState.author) params.set('author', analyticsState.author);
+        return params.toString();
+      }
+
+      function updateAnalyticsCsvLink() {
+        var a = document.getElementById('btn-an-csv');
+        if (a) a.setAttribute('href', '/admin/api/analytics.csv?' + analyticsQueryString());
+      }
+
+      function renderBarList(containerId, items, emptyText) {
+        var el = document.getElementById(containerId);
+        if (!el) return;
+        clearChildren(el);
+        if (!items.length) {
+          var em = document.createElement('div');
+          em.className = 'empty';
+          em.textContent = emptyText;
+          el.appendChild(em);
+          return;
+        }
+        var max = 1;
+        for (var i = 0; i < items.length; i++) if (items[i].count > max) max = items[i].count;
+        for (var j = 0; j < items.length; j++) {
+          var it = items[j];
+          var row = document.createElement('div');
+          row.className = 'bar-row';
+          var lbl = document.createElement('div');
+          lbl.className = 'bar-label';
+          lbl.textContent = it.label;
+          lbl.title = it.label;
+          var track = document.createElement('div');
+          track.className = 'bar-track';
+          var fill = document.createElement('div');
+          fill.className = 'bar-fill' + (it.cls ? ' ' + it.cls : '');
+          fill.style.width = (it.count > 0 ? Math.max(4, Math.round((it.count / max) * 100)) : 0) + '%';
+          track.appendChild(fill);
+          var val = document.createElement('div');
+          val.className = 'bar-val';
+          val.textContent = it.valueText !== undefined ? it.valueText : String(it.count);
+          row.appendChild(lbl);
+          row.appendChild(track);
+          row.appendChild(val);
+          el.appendChild(row);
+        }
+      }
+
+      function renderTrendSvg(trend) {
+        var wrap = document.getElementById('an-trend-chart');
+        if (!wrap) return;
+        clearChildren(wrap);
+        if (!trend || !trend.length) {
+          var box = document.createElement('div');
+          box.className = 'an-empty-box';
+          box.textContent = 'No reviewed pull requests in this window yet.';
+          wrap.appendChild(box);
+          return;
+        }
+        var svgNS = 'http://www.w3.org/2000/svg';
+        var W = 520;
+        var H = 175;
+        var padL = 28;
+        var padR = 10;
+        var padT = 14;
+        var padB = 26;
+        var chartW = W - padL - padR;
+        var chartH = H - padT - padB;
+
+        var maxVal = 1;
+        for (var i = 0; i < trend.length; i++) {
+          if (trend[i].prs > maxVal) maxVal = trend[i].prs;
+        }
+
+        var svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+        svg.setAttribute('class', 'an-svg');
+        svg.setAttribute('role', 'img');
+        svg.setAttribute('aria-label', 'Reviewed pull requests trend chart');
+
+        // Horizontal grid lines (0, mid, max)
+        var ticks = [0, Math.ceil(maxVal / 2), maxVal];
+        for (var t = 0; t < ticks.length; t++) {
+          var tv = ticks[t];
+          var y = padT + chartH - (tv / maxVal) * chartH;
+          var line = document.createElementNS(svgNS, 'line');
+          line.setAttribute('x1', String(padL));
+          line.setAttribute('x2', String(W - padR));
+          line.setAttribute('y1', String(y));
+          line.setAttribute('y2', String(y));
+          line.setAttribute('stroke', 'var(--border)');
+          line.setAttribute('stroke-dasharray', t === 0 ? '' : '3,3');
+          svg.appendChild(line);
+
+          var lbl = document.createElementNS(svgNS, 'text');
+          lbl.setAttribute('x', String(padL - 5));
+          lbl.setAttribute('y', String(y + 4));
+          lbl.setAttribute('text-anchor', 'end');
+          lbl.setAttribute('fill', 'var(--muted)');
+          lbl.setAttribute('font-size', '10');
+          lbl.textContent = String(tv);
+          svg.appendChild(lbl);
+        }
+
+        var n = trend.length;
+        var step = chartW / Math.max(1, n);
+        var barW = Math.max(4, Math.min(24, step * 0.65));
+        var labelEvery = Math.max(1, Math.ceil(n / 6));
+
+        for (var b = 0; b < n; b++) {
+          var pt = trend[b];
+          var cx = padL + b * step + (step - barW) / 2;
+          var cleanN = Math.max(0, pt.firstPassClean || 0);
+          var blockN = Math.max(0, (pt.prs || 0) - cleanN);
+          var cleanH = (cleanN / maxVal) * chartH;
+          var blockH = (blockN / maxVal) * chartH;
+
+          var g = document.createElementNS(svgNS, 'g');
+          var title = document.createElementNS(svgNS, 'title');
+          title.textContent = pt.bucket + ': ' + pt.prs + ' PR(s) (' + cleanN + ' first-pass clean, ' + blockN + ' with blockers, ' + pt.rounds + ' round(s))';
+          g.appendChild(title);
+
+          if (cleanH > 0) {
+            var rClean = document.createElementNS(svgNS, 'rect');
+            rClean.setAttribute('x', String(cx));
+            rClean.setAttribute('y', String(padT + chartH - cleanH));
+            rClean.setAttribute('width', String(barW));
+            rClean.setAttribute('height', String(cleanH));
+            rClean.setAttribute('rx', '2');
+            rClean.setAttribute('fill', 'var(--ok)');
+            g.appendChild(rClean);
+          }
+          if (blockH > 0) {
+            var rBlk = document.createElementNS(svgNS, 'rect');
+            rBlk.setAttribute('x', String(cx));
+            rBlk.setAttribute('y', String(padT + chartH - cleanH - blockH));
+            rBlk.setAttribute('width', String(barW));
+            rBlk.setAttribute('height', String(blockH));
+            rBlk.setAttribute('rx', '2');
+            rBlk.setAttribute('fill', 'var(--warn)');
+            g.appendChild(rBlk);
+          }
+          svg.appendChild(g);
+
+          if (b % labelEvery === 0 || b === n - 1) {
+            var xl = document.createElementNS(svgNS, 'text');
+            xl.setAttribute('x', String(cx + barW / 2));
+            xl.setAttribute('y', String(H - 7));
+            xl.setAttribute('text-anchor', 'middle');
+            xl.setAttribute('fill', 'var(--muted)');
+            xl.setAttribute('font-size', '10');
+            xl.textContent = String(pt.bucket || '').slice(5);
+            svg.appendChild(xl);
+          }
+        }
+        wrap.appendChild(svg);
+      }
+
+      function populateSelect(id, allLabel, values, current) {
+        var sel = document.getElementById(id);
+        if (!sel) return;
+        clearChildren(sel);
+        var opt0 = document.createElement('option');
+        opt0.value = '';
+        opt0.textContent = allLabel;
+        sel.appendChild(opt0);
+        for (var i = 0; i < (values || []).length; i++) {
+          var v = values[i];
+          var opt = document.createElement('option');
+          opt.value = v;
+          opt.textContent = v;
+          sel.appendChild(opt);
+        }
+        sel.value = current || '';
+      }
+
+      function makeVerdictPill(v) {
+        var cls = v === 'clean' ? 'pill pill-ok' : (v === 'blocking' ? 'pill pill-err' : 'pill pill-warn');
+        var sp = document.createElement('span');
+        sp.className = cls;
+        sp.textContent = v;
+        return sp;
+      }
+
+      function renderAnalyticsGroups(data) {
+        var tbody = document.getElementById('an-group-body');
+        var col = document.getElementById('an-group-col');
+        if (!tbody || !col) return;
+        clearChildren(tbody);
+        var rows = analyticsState.groupBy === 'author' ? (data.byAuthor || []) : (data.byRepo || []);
+        col.textContent = analyticsState.groupBy === 'author' ? 'Author' : 'Repository';
+        if (!rows.length) {
+          var tr0 = document.createElement('tr');
+          var td0 = document.createElement('td');
+          td0.colSpan = 6;
+          td0.className = 'empty';
+          td0.textContent = 'No data in this window.';
+          tr0.appendChild(td0);
+          tbody.appendChild(tr0);
+          return;
+        }
+        rows.slice(0, 12).forEach(function (r) {
+          var tr = document.createElement('tr');
+          var c1 = document.createElement('td');
+          c1.className = 'mono';
+          c1.textContent = analyticsState.groupBy === 'author' && r.name !== '(unknown)' ? ('@' + r.name) : r.name;
+          var c2 = document.createElement('td');
+          c2.className = 'an-nowrap';
+          c2.textContent = r.prs + (r.merged ? (' (' + r.merged + 'm)') : '');
+          var c3 = document.createElement('td');
+          c3.textContent = String(r.avgRounds);
+          var c4 = document.createElement('td');
+          c4.textContent = fmtPct(r.firstPassCleanRate);
+          var c5 = document.createElement('td');
+          c5.textContent = String(r.avgComplexity);
+          var c6 = document.createElement('td');
+          c6.textContent = String(r.avgQualityScore);
+          tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3);
+          tr.appendChild(c4); tr.appendChild(c5); tr.appendChild(c6);
+          tbody.appendChild(tr);
+        });
+      }
+
+      function renderAnalyticsPrs(data) {
+        var tbody = document.getElementById('an-prs-body');
+        if (!tbody) return;
+        clearChildren(tbody);
+        var list = (data.prs || []).slice();
+        var subEl = document.getElementById('an-prs-sub');
+        if (subEl) {
+          var totalPrs = (data.summary && data.summary.totalPrs) || list.length;
+          if (data.prsTruncated && totalPrs > list.length) {
+            subEl.textContent = 'Showing the latest ' + list.length + ' of ' + totalPrs + ' matching PRs — click any row for details, or Export CSV for all.';
+          } else {
+            subEl.textContent = 'Click any row to inspect transparent quality factors and per-round review history.';
+          }
+        }
+        if (!list.length) {
+          var tr0 = document.createElement('tr');
+          var td0 = document.createElement('td');
+          td0.colSpan = 6;
+          var box = document.createElement('div');
+          box.className = 'an-empty-box';
+          box.textContent = 'No pull request review metrics recorded for this filter yet. Click "Sync 30d history" above to backfill existing reviews from GitHub.';
+          td0.appendChild(box);
+          tr0.appendChild(td0);
+          tbody.appendChild(tr0);
+          return;
+        }
+        var sort = analyticsState.sortBy;
+        list.sort(function (a, b) {
+          if (sort === 'quality_asc') return (a.qualityScore - b.qualityScore) || (b.lastReviewedAt - a.lastReviewedAt);
+          if (sort === 'complexity_desc') return (b.maxComplexity - a.maxComplexity) || ((b.additions + b.deletions) - (a.additions + a.deletions));
+          if (sort === 'rounds_desc') return (b.rounds - a.rounds) || (b.lastReviewedAt - a.lastReviewedAt);
+          if (sort === 'findings_desc') return ((b.totalBlocking + b.totalNotes) - (a.totalBlocking + a.totalNotes)) || (b.lastReviewedAt - a.lastReviewedAt);
+          return (b.lastReviewedAt - a.lastReviewedAt);
+        });
+
+        list.forEach(function (p) {
+          var key = p.repo + '#' + p.pr;
+          var isOpen = Boolean(analyticsState.expanded[key]);
+          var tr = document.createElement('tr');
+          tr.className = 'an-pr-row';
+          tr.addEventListener('click', function (ev) {
+            if (ev.target && ev.target.tagName === 'A') return;
+            analyticsState.expanded[key] = !analyticsState.expanded[key];
+            renderAnalyticsPrs(analyticsState.data);
+          });
+
+          // Column 1: PR info
+          var tdPr = document.createElement('td');
+          var titleEl = document.createElement('div');
+          titleEl.className = 'an-pr-title';
+          titleEl.textContent = (isOpen ? '▾ ' : '▸ ') + (p.title || ('PR #' + p.pr));
+          titleEl.title = p.title || '';
+          var metaEl = document.createElement('div');
+          metaEl.className = 'an-pr-meta';
+          var href = safeHttpsUrl(p.reviewUrl) || safeHttpsUrl('https://github.com/' + p.repo + '/pull/' + p.pr);
+          if (href) {
+            var a = document.createElement('a');
+            a.href = href;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.textContent = key;
+            metaEl.appendChild(a);
+          } else {
+            metaEl.appendChild(document.createTextNode(key));
+          }
+          var stPill = document.createElement('span');
+          stPill.className = p.prState === 'merged' ? 'pill pill-ok' : (p.prState === 'closed' ? 'pill' : 'pill pill-cyan');
+          stPill.textContent = p.prState;
+          metaEl.appendChild(stPill);
+          tdPr.appendChild(titleEl);
+          tdPr.appendChild(metaEl);
+
+          // Column 2: Author
+          var tdAuth = document.createElement('td');
+          tdAuth.className = 'mono';
+          tdAuth.textContent = p.author ? ('@' + p.author) : '—';
+
+          // Column 3: Size & Complexity
+          var tdSize = document.createElement('td');
+          var cPill = document.createElement('span');
+          cPill.className = p.maxComplexity >= 4 ? 'pill pill-warn' : 'pill';
+          cPill.textContent = 'C' + p.maxComplexity + '/5' + (p.complexitySource === 'ai' ? ' AI' : '');
+          tdSize.appendChild(cPill);
+          var diffInfo = document.createElement('div');
+          diffInfo.className = 'kpi-sub';
+          diffInfo.textContent = '+' + p.additions + '/-' + p.deletions + ' · ' + p.filesChanged + 'f · ~' + p.estReviewMinutes + 'm';
+          tdSize.appendChild(diffInfo);
+
+          // Column 4: Rounds & verdict evolution
+          var tdRounds = document.createElement('td');
+          var rTop = document.createElement('div');
+          rTop.style.display = 'flex';
+          rTop.style.alignItems = 'center';
+          rTop.style.gap = '6px';
+          var rNum = document.createElement('strong');
+          rNum.textContent = String(p.rounds);
+          rTop.appendChild(rNum);
+          rTop.appendChild(makeVerdictPill(p.latestVerdict));
+          tdRounds.appendChild(rTop);
+          if (p.rounds > 1 && p.firstVerdict !== p.latestVerdict) {
+            var rSub = document.createElement('div');
+            rSub.className = 'kpi-sub';
+            rSub.textContent = p.firstVerdict + ' → ' + p.latestVerdict;
+            tdRounds.appendChild(rSub);
+          }
+
+          // Column 5: Findings
+          var tdFind = document.createElement('td');
+          tdFind.textContent = 'P1:' + p.p1Count + ' P2:' + p.p2Count + ' P3:' + p.p3Count;
+          if (p.fixedCount || p.withdrawnCount) {
+            var fSub = document.createElement('div');
+            fSub.className = 'kpi-sub';
+            fSub.textContent = (p.fixedCount ? ('✅ ' + p.fixedCount + ' fixed') : '') + (p.fixedCount && p.withdrawnCount ? ' · ' : '') + (p.withdrawnCount ? ('🚫 ' + p.withdrawnCount + ' FP') : '');
+            tdFind.appendChild(fSub);
+          }
+
+          // Column 6: Quality Grade
+          var tdQual = document.createElement('td');
+          var qWrap = document.createElement('div');
+          qWrap.style.display = 'flex';
+          qWrap.style.alignItems = 'center';
+          qWrap.style.gap = '7px';
+          var badge = document.createElement('span');
+          badge.className = 'grade-badge grade-' + p.qualityGrade;
+          badge.textContent = p.qualityGrade;
+          var scoreEl = document.createElement('span');
+          scoreEl.className = 'mono';
+          scoreEl.textContent = String(p.qualityScore);
+          qWrap.appendChild(badge);
+          qWrap.appendChild(scoreEl);
+          tdQual.appendChild(qWrap);
+
+          tr.appendChild(tdPr); tr.appendChild(tdAuth); tr.appendChild(tdSize);
+          tr.appendChild(tdRounds); tr.appendChild(tdFind); tr.appendChild(tdQual);
+          tbody.appendChild(tr);
+
+          if (isOpen) {
+            var exTr = document.createElement('tr');
+            exTr.className = 'an-expand-row';
+            var exTd = document.createElement('td');
+            exTd.colSpan = 6;
+
+            var reasonsWrap = document.createElement('div');
+            reasonsWrap.className = 'an-reasons';
+            var rLabel = document.createElement('span');
+            rLabel.className = 'pill pill-cyan';
+            rLabel.textContent = 'Grade ' + p.qualityGrade + ' (' + p.qualityScore + '/100)';
+            reasonsWrap.appendChild(rLabel);
+            (p.qualityReasons || []).forEach(function (rs) {
+              var rp = document.createElement('span');
+              rp.className = 'pill';
+              rp.textContent = rs;
+              reasonsWrap.appendChild(rp);
+            });
+            exTd.appendChild(reasonsWrap);
+
+            if (p.roundDetails && p.roundDetails.length) {
+              var rtWrap = document.createElement('div');
+              rtWrap.className = 'table-wrap';
+              var rt = document.createElement('table');
+              rt.className = 'an-round-tbl';
+              var rhead = document.createElement('thead');
+              var htr = document.createElement('tr');
+              ['#', 'Commit', 'Verdict', 'Complexity', 'Findings', 'Prev', 'Duration', 'Model', 'Reviewed'].forEach(function (h) {
+                var th = document.createElement('th');
+                th.textContent = h;
+                htr.appendChild(th);
+              });
+              rhead.appendChild(htr);
+              rt.appendChild(rhead);
+
+              var rbody = document.createElement('tbody');
+              p.roundDetails.forEach(function (rd, idx) {
+                var rtr = document.createElement('tr');
+                var td1 = document.createElement('td'); td1.textContent = String(idx + 1);
+                var td2 = document.createElement('td'); td2.className = 'mono';
+                var rUrl = safeHttpsUrl(rd.reviewUrl);
+                if (rUrl) {
+                  var ra = document.createElement('a');
+                  ra.href = rUrl; ra.target = '_blank'; ra.rel = 'noopener noreferrer';
+                  ra.style.color = 'var(--accent)';
+                  ra.textContent = String(rd.headSha || '').slice(0, 7);
+                  td2.appendChild(ra);
+                } else {
+                  td2.textContent = String(rd.headSha || '').slice(0, 7);
+                }
+                var td3 = document.createElement('td'); td3.appendChild(makeVerdictPill(rd.verdict));
+                var td4 = document.createElement('td'); td4.textContent = 'C' + rd.complexity + '/5 (' + rd.complexitySource + ')';
+                var td5 = document.createElement('td'); td5.textContent = 'P1:' + rd.p1Count + ' P2:' + rd.p2Count + ' P3:' + rd.p3Count;
+                var td6 = document.createElement('td');
+                var prevParts = [];
+                if (rd.prevFixed) prevParts.push('✅' + rd.prevFixed);
+                if (rd.prevStillPresent) prevParts.push('⚠️' + rd.prevStillPresent);
+                if (rd.prevWithdrawn) prevParts.push('🚫' + rd.prevWithdrawn);
+                td6.textContent = prevParts.length ? prevParts.join(' ') : '—';
+                var td7 = document.createElement('td'); td7.textContent = fmtDuration(rd.durationMs);
+                var td8 = document.createElement('td'); td8.className = 'mono'; td8.textContent = rd.model || '—';
+                var td9 = document.createElement('td'); td9.className = 'mono';
+                var rdDate = rd.reviewedAt ? new Date(rd.reviewedAt) : null;
+                td9.textContent = rdDate && !isNaN(rdDate.getTime())
+                  ? (rdDate.getFullYear() + '-' + String(rdDate.getMonth() + 1).padStart(2, '0') + '-' + String(rdDate.getDate()).padStart(2, '0') + ' ' + String(rdDate.getHours()).padStart(2, '0') + ':' + String(rdDate.getMinutes()).padStart(2, '0'))
+                  : '—';
+                rtr.appendChild(td1); rtr.appendChild(td2); rtr.appendChild(td3);
+                rtr.appendChild(td4); rtr.appendChild(td5); rtr.appendChild(td6);
+                rtr.appendChild(td7); rtr.appendChild(td8); rtr.appendChild(td9);
+                rbody.appendChild(rtr);
+              });
+              rt.appendChild(rbody);
+              rtWrap.appendChild(rt);
+              exTd.appendChild(rtWrap);
+            }
+            exTr.appendChild(exTd);
+            tbody.appendChild(exTr);
+          }
+        });
+      }
+
+      function renderAnalytics() {
+        var data = analyticsState.data;
+        if (!data) return;
+        updateAnalyticsCsvLink();
+        var s = data.summary || {};
+
+        document.getElementById('an-kpi-prs').textContent = String(s.totalPrs || 0);
+        document.getElementById('an-kpi-prs-sub').textContent = (s.mergedPrs || 0) + ' merged · ' + (s.openPrs || 0) + ' open';
+        document.getElementById('an-kpi-rounds').textContent = s.totalPrs ? String(s.avgRoundsPerPr) : '—';
+        document.getElementById('an-kpi-rounds-sub').textContent = (s.totalRounds || 0) + ' total rounds';
+        document.getElementById('an-kpi-clean').textContent = s.totalPrs ? fmtPct(s.firstPassCleanRate) : '—';
+        document.getElementById('an-kpi-clean-sub').textContent = (s.firstPassCleanCount || 0) + '/' + (s.totalPrs || 0) + ' clean first round';
+        document.getElementById('an-kpi-findings').textContent = String((s.totalBlocking || 0) + (s.totalNotes || 0));
+        var fixBits = ['P1:' + (s.totalP1 || 0) + ' P2:' + (s.totalP2 || 0) + ' P3:' + (s.totalP3 || 0)];
+        if (s.resolutionRate !== null && s.resolutionRate !== undefined) {
+          fixBits.push('Fix ' + fmtPct(s.resolutionRate) + ' · FP ' + fmtPct(s.falsePositiveRate));
+        }
+        document.getElementById('an-kpi-findings-sub').textContent = fixBits.join(' · ');
+        document.getElementById('an-kpi-complexity').textContent = s.totalPrs ? (s.avgComplexity + ' / 5') : '—';
+        document.getElementById('an-kpi-complexity-sub').textContent = s.totalPrs ? ('~' + s.avgEstReviewMinutes + 'm est. review / PR') : '';
+        document.getElementById('an-kpi-quality').textContent = s.totalPrs ? (s.avgQualityScore + ' / 100') : '—';
+        var qualSub = s.avgMergeHours !== null && s.avgMergeHours !== undefined
+          ? ('Avg ' + s.avgMergeHours + 'h to merge')
+          : (s.avgDurationMs ? ('Bot avg ' + fmtDuration(s.avgDurationMs)) : 'Transparent formula');
+        document.getElementById('an-kpi-quality-sub').textContent = qualSub;
+
+        populateSelect('an-filter-repo', 'All repositories', data.filters && data.filters.repos, analyticsState.repo);
+        populateSelect('an-filter-author', 'All authors', data.filters && data.filters.authors, analyticsState.author);
+
+        renderTrendSvg(data.trend || []);
+
+        var cDist = data.complexityDistribution || {};
+        renderBarList('an-complexity-bars', [1, 2, 3, 4, 5].map(function (lvl) {
+          return {
+            label: COMPLEXITY_NAMES[lvl],
+            count: Number(cDist[lvl] || 0),
+            cls: lvl >= 4 ? 'bar-fill-warn' : 'bar-fill-cyan'
+          };
+        }), 'No data');
+
+        var gDist = data.gradeDistribution || {};
+        renderBarList('an-grade-bars', [
+          { label: 'Grade A (85–100)', count: Number(gDist.A || 0), cls: 'bar-fill-ok' },
+          { label: 'Grade B (70–84)', count: Number(gDist.B || 0), cls: '' },
+          { label: 'Grade C (50–69)', count: Number(gDist.C || 0), cls: 'bar-fill-warn' },
+          { label: 'Grade D (<50)', count: Number(gDist.D || 0), cls: 'bar-fill-err' }
+        ], 'No data');
+
+        var catItems = (data.categoryDistribution || []).map(function (c) {
+          return { label: c.category, count: c.count, cls: c.category === 'security' || c.category === 'bug' ? 'bar-fill-err' : '' };
+        });
+        renderBarList('an-category-bars', catItems, 'Categories appear as live AI reviews run.');
+
+        renderAnalyticsGroups(data);
+        renderAnalyticsPrs(data);
+      }
+
+      async function loadAnalytics(showToast) {
+        analyticsState.loading = true;
+        var btn = document.getElementById('btn-an-refresh');
+        if (btn) btn.disabled = true;
+        try {
+          var res = await fetch('/admin/api/analytics?' + analyticsQueryString(), { cache: 'no-store' });
+          if (res.status === 401) { window.location.reload(); return; }
+          var data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to load analytics');
+          analyticsState.data = data;
+          analyticsState.loaded = true;
+          renderAnalytics();
+          if (showToast) showBanner('Analytics refreshed.', false);
+        } catch (err) {
+          showBanner(err.message, true);
+        } finally {
+          analyticsState.loading = false;
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      document.querySelectorAll('#an-days-group .seg-btn').forEach(function (b) {
+        b.addEventListener('click', function () {
+          analyticsState.days = Number(b.getAttribute('data-days'));
+          document.querySelectorAll('#an-days-group .seg-btn').forEach(function (x) {
+            x.classList.toggle('active', x === b);
+          });
+          updateAnalyticsCsvLink();
+          loadAnalytics(false);
+        });
+      });
+
+      document.getElementById('an-filter-repo').addEventListener('change', function (ev) {
+        analyticsState.repo = ev.target.value || '';
+        updateAnalyticsCsvLink();
+        loadAnalytics(false);
+      });
+
+      document.getElementById('an-filter-author').addEventListener('change', function (ev) {
+        analyticsState.author = ev.target.value || '';
+        updateAnalyticsCsvLink();
+        loadAnalytics(false);
+      });
+
+      document.querySelectorAll('#an-group-toggle .seg-btn').forEach(function (b) {
+        b.addEventListener('click', function () {
+          analyticsState.groupBy = b.getAttribute('data-group') || 'repo';
+          document.querySelectorAll('#an-group-toggle .seg-btn').forEach(function (x) {
+            x.classList.toggle('active', x === b);
+          });
+          if (analyticsState.data) renderAnalyticsGroups(analyticsState.data);
+        });
+      });
+
+      document.getElementById('an-sort').addEventListener('change', function (ev) {
+        analyticsState.sortBy = ev.target.value || 'recent';
+        if (analyticsState.data) renderAnalyticsPrs(analyticsState.data);
+      });
+
+      document.getElementById('btn-an-refresh').addEventListener('click', function () {
+        loadAnalytics(true);
+      });
+
+      document.getElementById('btn-an-backfill').addEventListener('click', async function () {
+        var btn = document.getElementById('btn-an-backfill');
+        btn.disabled = true;
+        var prevText = btn.textContent;
+        btn.textContent = 'Syncing…';
+        try {
+          var days = analyticsState.days > 0 ? Math.min(90, Math.max(7, analyticsState.days)) : 30;
+          var data = await apiPost('/admin/api/analytics/backfill', { days: days });
+          var msg = 'Synced ' + (data.prsSynced || 0) + ' PR(s) (' + (data.roundsInserted || 0) + ' new round(s)) across ' + (data.installationsScanned || 0) + ' installation(s).';
+          if (data.warnings && data.warnings.length) msg += ' Warnings: ' + data.warnings.join('; ');
+          await loadAnalytics(false);
+          showBanner(msg, false);
+        } catch (err) {
+          showBanner(err.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = prevText;
+        }
       });
 
       // Review strictness cards
@@ -2360,11 +3158,47 @@ export async function handleAdmin(
     });
   }
 
+  if (path === '/admin/api/analytics' || path === '/admin/api/analytics.csv') {
+    if (req.method !== 'GET') return jsonResponse({ error: 'method not allowed' }, 405);
+    if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
+    const hubParams = new URLSearchParams();
+    const rawDays = url.searchParams.get('days');
+    if (rawDays !== null && rawDays !== '') {
+      const n = Number(rawDays);
+      if (!Number.isFinite(n) || n < 0 || n > 365) {
+        return jsonResponse({ error: 'days must be an integer between 0 and 365' }, 400);
+      }
+      hubParams.set('days', String(Math.round(n)));
+    }
+    const repoParam = (url.searchParams.get('repo') || '').trim();
+    const authorParam = (url.searchParams.get('author') || '').trim();
+    if (repoParam) hubParams.set('repo', repoParam);
+    if (authorParam) hubParams.set('author', authorParam);
+    if (path === '/admin/api/analytics.csv') hubParams.set('limit', '0');
+
+    const qs = hubParams.toString();
+    const hubRes = await hub.fetch(`https://hub/admin/analytics${qs ? `?${qs}` : ''}`, { method: 'GET' });
+    if (!hubRes.ok) return jsonResponse({ error: `hub returned ${hubRes.status}` }, 502);
+    const data = await hubRes.json() as AnalyticsResponse;
+    if (path === '/admin/api/analytics.csv') {
+      const daysLabel = data.days > 0 ? `${data.days}d` : 'all';
+      return new Response(serializeAnalyticsCsv(data.prs || []), {
+        status: 200,
+        headers: securityHeaders({
+          'content-type': 'text/csv; charset=utf-8',
+          'content-disposition': `attachment; filename="litecr-pr-analytics-${daysLabel}.csv"`,
+        }),
+      });
+    }
+    return jsonResponse(data);
+  }
+
   if (
     path === '/admin/api/settings' ||
     path === '/admin/api/ai-secrets' ||
     path === '/admin/api/reset' ||
-    path === '/admin/api/reconcile'
+    path === '/admin/api/reconcile' ||
+    path === '/admin/api/analytics/backfill'
   ) {
     if (req.method !== 'POST') return jsonResponse({ error: 'method not allowed' }, 405);
     if (!checkSameOrigin(req, url)) return jsonResponse({ error: 'cross-origin request blocked' }, 403);
@@ -2372,7 +3206,7 @@ export async function handleAdmin(
     const expectedCsrf = await deriveCsrfToken(session.signingKey, session.nonce);
     const headerCsrf = req.headers.get('x-csrf-token') || '';
     let bodyObj: Record<string, unknown> = {};
-    if (path === '/admin/api/settings' || path === '/admin/api/ai-secrets') {
+    if (path === '/admin/api/settings' || path === '/admin/api/ai-secrets' || path === '/admin/api/analytics/backfill') {
       try {
         const parsed = await req.json();
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -2380,11 +3214,28 @@ export async function handleAdmin(
         }
         bodyObj = parsed as Record<string, unknown>;
       } catch {
-        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+        if (path !== '/admin/api/analytics/backfill') {
+          return jsonResponse({ error: 'Invalid JSON body' }, 400);
+        }
       }
     }
     const csrf = headerCsrf || (typeof bodyObj.csrf === 'string' ? bodyObj.csrf : '');
     if (!safeEqual(csrf, expectedCsrf)) return jsonResponse({ error: 'invalid csrf token' }, 403);
+
+    if (path === '/admin/api/analytics/backfill') {
+      const rawDays = bodyObj.days !== undefined ? Number(bodyObj.days) : 30;
+      const days = Number.isFinite(rawDays) ? Math.max(1, Math.min(90, Math.round(rawDays))) : 30;
+      const bfRes = await hub.fetch('https://hub/admin/analytics/backfill', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ days }),
+      });
+      const text = await bfRes.text();
+      return new Response(text, {
+        status: bfRes.status,
+        headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+      });
+    }
 
     if (path === '/admin/api/reconcile') {
       const recRes = await hub.fetch('https://hub/reconcile', { method: 'POST' });

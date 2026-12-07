@@ -444,6 +444,57 @@ try {
 
     delete gh.s.files[`${baseSha}:.github/review-bot.yml`];
     log('ok  .github/review-bot.yml and pause/resume');
+
+    // --- PR analytics recorded in Hub SQLite, lifecycle webhook updates merge state, and /admin APIs serve JSON + CSV
+    const mergedAtIso = new Date().toISOString();
+    const [lcCode] = await hook('pull_request', {
+      action: 'closed',
+      repository: { full_name: 'acme/app', private: false },
+      pull_request: {
+        number: 1,
+        title: gh.s.prs['acme/app#1']!.title,
+        user: { login: 'alice' },
+        merged: true,
+        merged_at: mergedAtIso,
+      },
+    });
+    assert.equal(lcCode, 202);
+
+    const anOwnerCookie = await createOAuthSessionCookieValue(OAUTH_SECRET, 'acme');
+    const anRes = await fetch(BASE + '/admin/api/analytics?days=30', {
+      headers: { cookie: `litecr_admin_session=${anOwnerCookie.value}` },
+    });
+    assert.equal(anRes.status, 200);
+    const an = await anRes.json() as {
+      summary: { totalPrs: number; mergedPrs: number; totalRounds: number };
+      prs: Array<{ repo: string; pr: number; prState: string; rounds: number; qualityGrade: string; maxComplexity: number }>;
+    };
+    assert.ok(an.summary.totalPrs >= 1);
+    assert.equal(an.summary.mergedPrs, 1);
+    assert.ok(an.summary.totalRounds >= 2);
+    const pr1An = an.prs.find(p => p.repo === 'acme/app' && p.pr === 1);
+    assert.ok(pr1An);
+    assert.equal(pr1An.prState, 'merged');
+    assert.ok(pr1An.rounds >= 2);
+    assert.ok(['A', 'B', 'C', 'D'].includes(pr1An.qualityGrade));
+    assert.ok(pr1An.maxComplexity >= 1 && pr1An.maxComplexity <= 5);
+
+    const csvRes = await fetch(BASE + '/admin/api/analytics.csv?days=30', {
+      headers: { cookie: `litecr_admin_session=${anOwnerCookie.value}` },
+    });
+    assert.equal(csvRes.status, 200);
+    assert.match(csvRes.headers.get('content-type') || '', /text\/csv/);
+    const csvText = await csvRes.text();
+    assert.match(csvText, /acme\/app,1,/);
+
+    // Reopen PR #1 so downstream tests continue with open state
+    const [reopenCode] = await hook('pull_request', {
+      action: 'reopened',
+      repository: { full_name: 'acme/app', private: false },
+      pull_request: { number: 1, title: gh.s.prs['acme/app#1']!.title, user: { login: 'alice' } },
+    });
+    assert.equal(reopenCode, 202);
+    log('ok  PR analytics SQLite, lifecycle webhook, JSON & CSV export');
   }
 
   // --- opt-in orphan-branch visual diagrams (DIAGRAMS=on + REVIEW_DIAGRAM=always)

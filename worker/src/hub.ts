@@ -50,6 +50,16 @@ import {
 } from './secrets.ts';
 import { reviewWithModel, type ModelEnv } from './llm.ts';
 import { publishDiagram } from './assets.ts';
+import {
+  backfillAnalyticsFromGitHub,
+  initAnalyticsSchema,
+  purgeExpiredAnalytics,
+  queryAnalytics,
+  recordPrLifecycle,
+  recordReviewRound,
+} from './analytics.ts';
+import type { PrLifecycleEvent } from './events.ts';
+import { normalizeVerdict, sanitizeReviewRoundMetrics } from '../../core/metrics.ts';
 import { github } from '../../core/github.ts';
 import { runReviewTask, runControlTask } from '../../core/task.ts';
 import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.ts';
@@ -225,10 +235,13 @@ interface ResultPayload {
   status?: string;
   reason?: string;
   reviewId?: number;
+  head?: string;
+  findings?: number;
   verdict?: Verdict | string;
   reviewUrl?: string;
   resolve?: unknown[];
   diagram?: unknown;
+  metrics?: unknown;
 }
 
 interface RunnerWsMessage extends ResultPayload {
@@ -347,6 +360,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS pool_boots (id TEXT PRIMARY KEY, provider TEXT NOT NULL, started_at INTEGER NOT NULL)');
+    initAnalyticsSchema(this.sql);
     this.overrides = this.loadOverrides();
     this.cfg = settings(env, this.overrides);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
@@ -712,7 +726,41 @@ export class Hub extends DurableObject<WorkerEnv> {
       await this.dispatch();
       return new Response(t ? `task ${t}` : 'nothing to do', { status: 202 });
     }
+    if (p === '/pr-lifecycle' && req.method === 'POST') {
+      let ev: PrLifecycleEvent;
+      try { ev = await req.json<PrLifecycleEvent>(); } catch { return new Response('bad json', { status: 400 }); }
+      if (!ev?.repo || !Number.isInteger(ev.pr)) return new Response('bad payload', { status: 400 });
+      const check = await this.checkOwnerAllowed(repoOwner(ev.repo));
+      if (check !== 'allowed') return new Response(null, { status: 204 });
+      const updated = recordPrLifecycle(this.sql, ev);
+      return updated ? new Response('updated', { status: 202 }) : new Response(null, { status: 204 });
+    }
     if (p === '/reconcile') { const n = await this.reconcile(); return Response.json({ created: n }); }
+    if (p === '/admin/analytics' && req.method === 'GET') {
+      const daysParam = url.searchParams.get('days');
+      const days = daysParam !== null && daysParam !== '' ? Number(daysParam) : 30;
+      const repo = url.searchParams.get('repo') || '';
+      const author = url.searchParams.get('author') || '';
+      const limitParam = url.searchParams.get('limit');
+      const maxPrs = limitParam !== null && limitParam !== '' ? Number(limitParam) : undefined;
+      return Response.json(queryAnalytics(this.sql, { days, repo, author, maxPrs }));
+    }
+    if (p === '/admin/analytics/backfill' && req.method === 'POST') {
+      let body: { days?: number } = {};
+      try { body = await req.json<{ days?: number }>(); } catch {}
+      try {
+        const res = await backfillAnalyticsFromGitHub(this.sql, {
+          app: this.app,
+          bot: this.cfg.bot,
+          policy: this.cfg.allowedOwners,
+          resolveAppOwner: () => this.resolveAppOwner(),
+          days: body?.days,
+        });
+        return Response.json({ ok: true, ...res });
+      } catch (err) {
+        return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+      }
+    }
     if (p === '/admin/auth-config' && req.method === 'GET') {
       const resolved = await this.resolveEffectiveAdminUsers(this.overrides);
       return Response.json({
@@ -1317,6 +1365,50 @@ export class Hub extends DurableObject<WorkerEnv> {
     if (m.status === 'done' || m.status === 'skipped') {
       if (m.status === 'done' && Array.isArray(m.resolve) && m.resolve.length) await this.resolveThreads(t, m.resolve.slice(0, 50));
       if (m.status === 'done' && this.cfg.diagrams && m.diagram && !['thread', 'control'].includes(t.trigger)) await this.publishTaskDiagram(t, m.diagram);
+      if (m.status === 'done' && !['thread', 'pause', 'resume'].includes(t.trigger)) {
+        const metrics = sanitizeReviewRoundMetrics(m.metrics) || (
+          (m.head || t.head_sha)
+            ? {
+                prTitle: '',
+                prAuthor: '',
+                headSha: String(m.head || t.head_sha || ''),
+                verdict: normalizeVerdict(m.verdict),
+                complexity: 2 as const,
+                complexitySource: 'heuristic' as const,
+                reviewMinutes: 5,
+                filesChanged: 0,
+                additions: 0,
+                deletions: 0,
+                directoriesTouched: 0,
+                blockingCount: m.verdict === 'blocking' ? Math.max(1, Number(m.findings) || 0) : 0,
+                noteCount: m.verdict === 'notes' ? Math.max(1, Number(m.findings) || 0) : 0,
+                p1Count: m.verdict === 'blocking' ? Math.max(1, Number(m.findings) || 0) : 0,
+                p2Count: 0,
+                p3Count: m.verdict === 'notes' ? Math.max(1, Number(m.findings) || 0) : 0,
+                categories: {},
+                prevFixed: 0,
+                prevStillPresent: 0,
+                prevWithdrawn: 0,
+                verifyDropped: 0,
+                durationMs: t.assigned_at ? Math.max(0, Date.now() - t.assigned_at) : 0,
+                model: '',
+                ...(m.reviewUrl ? { reviewUrl: String(m.reviewUrl).slice(0, 300) } : {}),
+                reviewedAt: Date.now(),
+              }
+            : null
+        );
+        if (metrics) {
+          try {
+            recordReviewRound(this.sql, {
+              repo: t.repo,
+              pr: t.pr,
+              repoPrivate: t.repo_private === 1 ? true : (t.repo_private === 0 ? false : null),
+              metrics,
+              source: 'live',
+            });
+          } catch {}
+        }
+      }
       if (t.again) {
         t.sched = {};
         this.save(t, { state: 'pending', again: 0, provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });
@@ -1506,6 +1598,7 @@ export class Hub extends DurableObject<WorkerEnv> {
       this.sql.exec(`DELETE FROM tasks WHERE state IN ('done', 'skipped', 'failed') AND updated_at < ?`, now - KEEP_MS);
       this.sql.exec('DELETE FROM deliveries WHERE at < ?', now - 3 * 24 * 3600 * 1000);
       this.sql.exec(`DELETE FROM kv WHERE k LIKE 'notified:%' AND CAST(v AS INTEGER) < ?`, now - 2 * 3600 * 1000);
+      purgeExpiredAnalytics(this.sql, now);
       this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('cleaned', ?)`, String(now));
     }
     await this.dispatch();
