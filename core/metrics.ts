@@ -316,6 +316,33 @@ export interface AnalyticsTuningHint {
   configSnippet?: string;
 }
 
+export interface AnalyticsGeneratedRuleItem {
+  kind: 'hotspot' | 'category' | 'size' | 'verify' | 'noise';
+  path: string;
+  summary: string;
+  evidence: string;
+}
+
+export interface AnalyticsRuleSuggestions {
+  /** Ready-to-commit .github/review-bot.yml snippet (guaranteed parseRepoConfig-valid). */
+  reviewBotYaml: string;
+  /** Ready-to-paste AGENTS.md / team review checklist Markdown snippet. */
+  agentsMarkdown: string;
+  /** Structured signals that produced the generated rules. */
+  rules: AnalyticsGeneratedRuleItem[];
+  /** True when enough recurring signal existed to synthesize tailored rules. */
+  hasSignal: boolean;
+}
+
+export interface AnalyticsDigestReport {
+  days: number;
+  repo: string;
+  generatedAt: number;
+  prsReviewed: number;
+  headline: string;
+  text: string;
+}
+
 export interface AnalyticsMergedBlockingPr {
   repo: string;
   pr: number;
@@ -467,6 +494,7 @@ export interface AnalyticsResponse {
   categoryDistribution: Array<{ category: FindingCategory; count: number }>;
   categorySignal: AnalyticsCategorySignalRow[];
   tuningHints: AnalyticsTuningHint[];
+  ruleSuggestions: AnalyticsRuleSuggestions;
   mergedWithBlockingPrs: AnalyticsMergedBlockingPr[];
   cycleTime: AnalyticsCycleTimeBreakdown;
   byPrSize: AnalyticsPrSizeBucketRow[];
@@ -1629,4 +1657,425 @@ export function extractModelCommentCategories(comments: readonly ModelComment[] 
     out[cat] = (out[cat] || 0) + 1;
   }
   return out;
+}
+
+const CATEGORY_GUIDANCE: Record<FindingCategory, { short: string; checklist: string }> = {
+  security: {
+    short: 'Validate auth/authorization boundaries, input sanitization, CSRF/origin checks, and secret handling.',
+    checklist: 'Verify authn/authz checks, untrusted input validation, CSRF/origin guards, and ensure secrets are never logged or leaked.',
+  },
+  concurrency: {
+    short: 'Check race conditions, shared mutable state, lock/transaction boundaries, and idempotency on retries.',
+    checklist: 'Audit shared state mutations, async ordering, retry idempotency, and race conditions across concurrent requests.',
+  },
+  bug: {
+    short: 'Verify edge cases, null/undefined handling, boundary checks, and error propagation.',
+    checklist: 'Check boundary conditions, null/empty inputs, error paths, and invariants on every modified branch.',
+  },
+  logic: {
+    short: 'Cross-check conditional invariants, off-by-one boundaries, and cohort/filter consistency.',
+    checklist: 'Validate branching invariants, edge-case state transitions, and aggregation/filter consistency before merging.',
+  },
+  performance: {
+    short: 'Check for N+1 queries, unbounded loops/allocations, and hot-path latency regressions.',
+    checklist: 'Avoid N+1 queries, unbounded scans, and avoidable allocations on hot paths.',
+  },
+  testing: {
+    short: 'Ensure modified behavior and edge cases have focused regression tests.',
+    checklist: 'Add focused regression tests covering new branches, error paths, and edge cases introduced by the PR.',
+  },
+  maintainability: {
+    short: 'Keep interfaces cohesive, avoid duplicated invariants, and ensure types stay aligned.',
+    checklist: 'Keep shared types/contracts in sync and avoid duplicating non-trivial business invariants.',
+  },
+  other: {
+    short: 'Focus on concrete regressions, contract mismatches, and silent failure modes.',
+    checklist: 'Check for silent failure modes, contract mismatches, and undocumented behavioral regressions.',
+  },
+};
+
+function sanitizeRuleText(raw: string): string {
+  return String(raw || '').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function sanitizeGlobPath(raw: string): string {
+  return String(raw || '').replace(/[\x00-\x1f\x7f]/g, '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+}
+
+/**
+ * Deterministically synthesizes a valid `.github/review-bot.yml` snippet and an `AGENTS.md`
+ * review checklist from recurring hotspots, finding categories, verifier/FP rates, and PR sizing.
+ */
+export function buildRuleSuggestions(args: {
+  days?: number;
+  repo?: string;
+  summary: AnalyticsSummary;
+  hotspots: readonly AnalyticsHotspotRow[];
+  categorySignal: readonly AnalyticsCategorySignalRow[];
+  byPrSize?: readonly AnalyticsPrSizeBucketRow[];
+}): AnalyticsRuleSuggestions {
+  const { summary, hotspots, categorySignal, byPrSize } = args;
+  const scopeLabel = sanitizeRuleText(args.repo || '') || 'all repositories';
+  const windowLabel = args.days && args.days > 0 ? `last ${Math.round(args.days)}d` : 'all time';
+
+  const rules: AnalyticsGeneratedRuleItem[] = [];
+  const pathInstructions: Array<{ path: string; lines: string[] }> = [];
+
+  // 1. Identify top recurring categories (prefer blocking-heavy categories, fallback to high-volume).
+  const topCategories = [...categorySignal]
+    .filter(c => c.category !== 'other' && (c.blocking >= 2 || c.total >= 3))
+    .sort((a, b) => (b.blocking - a.blocking) || (b.total - a.total) || a.category.localeCompare(b.category))
+    .slice(0, 3);
+
+  // 2. Group recurring hotspots by (repo, parent directory) so files from different repositories never mix.
+  const dirGroups = new Map<string, {
+    repo: string;
+    dir: string;
+    files: string[];
+    blocking: number;
+    findings: number;
+    prs: number;
+  }>();
+  for (const h of hotspots) {
+    const cleanPath = sanitizeGlobPath(h.path);
+    if (!cleanPath) continue;
+    const repoName = sanitizeRuleText(h.repo || '');
+    const slash = cleanPath.lastIndexOf('/');
+    const dir = slash > 0 ? cleanPath.slice(0, slash) : '';
+    const key = `${repoName}\0${dir || cleanPath}`;
+    let g = dirGroups.get(key);
+    if (!g) {
+      g = { repo: repoName, dir, files: [], blocking: 0, findings: 0, prs: 0 };
+      dirGroups.set(key, g);
+    }
+    if (!g.files.includes(cleanPath)) g.files.push(cleanPath);
+    g.blocking += h.blocking;
+    g.findings += h.findings;
+    g.prs = Math.max(g.prs, h.prs);
+  }
+
+  const rankedHotspots = [...dirGroups.values()]
+    .filter(g => g.blocking >= 2 || g.findings >= 3)
+    .sort((a, b) => (b.blocking - a.blocking) || (b.findings - a.findings) || (b.prs - a.prs) || a.repo.localeCompare(b.repo) || (a.files[0] || '').localeCompare(b.files[0] || ''))
+    .slice(0, 3);
+
+  const primaryCatAdvice = topCategories.slice(0, 2).map(c => CATEGORY_GUIDANCE[c.category].short);
+  const pathInstructionByGlob = new Map<string, { path: string; lines: string[] }>();
+
+  for (const g of rankedHotspots) {
+    const glob = g.files.length >= 2 && g.dir ? `${g.dir}/**` : g.files[0]!;
+    const repoPrefix = !args.repo && g.repo ? `${g.repo} · ` : '';
+    const hotspotLine = `${repoPrefix}High-churn hotspot (${g.blocking} blocking / ${g.findings} total findings). Review changes carefully for regressions and missing edge-case tests.`;
+    const existing = pathInstructionByGlob.get(glob);
+    if (existing) {
+      existing.lines.push(hotspotLine);
+    } else {
+      const lines: string[] = [hotspotLine];
+      for (const tip of primaryCatAdvice) lines.push(tip);
+      const entry = { path: glob, lines };
+      pathInstructionByGlob.set(glob, entry);
+      pathInstructions.push(entry);
+    }
+    rules.push({
+      kind: 'hotspot',
+      path: glob,
+      summary: `Targeted guardrails for ${glob}`,
+      evidence: `${repoPrefix}${g.blocking} blocking, ${g.findings} total findings`,
+    });
+  }
+
+  // 3. Global category guardrails when recurring categories exist.
+  if (topCategories.length > 0) {
+    const catNames = topCategories.map(c => c.category).join(', ');
+    const catLines = topCategories.map(c => `[${c.category}] ${CATEGORY_GUIDANCE[c.category].short}`);
+    if (summary.falsePositiveRate !== null && summary.falsePositiveRate >= 0.18 && summary.withdrawnCount >= 2) {
+      catLines.push('Only flag high-confidence bugs and regressions; skip stylistic nits.');
+    }
+    pathInstructions.push({ path: '**', lines: catLines });
+    const totalCatBlocking = topCategories.reduce((s, c) => s + c.blocking, 0);
+    const totalCatFindings = topCategories.reduce((s, c) => s + c.total, 0);
+    rules.push({
+      kind: 'category',
+      path: '**',
+      summary: `Recurring categories: ${catNames}`,
+      evidence: `${totalCatBlocking} blocking / ${totalCatFindings} findings across top categories`,
+    });
+  }
+
+  // 4. Verifier mode recommendation.
+  let verifyMode: 'all' | null = null;
+  if (summary.falsePositiveRate !== null && summary.falsePositiveRate >= 0.18 && summary.withdrawnCount >= 2) {
+    verifyMode = 'all';
+    rules.push({
+      kind: 'verify',
+      path: 'verify: all',
+      summary: 'Enable independent verifier across all findings',
+      evidence: `${Math.round(summary.falsePositiveRate * 100)}% withdrawal rate (${summary.withdrawnCount} withdrawn)`,
+    });
+  } else if (summary.verifyDroppedTotal + summary.verifyDowngradedTotal >= 2) {
+    verifyMode = 'all';
+    const filtered = summary.verifyDroppedTotal + summary.verifyDowngradedTotal;
+    rules.push({
+      kind: 'verify',
+      path: 'verify: all',
+      summary: 'Keep full verifier enabled to suppress noise',
+      evidence: `${filtered} noisy finding${filtered === 1 ? '' : 's'} filtered before posting`,
+    });
+  }
+
+  // 5. Noise / low-priority P3 path_filters suggestion.
+  let suggestPathFilters = false;
+  const totalP = summary.totalP1 + summary.totalP2 + summary.totalP3;
+  if (summary.totalP3 >= 10 && totalP > 0 && summary.totalP3 / totalP >= 0.65 && (summary.resolutionRate === null || summary.resolutionRate < 0.45)) {
+    suggestPathFilters = true;
+    rules.push({
+      kind: 'noise',
+      path: 'path_filters',
+      summary: 'Exclude low-signal docs & fixtures from review diff',
+      evidence: `${Math.round((summary.totalP3 / totalP) * 100)}% P3 notes (${summary.totalP3}/${totalP})`,
+    });
+  }
+
+  // 6. PR size guardrail for AGENTS.md.
+  let sizeAdvice: { headline: string; evidence: string } | null = null;
+  if (byPrSize && byPrSize.length) {
+    let smallPrs = 0;
+    let smallBlocking = 0;
+    let largePrs = 0;
+    let largeBlocking = 0;
+    for (const row of byPrSize) {
+      if (row.bucket === 'XS' || row.bucket === 'S') {
+        smallPrs += row.prs;
+        smallBlocking += Math.round(row.blockingPrRate * row.prs);
+      } else if (row.bucket === 'L' || row.bucket === 'XL') {
+        largePrs += row.prs;
+        largeBlocking += Math.round(row.blockingPrRate * row.prs);
+      }
+    }
+    if (largePrs >= 2) {
+      const largeRate = largeBlocking / largePrs;
+      const smallRate = smallPrs >= 2 ? smallBlocking / smallPrs : null;
+      if ((smallRate !== null && largeRate - smallRate >= 0.2) || (smallRate === null && largeRate >= 0.5)) {
+        const cmp = smallRate !== null
+          ? ` (${Math.round(largeRate * 100)}% blocking vs ${Math.round(smallRate * 100)}% for XS/S)`
+          : ` (${Math.round(largeRate * 100)}% blocking across ${largePrs} L/XL PRs)`;
+        sizeAdvice = {
+          headline: `Keep PRs under 500 changed lines where practical${cmp}.`,
+          evidence: `${largePrs} L/XL PRs at ${Math.round(largeRate * 100)}% blocking rate`,
+        };
+        rules.push({
+          kind: 'size',
+          path: 'PR size',
+          summary: 'Split large (>500 line) PRs to curb rework',
+          evidence: sizeAdvice.evidence,
+        });
+      }
+    }
+  }
+
+  const hasSignal = rules.length > 0;
+
+  // Build guaranteed-valid .github/review-bot.yml
+  const yamlLines: string[] = [
+    `# Suggested .github/review-bot.yml (${scopeLabel}, ${windowLabel})`,
+  ];
+  if (!hasSignal || (!verifyMode && !suggestPathFilters && pathInstructions.length === 0)) {
+    yamlLines.push(
+      hasSignal
+        ? '# Current signals are PR-hygiene only (see AGENTS.md tab); baseline config:'
+        : '# Not enough recurring findings yet — starter baseline:',
+      'verify: all',
+      'path_instructions:',
+      '  - path: "**"',
+      '    instructions: |',
+      '      Focus on high-confidence correctness, security, and regression risks; skip style nits.',
+    );
+  } else {
+    if (verifyMode) {
+      yamlLines.push(`verify: ${verifyMode}`);
+    }
+    if (suggestPathFilters) {
+      yamlLines.push(
+        'path_filters:',
+        '  - "!**/*.md"',
+        '  - "!**/fixtures/**"',
+        '  - "!**/__snapshots__/**"',
+      );
+    }
+    if (pathInstructions.length > 0) {
+      yamlLines.push('path_instructions:');
+      for (const entry of pathInstructions) {
+        yamlLines.push(`  - path: ${JSON.stringify(entry.path)}`);
+        yamlLines.push('    instructions: |');
+        for (const line of entry.lines) {
+          yamlLines.push(`      - ${sanitizeRuleText(line)}`);
+        }
+      }
+    }
+  }
+
+  // Build ready-to-paste AGENTS.md / team review checklist
+  const mdLines: string[] = [
+    `## Code Review Checklist (${scopeLabel}, ${windowLabel})`,
+    '',
+  ];
+  if (!hasSignal) {
+    mdLines.push(
+      '- Verify edge cases, error paths, and regression tests for every modified module.',
+      '- Keep pull requests focused and small so review turnaround stays fast.',
+    );
+  } else {
+    if (rankedHotspots.length > 0) {
+      mdLines.push('### High-Risk Hotspots');
+      for (const g of rankedHotspots) {
+        const glob = g.files.length >= 2 && g.dir ? `${g.dir}/**` : g.files[0]!;
+        const repoPrefix = !args.repo && g.repo ? `${g.repo} · ` : '';
+        mdLines.push(`- ${repoPrefix}\`${glob}\` (${g.blocking} blocking / ${g.findings} total findings): add targeted regression tests and double-check invariants before opening a PR.`);
+      }
+      mdLines.push('');
+    }
+    if (topCategories.length > 0) {
+      mdLines.push('### Recurring Defect Checks');
+      for (const c of topCategories) {
+        mdLines.push(`- **${c.category}** (${c.blocking} blocking / ${c.total} total): ${CATEGORY_GUIDANCE[c.category].checklist}`);
+      }
+      mdLines.push('');
+    }
+    if (sizeAdvice || summary.mergedWithBlockingCount > 0) {
+      mdLines.push('### PR Hygiene');
+      if (sizeAdvice) mdLines.push(`- ${sizeAdvice.headline}`);
+      if (summary.mergedWithBlockingCount > 0) {
+        mdLines.push(`- Resolve all blocking review findings before merging (${summary.mergedWithBlockingCount} PR${summary.mergedWithBlockingCount === 1 ? '' : 's'} merged with unresolved blockers in this window).`);
+      }
+      mdLines.push('');
+    }
+    if (mdLines.length <= 2) {
+      mdLines.push('### Review Signal Hygiene');
+      if (verifyMode) mdLines.push('- Keep independent review verification enabled (`verify: all`) to suppress low-confidence findings.');
+      if (suggestPathFilters) mdLines.push('- Exclude generated files, fixtures, and snapshots via `path_filters` to keep reviews focused on production logic.');
+      mdLines.push('');
+    }
+  }
+
+  return {
+    reviewBotYaml: yamlLines.join('\n') + '\n',
+    agentsMarkdown: mdLines.join('\n').trimEnd() + '\n',
+    rules,
+    hasSignal,
+  };
+}
+
+function formatDigestDurationHours(hours: number | null): string {
+  if (hours === null || !Number.isFinite(hours)) return '—';
+  if (hours < 1) return `${Math.round(hours * 60)}m`;
+  if (hours < 48) return `${hours.toFixed(1)}h`;
+  return `${(hours / 24).toFixed(1)}d`;
+}
+
+function formatDigestMinutes(mins: number | null): string {
+  if (mins === null || !Number.isFinite(mins)) return '—';
+  if (mins < 60) return `${Math.round(mins)}m`;
+  if (mins < 48 * 60) return `${(mins / 60).toFixed(1)}h`;
+  return `${(mins / (24 * 60)).toFixed(1)}d`;
+}
+
+/**
+ * Formats a concise, webhook-friendly weekly PR review digest suitable for Slack, Discord,
+ * Feishu, or generic `{"text": ...}` receivers via `NOTIFY_WEBHOOK`.
+ */
+export function buildWeeklyDigest(
+  analytics: AnalyticsResponse,
+  opts: { botName?: string; dashboardUrl?: string } = {},
+): AnalyticsDigestReport {
+  const bot = sanitizeRuleText(opts.botName || 'litecr') || 'litecr';
+  const days = analytics.days;
+  const repo = sanitizeRuleText(analytics.repo || '');
+  const windowText = days > 0 ? `last ${days}d` : 'all time';
+  const scopeText = repo ? ` · ${repo}` : '';
+  const headline = `[${bot}] Weekly PR Review Digest (${windowText}${scopeText})`;
+  const s = analytics.summary;
+
+  if (s.totalPrs === 0) {
+    const lines = [
+      headline,
+      `No pull requests were reviewed in ${windowText}${repo ? ` for ${repo}` : ''}.`,
+    ];
+    if (opts.dashboardUrl) lines.push(`Dashboard: ${opts.dashboardUrl}`);
+    return {
+      days,
+      repo,
+      generatedAt: analytics.generatedAt,
+      prsReviewed: 0,
+      headline,
+      text: lines.join('\n'),
+    };
+  }
+
+  const lines: string[] = [headline];
+
+  // Line 1: Throughput & quality
+  const cleanPct = Math.round(s.firstPassCleanRate * 100);
+  const fixPart = s.resolutionRate !== null ? ` · Fix rate ${Math.round(s.resolutionRate * 100)}%` : '';
+  lines.push(
+    `• PRs: ${s.totalPrs} reviewed (${s.mergedPrs} merged, ${s.totalRounds} rounds) · First-pass clean ${cleanPct}% · Avg quality ${s.avgQualityScore}/100`,
+  );
+
+  // Line 2: Findings, merge hygiene & verifier
+  const verifiedFiltered = s.verifyDroppedTotal + s.verifyDowngradedTotal;
+  const hygieneParts: string[] = [`${s.totalBlocking} blocking / ${s.totalNotes} notes${fixPart}`];
+  if (s.mergedWithBlockingCount > 0) {
+    hygieneParts.push(`⚠ ${s.mergedWithBlockingCount} merged w/ blocking`);
+  }
+  if (verifiedFiltered > 0) {
+    hygieneParts.push(`Verifier filtered ${verifiedFiltered}`);
+  }
+  lines.push(`• Signal: ${hygieneParts.join(' · ')}`);
+
+  // Line 3: Cycle time (if any metric present)
+  const ctParts: string[] = [];
+  if (s.medianTtfrMinutes !== null) ctParts.push(`TTFR ${formatDigestMinutes(s.medianTtfrMinutes)}`);
+  if (s.medianFixHours !== null) ctParts.push(`Fix ${formatDigestDurationHours(s.medianFixHours)}`);
+  if (s.medianCycleHours !== null) ctParts.push(`Total cycle ${formatDigestDurationHours(s.medianCycleHours)}`);
+  if (ctParts.length) {
+    lines.push(`• Median Cycle: ${ctParts.join(' · ')}`);
+  }
+
+  // Line 4: Cost & latency (if present)
+  const perfParts: string[] = [];
+  if (s.avgDurationMs > 0) perfParts.push(`Avg review ${(s.avgDurationMs / 1000).toFixed(1)}s`);
+  if (s.totalEstCostUsd !== null) {
+    perfParts.push(`Est. spend $${s.totalEstCostUsd.toFixed(2)}`);
+  }
+  if (perfParts.length) {
+    lines.push(`• Efficiency: ${perfParts.join(' · ')}`);
+  }
+
+  // Hotspots (top 3)
+  const topHotspots = (analytics.hotspots || []).slice(0, 3);
+  if (topHotspots.length) {
+    const hsText = topHotspots
+      .map(h => `${h.path} (${h.blocking}B/${h.findings}T)`)
+      .join(', ');
+    lines.push(`• Top Hotspots: ${hsText}`);
+  }
+
+  // Top actionable hint (warn first, then info)
+  const topHint = (analytics.tuningHints || []).find(h => h.level === 'warn')
+    || (analytics.tuningHints || []).find(h => h.level === 'info');
+  if (topHint) {
+    lines.push(`• Action: ${topHint.title}`);
+  }
+
+  if (opts.dashboardUrl) {
+    lines.push(`Dashboard: ${opts.dashboardUrl}`);
+  }
+
+  return {
+    days,
+    repo,
+    generatedAt: analytics.generatedAt,
+    prsReviewed: s.totalPrs,
+    headline,
+    text: lines.join('\n'),
+  };
 }

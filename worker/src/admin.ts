@@ -525,6 +525,16 @@ const ADMIN_CSS = `
   .an-nowrap { white-space: nowrap; }
   .an-compact-table th, .an-compact-table td { padding: 8px 6px; font-size: 12.5px; }
   .an-expand-row > td { max-width: 0; }
+  .an-grid-rules { display: grid; grid-template-columns: minmax(0, 1.22fr) minmax(0, 0.92fr); gap: 14px; margin-bottom: 16px; align-items: stretch; }
+  .an-grid-rules .card { margin-bottom: 0; display: flex; flex-direction: column; }
+  @media (max-width: 860px) { .an-grid-rules { grid-template-columns: 1fr; } }
+  .an-rule-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .an-rule-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; font-size: 11px; background: var(--surface2); border: 1px solid var(--border); color: var(--fg); }
+  .an-rule-chip-kind { font-weight: 700; text-transform: uppercase; font-size: 10px; letter-spacing: 0.03em; color: var(--accent); }
+  .an-code-block { flex: 1; margin: 0; padding: 12px 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.5; color: var(--fg); overflow-x: auto; max-height: 330px; overflow-y: auto; white-space: pre; }
+  .an-digest-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
+  .an-digest-preview { flex: 1; margin: 0; padding: 12px 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.55; color: var(--fg); white-space: pre-wrap; word-break: break-word; max-height: 330px; overflow-y: auto; }
+  .an-card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
   .an-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
   .an-grid-2 .card { margin-bottom: 0; }
@@ -915,9 +925,24 @@ function renderDashboardPage(payload: {
               <div class="hint" id="admin-users-hint">Comma-separated GitHub usernames allowed to sign in with GitHub.</div>
             </div>
             <div class="field">
-              <div class="field-head"><label for="f-webhook">Failure alert webhook</label></div>
+              <div class="field-head"><label for="f-webhook">Alert &amp; digest webhook</label></div>
               <input id="f-webhook" class="mono-input" type="text" placeholder="https://hooks.slack.com/... (optional)">
-              <div class="hint">Optional HTTPS URL notified when a review fails or gets stuck.</div>
+              <div class="hint">Optional HTTPS URL for failure alerts and scheduled weekly analytics digests.</div>
+            </div>
+          </div>
+
+          <div class="row-2" style="margin-top:12px">
+            <div class="field">
+              <div class="field-head"><label for="f-weekly-digest">Weekly analytics digest</label></div>
+              <select id="f-weekly-digest">
+                <option value="off">Off (manual send only)</option>
+                <option value="mon-09">Monday 09:00 UTC</option>
+                <option value="mon-14">Monday 14:00 UTC</option>
+                <option value="wed-09">Wednesday 09:00 UTC</option>
+                <option value="fri-16">Friday 16:00 UTC</option>
+                <option value="sun-18">Sunday 18:00 UTC</option>
+              </select>
+              <div class="hint">Automatically posts a 7-day PR quality summary to the webhook above once per week.</div>
             </div>
           </div>
         </section>
@@ -1177,6 +1202,43 @@ function renderDashboardPage(payload: {
               <thead><tr><th>Size</th><th>PRs</th><th>Rounds</th><th>Block %</th><th>Findings</th><th>Cycle</th></tr></thead>
               <tbody id="an-size-body"></tbody>
             </table>
+          </div>
+        </section>
+      </div>
+
+      <div class="an-grid-rules">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Suggested Rules &amp; Checklist</h2>
+              <p class="sub">Synthesized from recurring hotspots, categories, verifier signal, and PR size.</p>
+            </div>
+            <div class="seg" id="an-rule-toggle">
+              <button type="button" class="seg-btn active" data-rule-tab="yaml">.github/review-bot.yml</button>
+              <button type="button" class="seg-btn" data-rule-tab="agents">AGENTS.md</button>
+            </div>
+          </div>
+          <div class="an-rule-chips" id="an-rule-chips"></div>
+          <pre class="an-code-block" id="an-rule-code"></pre>
+          <div class="an-card-actions">
+            <button class="btn btn-sec btn-sm" type="button" id="btn-an-copy-rule">Copy snippet</button>
+            <span class="muted" style="font-size:11.5px" id="an-rule-foot"></span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Weekly Digest</h2>
+              <p class="sub">7-day summary delivered to your alert webhook on schedule or on demand.</p>
+            </div>
+          </div>
+          <div class="an-digest-meta" id="an-digest-meta"></div>
+          <pre class="an-digest-preview" id="an-digest-preview">Loading weekly digest preview…</pre>
+          <div class="an-card-actions">
+            <button class="btn btn-sm" type="button" id="btn-an-send-digest">Send Digest Now</button>
+            <button class="btn btn-sec btn-sm" type="button" id="btn-an-copy-digest">Copy text</button>
+            <button class="btn btn-sec btn-sm hidden" type="button" id="btn-an-goto-webhook">Configure webhook</button>
           </div>
         </section>
       </div>
@@ -2193,6 +2255,23 @@ function renderDashboardPage(payload: {
           }
         }
         document.getElementById('f-webhook').value = eff.NOTIFY_WEBHOOK || '';
+        var wdEl = document.getElementById('f-weekly-digest');
+        if (wdEl) {
+          var wdVal = String(eff.WEEKLY_DIGEST || 'off').toLowerCase();
+          if (wdEl.options && typeof wdEl.options.length === 'number') {
+            var hasWdOpt = false;
+            for (var wi = 0; wi < wdEl.options.length; wi++) {
+              if (wdEl.options[wi].value === wdVal) { hasWdOpt = true; break; }
+            }
+            if (!hasWdOpt && wdVal && typeof wdEl.appendChild === 'function') {
+              var cOpt = document.createElement('option');
+              cOpt.value = wdVal;
+              cOpt.textContent = formatDigestSchedule(wdVal);
+              wdEl.appendChild(cOpt);
+            }
+          }
+          wdEl.value = wdVal;
+        }
         var ownerAddEl = document.getElementById('f-owner-add');
         if (ownerAddEl) ownerAddEl.value = '';
         loadAllowedOwners(eff.ALLOWED_OWNERS || '');
@@ -2211,9 +2290,11 @@ function renderDashboardPage(payload: {
         agent: '',
         groupBy: 'repo',
         sortBy: 'recent',
+        ruleTab: 'yaml',
         loaded: false,
         loading: false,
         data: null,
+        digestData: null,
         expanded: {}
       };
 
@@ -3456,7 +3537,143 @@ function renderDashboardPage(payload: {
         renderAnalyticsOpsAndStages(data);
         renderAnalyticsSignalAndHints(data);
         renderAnalyticsCycleAndSize(data);
+        renderAnalyticsRules(data);
+        renderAnalyticsDigest(analyticsState.digestData);
         renderAnalyticsPrs(data);
+      }
+
+      var DIGEST_DAY_NAMES = {
+        sun: 'Sunday',
+        mon: 'Monday',
+        tue: 'Tuesday',
+        wed: 'Wednesday',
+        thu: 'Thursday',
+        fri: 'Friday',
+        sat: 'Saturday'
+      };
+
+      function formatDigestSchedule(spec) {
+        var s = String(spec || 'off').trim().toLowerCase();
+        if (!s || s === 'off') return 'Off';
+        var parts = s.split('-');
+        if (parts.length === 2 && DIGEST_DAY_NAMES[parts[0]]) {
+          return DIGEST_DAY_NAMES[parts[0]] + ' ' + parts[1] + ':00 UTC';
+        }
+        return s;
+      }
+
+      async function copyTextWithFeedback(btn, text) {
+        if (!text) return;
+        var ok = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            ok = true;
+          }
+        } catch (_) {}
+        if (!ok) {
+          try {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+          } catch (_) {}
+        }
+        if (btn) {
+          var prev = btn.getAttribute('data-orig-label') || btn.textContent;
+          btn.setAttribute('data-orig-label', prev);
+          btn.textContent = ok ? 'Copied!' : 'Copy failed';
+          setTimeout(function () { btn.textContent = prev; }, 1600);
+        }
+      }
+
+      function renderAnalyticsRules(data) {
+        var chipsEl = document.getElementById('an-rule-chips');
+        var codeEl = document.getElementById('an-rule-code');
+        var footEl = document.getElementById('an-rule-foot');
+        if (!chipsEl || !codeEl || !footEl) return;
+        clearChildren(chipsEl);
+        var rs = data && data.ruleSuggestions;
+        if (!rs) {
+          codeEl.textContent = '';
+          footEl.textContent = '';
+          return;
+        }
+        var rules = rs.rules || [];
+        if (rules.length) {
+          rules.forEach(function (r) {
+            var chip = document.createElement('span');
+            chip.className = 'an-rule-chip';
+            chip.title = r.evidence || r.summary || '';
+            var kindEl = document.createElement('span');
+            kindEl.className = 'an-rule-chip-kind';
+            kindEl.textContent = String(r.kind || '');
+            var pathEl = document.createElement('span');
+            pathEl.textContent = String(r.path || '');
+            chip.appendChild(kindEl);
+            chip.appendChild(pathEl);
+            chipsEl.appendChild(chip);
+          });
+          footEl.textContent = 'Synthesized from ' + rules.length + ' recurring signal' + (rules.length === 1 ? '' : 's') + '.';
+        } else {
+          var baseChip = document.createElement('span');
+          baseChip.className = 'an-rule-chip';
+          var baseKind = document.createElement('span');
+          baseKind.className = 'an-rule-chip-kind';
+          baseKind.textContent = 'baseline';
+          var baseText = document.createElement('span');
+          baseText.textContent = 'starter template';
+          baseChip.appendChild(baseKind);
+          baseChip.appendChild(baseText);
+          chipsEl.appendChild(baseChip);
+          footEl.textContent = 'Not enough recurring findings yet — showing baseline template.';
+        }
+        codeEl.textContent = analyticsState.ruleTab === 'agents' ? (rs.agentsMarkdown || '') : (rs.reviewBotYaml || '');
+      }
+
+      function renderAnalyticsDigest(dd) {
+        var metaEl = document.getElementById('an-digest-meta');
+        var preEl = document.getElementById('an-digest-preview');
+        var sendBtn = document.getElementById('btn-an-send-digest');
+        var gotoBtn = document.getElementById('btn-an-goto-webhook');
+        if (!metaEl || !preEl) return;
+        clearChildren(metaEl);
+        if (!dd) {
+          preEl.textContent = 'Weekly digest preview unavailable.';
+          if (sendBtn) sendBtn.disabled = true;
+          if (gotoBtn) gotoBtn.classList.add('hidden');
+          return;
+        }
+        var sched = String(dd.schedule || 'off').toLowerCase();
+        var schedPill = document.createElement('span');
+        schedPill.className = sched !== 'off' ? 'pill pill-ok' : 'pill';
+        schedPill.textContent = sched !== 'off' ? ('Schedule: ' + formatDigestSchedule(sched)) : 'Schedule: Off';
+        metaEl.appendChild(schedPill);
+
+        var whPill = document.createElement('span');
+        whPill.className = dd.webhookConfigured ? 'pill pill-ok' : 'pill pill-warn';
+        whPill.textContent = dd.webhookConfigured ? 'Webhook ready' : 'Webhook not set';
+        metaEl.appendChild(whPill);
+
+        if (dd.lastSentAt) {
+          var lastPill = document.createElement('span');
+          lastPill.className = 'pill';
+          lastPill.textContent = 'Last sent ' + fmtTime(dd.lastSentAt);
+          metaEl.appendChild(lastPill);
+        }
+
+        preEl.textContent = (dd.digest && dd.digest.text) ? dd.digest.text : 'No digest content.';
+        if (sendBtn) {
+          sendBtn.disabled = !dd.webhookConfigured;
+          sendBtn.title = dd.webhookConfigured ? 'Send this 7-day digest to your configured webhook now' : 'Configure an alert webhook in Settings first';
+        }
+        if (gotoBtn) {
+          gotoBtn.classList.toggle('hidden', !!dd.webhookConfigured);
+        }
       }
 
       async function loadAnalytics(showToast) {
@@ -3464,11 +3681,24 @@ function renderDashboardPage(payload: {
         var btn = document.getElementById('btn-an-refresh');
         if (btn) btn.disabled = true;
         try {
-          var res = await fetch('/admin/api/analytics?' + analyticsQueryString(), { cache: 'no-store' });
+          var digestParams = new URLSearchParams();
+          digestParams.set('days', '7');
+          if (analyticsState.repo) digestParams.set('repo', analyticsState.repo);
+          var results = await Promise.all([
+            fetch('/admin/api/analytics?' + analyticsQueryString(), { cache: 'no-store' }),
+            fetch('/admin/api/analytics/digest?' + digestParams.toString(), { cache: 'no-store' }).catch(function () { return null; })
+          ]);
+          var res = results[0];
+          var dRes = results[1];
           if (res.status === 401) { window.location.reload(); return; }
           var data = await res.json();
           if (!res.ok) throw new Error(data.error || 'Failed to load analytics');
           analyticsState.data = data;
+          if (dRes && dRes.ok) {
+            try { analyticsState.digestData = await dRes.json(); } catch (_) { analyticsState.digestData = null; }
+          } else {
+            analyticsState.digestData = null;
+          }
           analyticsState.loaded = true;
           renderAnalytics();
           if (showToast) showBanner('Analytics refreshed.', false);
@@ -3526,6 +3756,52 @@ function renderDashboardPage(payload: {
 
       document.getElementById('btn-an-refresh').addEventListener('click', function () {
         loadAnalytics(true);
+      });
+
+      document.querySelectorAll('#an-rule-toggle .seg-btn').forEach(function (b) {
+        b.addEventListener('click', function () {
+          analyticsState.ruleTab = b.getAttribute('data-rule-tab') || 'yaml';
+          document.querySelectorAll('#an-rule-toggle .seg-btn').forEach(function (x) {
+            x.classList.toggle('active', x === b);
+          });
+          if (analyticsState.data) renderAnalyticsRules(analyticsState.data);
+        });
+      });
+
+      document.getElementById('btn-an-copy-rule').addEventListener('click', function () {
+        var rs = analyticsState.data && analyticsState.data.ruleSuggestions;
+        var text = rs ? (analyticsState.ruleTab === 'agents' ? rs.agentsMarkdown : rs.reviewBotYaml) : '';
+        copyTextWithFeedback(document.getElementById('btn-an-copy-rule'), text);
+      });
+
+      document.getElementById('btn-an-copy-digest').addEventListener('click', function () {
+        var text = analyticsState.digestData && analyticsState.digestData.digest ? analyticsState.digestData.digest.text : '';
+        copyTextWithFeedback(document.getElementById('btn-an-copy-digest'), text);
+      });
+
+      document.getElementById('btn-an-goto-webhook').addEventListener('click', function () {
+        var settingsTab = document.querySelector('.tab[data-tab="settings"]');
+        if (settingsTab) settingsTab.click();
+        var wh = document.getElementById('f-webhook');
+        if (wh) wh.focus();
+      });
+
+      document.getElementById('btn-an-send-digest').addEventListener('click', async function () {
+        var btn = document.getElementById('btn-an-send-digest');
+        btn.disabled = true;
+        var prevText = btn.textContent;
+        btn.textContent = 'Sending…';
+        try {
+          var payload = { days: 7 };
+          if (analyticsState.repo) payload.repo = analyticsState.repo;
+          await apiPost('/admin/api/analytics/digest', payload);
+          showBanner('Weekly digest sent to webhook.', false);
+        } catch (err) {
+          showBanner(err.message, true);
+        } finally {
+          btn.textContent = prevText;
+          btn.disabled = !(analyticsState.digestData && analyticsState.digestData.webhookConfigured);
+        }
       });
 
       document.getElementById('btn-an-backfill').addEventListener('click', async function () {
@@ -3602,7 +3878,7 @@ function renderDashboardPage(payload: {
         el.addEventListener('change', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
       });
 
-      ['f-authors', 'f-diagrams', 'f-branch', 'f-admin-users', 'f-webhook'].forEach(function (id) {
+      ['f-authors', 'f-diagrams', 'f-branch', 'f-admin-users', 'f-webhook', 'f-weekly-digest'].forEach(function (id) {
         var el = document.getElementById(id);
         if (!el) return;
         el.addEventListener('input', function () { syncConditionalPanels(); setDirty(true); });
@@ -3651,6 +3927,7 @@ function renderDashboardPage(payload: {
         var vBranch = document.getElementById('f-branch').value;
         var vAdminUsers = document.getElementById('f-admin-users').value;
         var vWebhook = document.getElementById('f-webhook').value;
+        var vWeeklyDigest = document.getElementById('f-weekly-digest').value;
         var vAllowedOwners = serializeAllowedOwners();
 
         if (selectedCheck !== (eff.CHECK || 'info')) patch.CHECK = selectedCheck;
@@ -3662,6 +3939,9 @@ function renderDashboardPage(payload: {
         if (vBranch.trim() !== String(eff.DIAGRAM_BRANCH || '').trim()) patch.DIAGRAM_BRANCH = vBranch;
         if (vAdminUsers.trim() !== String(eff.ADMIN_USERS || '').trim()) patch.ADMIN_USERS = vAdminUsers;
         if (vWebhook.trim() !== String(eff.NOTIFY_WEBHOOK || '').trim()) patch.NOTIFY_WEBHOOK = vWebhook;
+        if (String(vWeeklyDigest || 'off').trim().toLowerCase() !== String(eff.WEEKLY_DIGEST || 'off').trim().toLowerCase()) {
+          patch.WEEKLY_DIGEST = vWeeklyDigest;
+        }
 
         if (providerDirty) {
           var builtProvider;
@@ -3711,6 +3991,7 @@ function renderDashboardPage(payload: {
           if (hasSettingsChanges) {
             var cfgData = await apiPost('/admin/api/settings', patch);
             if (cfgData.config) state.config = cfgData.config;
+            analyticsState.loaded = false;
           }
           renderConfigForm();
           renderAiProviders();
@@ -4052,12 +4333,36 @@ export async function handleAdmin(
     return jsonResponse(data);
   }
 
+  if (path === '/admin/api/analytics/digest' && req.method === 'GET') {
+    if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
+    const hubParams = new URLSearchParams();
+    const rawDays = url.searchParams.get('days');
+    if (rawDays !== null && rawDays !== '') {
+      const n = Number(rawDays);
+      if (!Number.isFinite(n) || n < 0 || n > 365) {
+        return jsonResponse({ error: 'days must be an integer between 0 and 365' }, 400);
+      }
+      hubParams.set('days', String(Math.round(n)));
+    }
+    const repoParam = (url.searchParams.get('repo') || '').trim();
+    if (repoParam) hubParams.set('repo', repoParam);
+    hubParams.set('dashboardUrl', `${url.origin}/admin`);
+    const hubRes = await hub.fetch(`https://hub/admin/analytics/digest?${hubParams.toString()}`, { method: 'GET' });
+    if (!hubRes.ok) return jsonResponse({ error: `hub returned ${hubRes.status}` }, 502);
+    const text = await hubRes.text();
+    return new Response(text, {
+      status: hubRes.status,
+      headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+    });
+  }
+
   if (
     path === '/admin/api/settings' ||
     path === '/admin/api/ai-secrets' ||
     path === '/admin/api/reset' ||
     path === '/admin/api/reconcile' ||
-    path === '/admin/api/analytics/backfill'
+    path === '/admin/api/analytics/backfill' ||
+    path === '/admin/api/analytics/digest'
   ) {
     if (req.method !== 'POST') return jsonResponse({ error: 'method not allowed' }, 405);
     if (!checkSameOrigin(req, url)) return jsonResponse({ error: 'cross-origin request blocked' }, 403);
@@ -4065,7 +4370,12 @@ export async function handleAdmin(
     const expectedCsrf = await deriveCsrfToken(session.signingKey, session.nonce);
     const headerCsrf = req.headers.get('x-csrf-token') || '';
     let bodyObj: Record<string, unknown> = {};
-    if (path === '/admin/api/settings' || path === '/admin/api/ai-secrets' || path === '/admin/api/analytics/backfill') {
+    if (
+      path === '/admin/api/settings' ||
+      path === '/admin/api/ai-secrets' ||
+      path === '/admin/api/analytics/backfill' ||
+      path === '/admin/api/analytics/digest'
+    ) {
       try {
         const parsed = await req.json();
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -4073,13 +4383,32 @@ export async function handleAdmin(
         }
         bodyObj = parsed as Record<string, unknown>;
       } catch {
-        if (path !== '/admin/api/analytics/backfill') {
+        if (path !== '/admin/api/analytics/backfill' && path !== '/admin/api/analytics/digest') {
           return jsonResponse({ error: 'Invalid JSON body' }, 400);
         }
       }
     }
     const csrf = headerCsrf || (typeof bodyObj.csrf === 'string' ? bodyObj.csrf : '');
     if (!safeEqual(csrf, expectedCsrf)) return jsonResponse({ error: 'invalid csrf token' }, 403);
+
+    if (path === '/admin/api/analytics/digest') {
+      const rawDays = bodyObj.days !== undefined ? Number(bodyObj.days) : 7;
+      if (!Number.isFinite(rawDays) || rawDays < 0 || rawDays > 365) {
+        return jsonResponse({ error: 'days must be an integer between 0 and 365' }, 400);
+      }
+      const days = Math.round(rawDays);
+      const repo = typeof bodyObj.repo === 'string' ? bodyObj.repo.trim() : '';
+      const digRes = await hub.fetch('https://hub/admin/analytics/digest', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ days, ...(repo ? { repo } : {}), dashboardUrl: `${url.origin}/admin` }),
+      });
+      const text = await digRes.text();
+      return new Response(text, {
+        status: digRes.status,
+        headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+      });
+    }
 
     if (path === '/admin/api/analytics/backfill') {
       const rawDays = bodyObj.days !== undefined ? Number(bodyObj.days) : 30;

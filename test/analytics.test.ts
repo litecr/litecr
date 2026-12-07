@@ -4,7 +4,9 @@ import {
   addUsageStats,
   analyzeUnifiedDiff,
   buildReviewRoundMetrics,
+  buildRuleSuggestions,
   buildTuningHints,
+  buildWeeklyDigest,
   classifyPrSizeBucket,
   computePercentile,
   computePrCycleMetrics,
@@ -42,7 +44,14 @@ import {
   type AnalyticsSqlStorage,
 } from '../worker/src/analytics.ts';
 import type { WorkerEnvVars } from '../worker/src/util.ts';
-import { envDefaultsSnapshot, parseAllowedOwners, settings } from '../worker/src/util.ts';
+import {
+  envDefaultsSnapshot,
+  evaluateWeeklyDigestSlot,
+  mergeValidatedOverrides,
+  parseAllowedOwners,
+  settings,
+  validateWeeklyDigest,
+} from '../worker/src/util.ts';
 import { aiSecretStatus } from '../worker/src/secrets.ts';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -88,6 +97,7 @@ function makeHubState(env: WorkerEnvVars): AdminHubState {
         DIAGRAM_BRANCH: eff.diagramBranch,
         ADMIN_USERS: defaults.ADMIN_USERS,
         NOTIFY_WEBHOOK: defaults.NOTIFY_WEBHOOK,
+        WEEKLY_DIGEST: defaults.WEEKLY_DIGEST,
         PROVIDER: defaults.PROVIDER,
         ANTHROPIC_BASE_URL: defaults.ANTHROPIC_BASE_URL,
         OPENAI_BASE_URL: defaults.OPENAI_BASE_URL,
@@ -705,6 +715,12 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
     byAgent: [],
     byModel: [],
     hotspots: [],
+    ruleSuggestions: {
+      hasSignal: false,
+      rules: [],
+      reviewBotYaml: 'path_instructions:\n  - path: "src/**"\n',
+      agentsMarkdown: '# Code Review Guardrails\n',
+    },
     opsHealth: {
       available: false, totalTasks: 0, done: 0, failed: 0, skipped: 0, inFlight: 0,
       successRate: null, retriedTasks: 0, retryRate: null, rateLimitErrors: 0,
@@ -729,11 +745,25 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
 
   let lastHubUrl = '';
   let lastBackfillDays = 0;
+  let lastDigestPostBody: Record<string, unknown> | null = null;
   const hub = {
     async fetch(input: string | URL | Request, init?: RequestInit) {
       const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       lastHubUrl = u;
       if (u.includes('/admin/state')) return Response.json(makeHubState(env));
+      if (u.includes('/admin/analytics/digest')) {
+        if ((init?.method || 'GET').toUpperCase() === 'POST') {
+          lastDigestPostBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          return Response.json({ ok: true, status: 200, digest: { headline: 'LiteCR Weekly Digest', text: 'Digest body', totalPrs: 1, days: 7 } });
+        }
+        return Response.json({
+          schedule: 'mon-09',
+          webhookConfigured: true,
+          lastSentAt: 1700000000000,
+          lastSlotKey: '2026-12-07T09Z',
+          digest: { headline: 'LiteCR Weekly Digest', text: 'Digest preview text', totalPrs: 1, days: 7 },
+        });
+      }
       if (u.includes('/admin/analytics/backfill')) {
         const b = JSON.parse(String(init?.body || '{}')) as { days?: number };
         lastBackfillDays = b.days ?? 0;
@@ -747,6 +777,7 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
   // Unauthenticated requests are rejected with 401
   assert.equal((await handleAdmin(new Request('https://bot.example/admin/api/analytics'), env, hub)).status, 401);
   assert.equal((await handleAdmin(new Request('https://bot.example/admin/api/analytics.csv'), env, hub)).status, 401);
+  assert.equal((await handleAdmin(new Request('https://bot.example/admin/api/analytics/digest'), env, hub)).status, 401);
 
   const session = await createOAuthSessionCookieValue(env.GITHUB_OAUTH_CLIENT_SECRET!, 'alice');
   const csrf = await deriveCsrfToken(env.GITHUB_OAUTH_CLIENT_SECRET!, session.nonce);
@@ -790,6 +821,29 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
   assert.equal(lastBackfillDays, 45);
   const bfJson = await okBf.json() as { prsSynced: number };
   assert.equal(bfJson.prsSynced, 3);
+
+  // Weekly digest preview GET validates days and forwards server-derived dashboardUrl
+  const badDigDays = await handleAdmin(new Request('https://bot.example/admin/api/analytics/digest?days=999', { headers: authHeaders }), env, hub);
+  assert.equal(badDigDays.status, 400);
+  const okDigGet = await handleAdmin(new Request('https://bot.example/admin/api/analytics/digest?days=7&repo=acme/app', { headers: authHeaders }), env, hub);
+  assert.equal(okDigGet.status, 200);
+  assert.match(lastHubUrl, /dashboardUrl=https%3A%2F%2Fbot\.example%2Fadmin/);
+  assert.match(lastHubUrl, /repo=acme%2Fapp/);
+
+  // Weekly digest manual send POST enforces CSRF + same-origin and forwards dashboardUrl
+  const digNoCsrf = await handleAdmin(new Request('https://bot.example/admin/api/analytics/digest', {
+    method: 'POST',
+    headers: { ...authHeaders, origin: 'https://bot.example', 'content-type': 'application/json' },
+    body: JSON.stringify({ days: 7 }),
+  }), env, hub);
+  assert.equal(digNoCsrf.status, 403);
+  const okDigPost = await handleAdmin(new Request('https://bot.example/admin/api/analytics/digest', {
+    method: 'POST',
+    headers: { ...authHeaders, origin: 'https://bot.example', 'content-type': 'application/json', 'x-csrf-token': csrf },
+    body: JSON.stringify({ days: 7, repo: 'acme/app' }),
+  }), env, hub);
+  assert.equal(okDigPost.status, 200);
+  assert.deepEqual(lastDigestPostBody, { days: 7, repo: 'acme/app', dashboardUrl: 'https://bot.example/admin' });
 
   // Dashboard HTML includes the Analytics tab and Phase 2 panels
   const pageRes = await handleAdmin(new Request('https://bot.example/admin', { headers: authHeaders }), env, hub);
@@ -1643,5 +1697,235 @@ test('Batch 3 analytics: cycle time breakdown, PR size vs rework, tuning hint, l
   assert.equal(afterExtra.cycleTime.waitToMerge.count, 7);
   assert.deepEqual(afterExtra.cycleTime.alignedStages, alignedBefore);
 });
+
+test('Batch 4: buildRuleSuggestions emits parseRepoConfig-valid YAML & AGENTS.md even for special paths, plus baseline fallback', () => {
+  // Empty signals -> baseline fallback
+  const empty = buildRuleSuggestions({
+    summary: {
+      totalPrs: 0, mergedPrs: 0, openPrs: 0, totalRounds: 0, avgRoundsPerPr: 0,
+      firstPassCleanCount: 0, firstPassCleanRate: 0, totalBlocking: 0, totalNotes: 0,
+      totalP1: 0, totalP2: 0, totalP3: 0, fixedCount: 0, stillPresentCount: 0, withdrawnCount: 0,
+      resolutionRate: null, falsePositiveRate: null, verifyDroppedTotal: 0, verifyDowngradedTotal: 0,
+      verifyCheckedTotal: 0, verifyDropRate: null, verifyDowngradeRate: null,
+      mergedWithBlockingCount: 0, mergedWithBlockingRate: null, avgComplexity: 0,
+      avgEstReviewMinutes: 0, totalEstReviewMinutes: 0, avgQualityScore: 0,
+      avgDurationMs: 0, avgReviewMs: 0, avgVerifyMs: 0, avgDiagramMs: 0,
+      totalInputTokens: 0, totalOutputTokens: 0, totalCacheReadTokens: 0, totalReasoningTokens: 0,
+      cacheHitRate: null, totalEstCostUsd: 0, avgCostPerRoundUsd: 0,
+      avgMergeHours: null, medianTtfrMinutes: null, medianFixHours: null, medianCycleHours: null,
+    },
+    hotspots: [],
+    categorySignal: [],
+    byPrSize: [],
+    days: 30,
+  });
+  assert.equal(empty.hasSignal, false);
+  assert.equal(empty.rules.length, 0);
+  const parsedEmpty = parseRepoConfig(empty.reviewBotYaml);
+  assert.ok(parsedEmpty.path_instructions.length >= 1);
+  assert.match(empty.agentsMarkdown, /Code Review Checklist/);
+  assert.match(empty.agentsMarkdown, /Verify edge cases/);
+
+  // Rich recurring signals including adversarial file path characters (colon, hash, quotes, brackets)
+  const rich = buildRuleSuggestions({
+    summary: {
+      totalPrs: 12, mergedPrs: 10, openPrs: 2, totalRounds: 20, avgRoundsPerPr: 1.7,
+      firstPassCleanCount: 5, firstPassCleanRate: 0.417, totalBlocking: 14, totalNotes: 20,
+      totalP1: 6, totalP2: 8, totalP3: 30, fixedCount: 10, stillPresentCount: 2, withdrawnCount: 6,
+      resolutionRate: 0.35, falsePositiveRate: 0.333, verifyDroppedTotal: 5, verifyDowngradedTotal: 2,
+      verifyCheckedTotal: 18, verifyDropRate: 0.278, verifyDowngradeRate: 0.111,
+      mergedWithBlockingCount: 1, mergedWithBlockingRate: 0.1, avgComplexity: 3.2,
+      avgEstReviewMinutes: 14, totalEstReviewMinutes: 168, avgQualityScore: 76,
+      avgDurationMs: 18000, avgReviewMs: 12000, avgVerifyMs: 4000, avgDiagramMs: 2000,
+      totalInputTokens: 200000, totalOutputTokens: 15000, totalCacheReadTokens: 120000, totalReasoningTokens: 0,
+      cacheHitRate: 0.6, totalEstCostUsd: 0.85, avgCostPerRoundUsd: 0.0425,
+      avgMergeHours: 5.5, medianTtfrMinutes: 8, medianFixHours: 1.5, medianCycleHours: 4.2,
+    },
+    hotspots: [
+      { path: 'worker/src/auth:v2#check.ts', repo: 'acme/pay', findings: 6, blocking: 4, notes: 2, p1: 3, p2: 1, p3: 2, prs: 3 },
+      { path: 'src/api/orders.ts', repo: 'acme/pay', findings: 4, blocking: 2, notes: 2, p1: 1, p2: 1, p3: 2, prs: 2 },
+    ],
+    categorySignal: [
+      { category: 'security', total: 6, blocking: 4, notes: 2, blockingShare: 0.667, prs: 4, avgQualityScore: 68 },
+      { category: 'concurrency', total: 5, blocking: 3, notes: 2, blockingShare: 0.6, prs: 3, avgQualityScore: 72 },
+      { category: 'bug', total: 4, blocking: 2, notes: 2, blockingShare: 0.5, prs: 3, avgQualityScore: 74 },
+    ],
+    byPrSize: [
+      { bucket: 'XS', label: '<=50', prs: 3, merged: 3, avgRounds: 1.0, firstPassCleanRate: 1, blockingPrRate: 0.0, avgBlockingPerPr: 0, avgFindingsPerPr: 0.3, avgQualityScore: 96, avgMergeHours: 0.8, avgFixHours: null, avgCycleHours: 1.0 },
+      { bucket: 'S', label: '51-200', prs: 3, merged: 3, avgRounds: 1.2, firstPassCleanRate: 0.83, blockingPrRate: 0.17, avgBlockingPerPr: 0.2, avgFindingsPerPr: 0.7, avgQualityScore: 90, avgMergeHours: 1.5, avgFixHours: 0.5, avgCycleHours: 2.0 },
+      { bucket: 'M', label: '201-500', prs: 2, merged: 2, avgRounds: 1.5, firstPassCleanRate: 0.5, blockingPrRate: 0.5, avgBlockingPerPr: 0.5, avgFindingsPerPr: 1.5, avgQualityScore: 80, avgMergeHours: 2.5, avgFixHours: 1.0, avgCycleHours: 3.0 },
+      { bucket: 'L', label: '501-1000', prs: 2, merged: 2, avgRounds: 2.5, firstPassCleanRate: 0, blockingPrRate: 1.0, avgBlockingPerPr: 1.5, avgFindingsPerPr: 3.5, avgQualityScore: 65, avgMergeHours: 6.0, avgFixHours: 2.5, avgCycleHours: 8.0 },
+      { bucket: 'XL', label: '>1000', prs: 2, merged: 2, avgRounds: 3.0, firstPassCleanRate: 0, blockingPrRate: 1.0, avgBlockingPerPr: 2.0, avgFindingsPerPr: 4.5, avgQualityScore: 55, avgMergeHours: 9.0, avgFixHours: 4.0, avgCycleHours: 12.0 },
+    ],
+    repo: 'acme/pay',
+    days: 30,
+  });
+
+  assert.equal(rich.hasSignal, true);
+  assert.ok(rich.rules.some(r => r.kind === 'hotspot' && r.path === 'worker/src/auth:v2#check.ts'));
+  assert.ok(rich.rules.some(r => r.kind === 'category' && /security/i.test(r.summary)));
+  assert.ok(rich.rules.some(r => r.kind === 'size'));
+
+  // Generated YAML MUST parse cleanly with parseRepoConfig and preserve adversarial path + verify: all
+  const parsed = parseRepoConfig(rich.reviewBotYaml);
+  assert.equal(parsed.verify, 'all');
+  assert.ok(parsed.path_filters.includes('!**/fixtures/**'));
+  assert.ok(parsed.path_instructions.some(p => p.path.includes('worker/src/auth:v2#check.ts')));
+  assert.ok(parsed.path_instructions.some(p => p.path.includes('src/api/orders.ts')));
+
+  // AGENTS.md checklist contains hotspots, category guardrails, and PR size guidance
+  assert.match(rich.agentsMarkdown, /acme\/pay/);
+  assert.match(rich.agentsMarkdown, /worker\/src\/auth:v2#check\.ts/);
+  assert.match(rich.agentsMarkdown, /PR Hygiene/);
+  assert.match(rich.agentsMarkdown, /Keep PRs under 500/);
+  assert.match(rich.agentsMarkdown, /concurrency/i);
+
+  // Multi-repo isolation: same directory in different repos must NOT combine counts across repos
+  const crossRepoBelowThreshold = buildRuleSuggestions({
+    summary: {
+      totalPrs: 2, mergedPrs: 2, openPrs: 0, totalRounds: 2, avgRoundsPerPr: 1,
+      firstPassCleanCount: 0, firstPassCleanRate: 0, totalBlocking: 2, totalNotes: 0,
+      totalP1: 2, totalP2: 0, totalP3: 0, fixedCount: 0, stillPresentCount: 0, withdrawnCount: 0,
+      resolutionRate: null, falsePositiveRate: null, verifyDroppedTotal: 0, verifyDowngradedTotal: 0,
+      verifyCheckedTotal: 0, verifyDropRate: null, verifyDowngradeRate: null,
+      mergedWithBlockingCount: 0, mergedWithBlockingRate: 0, avgComplexity: 2,
+      avgEstReviewMinutes: 10, totalEstReviewMinutes: 20, avgQualityScore: 80,
+      avgDurationMs: 10000, avgReviewMs: 10000, avgVerifyMs: 0, avgDiagramMs: 0,
+      totalInputTokens: 10000, totalOutputTokens: 500, totalCacheReadTokens: 0, totalReasoningTokens: 0,
+      cacheHitRate: 0, totalEstCostUsd: 0.05, avgCostPerRoundUsd: 0.025,
+      avgMergeHours: 2, medianTtfrMinutes: 5, medianFixHours: null, medianCycleHours: 2,
+    },
+    hotspots: [
+      { path: 'src/api/a.ts', repo: 'acme/pay', findings: 1, blocking: 1, notes: 0, p1: 1, p2: 0, p3: 0, prs: 1 },
+      { path: 'src/api/b.ts', repo: 'acme/web', findings: 1, blocking: 1, notes: 0, p1: 1, p2: 0, p3: 0, prs: 1 },
+    ],
+    categorySignal: [],
+    byPrSize: [],
+    repo: '',
+    days: 30,
+  });
+  assert.equal(crossRepoBelowThreshold.rules.filter(r => r.kind === 'hotspot').length, 0);
+  assert.ok(!crossRepoBelowThreshold.reviewBotYaml.includes('src/api/**'));
+
+  // Two repos independently qualifying on the same directory keep per-repo attribution and valid non-duplicate YAML
+  const crossRepoBothQualify = buildRuleSuggestions({
+    summary: {
+      totalPrs: 4, mergedPrs: 4, openPrs: 0, totalRounds: 4, avgRoundsPerPr: 1,
+      firstPassCleanCount: 0, firstPassCleanRate: 0, totalBlocking: 6, totalNotes: 0,
+      totalP1: 6, totalP2: 0, totalP3: 0, fixedCount: 0, stillPresentCount: 0, withdrawnCount: 0,
+      resolutionRate: null, falsePositiveRate: null, verifyDroppedTotal: 0, verifyDowngradedTotal: 0,
+      verifyCheckedTotal: 0, verifyDropRate: null, verifyDowngradeRate: null,
+      mergedWithBlockingCount: 0, mergedWithBlockingRate: 0, avgComplexity: 2,
+      avgEstReviewMinutes: 10, totalEstReviewMinutes: 40, avgQualityScore: 70,
+      avgDurationMs: 10000, avgReviewMs: 10000, avgVerifyMs: 0, avgDiagramMs: 0,
+      totalInputTokens: 20000, totalOutputTokens: 1000, totalCacheReadTokens: 0, totalReasoningTokens: 0,
+      cacheHitRate: 0, totalEstCostUsd: 0.1, avgCostPerRoundUsd: 0.025,
+      avgMergeHours: 2, medianTtfrMinutes: 5, medianFixHours: null, medianCycleHours: 2,
+    },
+    hotspots: [
+      { path: 'src/api/a.ts', repo: 'acme/pay', findings: 2, blocking: 2, notes: 0, p1: 2, p2: 0, p3: 0, prs: 2 },
+      { path: 'src/api/b.ts', repo: 'acme/pay', findings: 1, blocking: 1, notes: 0, p1: 1, p2: 0, p3: 0, prs: 1 },
+      { path: 'src/api/c.ts', repo: 'acme/web', findings: 2, blocking: 2, notes: 0, p1: 2, p2: 0, p3: 0, prs: 2 },
+      { path: 'src/api/d.ts', repo: 'acme/web', findings: 1, blocking: 1, notes: 0, p1: 1, p2: 0, p3: 0, prs: 1 },
+    ],
+    categorySignal: [],
+    byPrSize: [],
+    repo: '',
+    days: 30,
+  });
+  const hsRules = crossRepoBothQualify.rules.filter(r => r.kind === 'hotspot');
+  assert.equal(hsRules.length, 2);
+  assert.ok(hsRules.some(r => r.evidence.startsWith('acme/pay · ')));
+  assert.ok(hsRules.some(r => r.evidence.startsWith('acme/web · ')));
+  assert.match(crossRepoBothQualify.agentsMarkdown, /acme\/pay · `src\/api\/\*\*`/);
+  assert.match(crossRepoBothQualify.agentsMarkdown, /acme\/web · `src\/api\/\*\*`/);
+  const parsedCross = parseRepoConfig(crossRepoBothQualify.reviewBotYaml);
+  assert.equal(parsedCross.path_instructions.filter(p => p.path.includes('src/api/**')).length, 1);
+});
+
+test('Batch 4: buildWeeklyDigest, validateWeeklyDigest, and evaluateWeeklyDigestSlot handle formatting, catch-up, midnight wrap, and dedup', () => {
+  // Schedule validation
+  assert.equal(validateWeeklyDigest(''), 'off');
+  assert.equal(validateWeeklyDigest('OFF'), 'off');
+  assert.equal(validateWeeklyDigest('Mon-09'), 'mon-09');
+  assert.equal(validateWeeklyDigest('sun-23'), 'sun-23');
+  assert.equal(validateWeeklyDigest('fri-00'), 'fri-00');
+  assert.throws(() => validateWeeklyDigest('mon-24'), /WEEKLY_DIGEST/);
+  assert.throws(() => validateWeeklyDigest('monday-09'), /WEEKLY_DIGEST/);
+  assert.throws(() => validateWeeklyDigest('mon-9'), /WEEKLY_DIGEST/);
+
+  // mergeValidatedOverrides stores WEEKLY_DIGEST cleanly and strips default 'off'
+  const env: WorkerEnvVars = makeAdminEnv();
+  const enabled = mergeValidatedOverrides({}, { WEEKLY_DIGEST: 'Mon-09' }, env);
+  assert.equal(enabled.WEEKLY_DIGEST, 'mon-09');
+  assert.equal(settings(env, enabled).weeklyDigest, 'mon-09');
+  const disabled = mergeValidatedOverrides(enabled, { WEEKLY_DIGEST: 'off' }, env);
+  assert.equal(disabled.WEEKLY_DIGEST, undefined);
+
+  // Slot evaluation: Monday 2026-12-07 09:05 UTC matches mon-09
+  const mon0905 = Date.UTC(2026, 11, 7, 9, 5, 0);
+  const dueExact = evaluateWeeklyDigestSlot('mon-09', mon0905, null);
+  assert.ok(dueExact);
+  assert.equal(dueExact.due, true);
+  assert.equal(dueExact.slotKey, '2026-12-07T09Z');
+
+  // Same slot already sent -> NOT due
+  const deduped = evaluateWeeklyDigestSlot('mon-09', mon0905 + 15 * 60_000, '2026-12-07T09Z');
+  assert.ok(deduped);
+  assert.equal(deduped.due, false);
+
+  // 5h 45m late (within 6h catch-up grace window) -> STILL due
+  const lateCatchup = evaluateWeeklyDigestSlot('mon-09', Date.UTC(2026, 11, 7, 14, 45, 0), null);
+  assert.ok(lateCatchup);
+  assert.equal(lateCatchup.due, true);
+  assert.equal(lateCatchup.slotKey, '2026-12-07T09Z');
+
+  // 6h 05m late (mid-week enablement) -> NOT due (waits for next week instead of surprise-spamming)
+  const pastGrace = evaluateWeeklyDigestSlot('mon-09', Date.UTC(2026, 11, 7, 15, 5, 0), null);
+  assert.ok(pastGrace);
+  assert.equal(pastGrace.due, false);
+
+  // Midnight wrap: sun-23 catches up at Mon 00:15 UTC on the Sunday 23Z slot
+  const mon0015 = Date.UTC(2026, 11, 7, 0, 15, 0); // Monday 00:15 UTC (2026-12-06 was Sunday)
+  const wrapped = evaluateWeeklyDigestSlot('sun-23', mon0015, null);
+  assert.ok(wrapped);
+  assert.equal(wrapped.due, true);
+  assert.equal(wrapped.slotKey, '2026-12-06T23Z');
+
+  // Disabled schedule -> returns null
+  assert.equal(evaluateWeeklyDigestSlot('off', mon0905, null), null);
+
+  // Digest formatting on real SQLite queryAnalytics output
+  const sql = makeMockSqlStorage();
+  initAnalyticsSchema(sql);
+  const emptyReport = queryAnalytics(sql, { days: 7 }, mon0905);
+  const emptyDigest = buildWeeklyDigest(emptyReport, { dashboardUrl: 'https://bot.example/admin' });
+  assert.equal(emptyDigest.prsReviewed, 0);
+  assert.match(emptyDigest.text, /No pull requests were reviewed in last 7d/);
+
+  const H = 3_600_000;
+  const r = buildReviewRoundMetrics({
+    pr: { title: 'Harden webhook auth', user: { login: 'alice' }, created_at: new Date(mon0905 - 5 * H).toISOString() },
+    head: 'deadbeef1',
+    diff: 'diff --git a/worker/src/auth.ts b/worker/src/auth.ts\n--- a/worker/src/auth.ts\n+++ b/worker/src/auth.ts\n@@ -1,1 +1,4 @@\n-old\n+a\n+b\n+c\n',
+    produced: { complexity: 3, review_minutes: 10 },
+    verdict: 'blocking',
+    comments: [{ path: 'worker/src/auth.ts', severity: 'blocking', category: 'security', body: '**[P1] Timing leak**' }],
+    durationMs: 14_000,
+    model: 'claude-opus-5-5',
+    reviewedAt: mon0905 - 4 * H,
+    usage: { inputTokens: 10_000, outputTokens: 800, cacheReadTokens: 6_000, reasoningTokens: 0 },
+  });
+  recordReviewRound(sql, { repo: 'acme/app', pr: 42, prState: 'merged', mergedAt: mon0905 - 1 * H, metrics: r, source: 'live' });
+
+  const activeReport = queryAnalytics(sql, { days: 7 }, mon0905);
+  const activeDigest = buildWeeklyDigest(activeReport, { dashboardUrl: 'https://bot.example/admin' });
+  assert.equal(activeDigest.prsReviewed, 1);
+  assert.match(activeDigest.text, /Weekly PR Review Digest/);
+  assert.match(activeDigest.text, /worker\/src\/auth\.ts/);
+  assert.match(activeDigest.text, /merged with unresolved blocking/i);
+  assert.match(activeDigest.text, /https:\/\/bot\.example\/admin/);
+});
+
 
 

@@ -47,6 +47,9 @@ export default {
   },
 
   async scheduled(_event: ScheduledController, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(hub(env).fetch('https://hub/reconcile', { method: 'POST' }));
+    ctx.waitUntil(Promise.allSettled([
+      hub(env).fetch('https://hub/reconcile', { method: 'POST' }),
+      hub(env).fetch('https://hub/digest/tick', { method: 'POST' }),
+    ]));
   },
 };
