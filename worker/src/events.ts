@@ -24,6 +24,7 @@ export interface PrLifecycleEvent {
   pr: number;
   state: 'open' | 'merged' | 'closed';
   mergedAt: number | null;
+  prCreatedAt?: number | null;
   title?: string;
   author?: string;
   repoPrivate?: boolean;
@@ -38,6 +39,7 @@ export interface GitHubWebhookPayload {
     draft?: boolean;
     state?: string;
     merged?: boolean;
+    created_at?: string | null;
     merged_at?: string | null;
     closed_at?: string | null;
     user?: { login?: string };
@@ -74,12 +76,15 @@ export function eventPrLifecycle(event: string, p: GitHubWebhookPayload): PrLife
   const state: 'open' | 'merged' | 'closed' = p.action === 'reopened' ? 'open' : (merged ? 'merged' : 'closed');
   const parsedMergedAt = merged && pr.merged_at ? Date.parse(pr.merged_at) : NaN;
   const mergedAt = merged ? (Number.isFinite(parsedMergedAt) ? parsedMergedAt : Date.now()) : null;
+  const parsedCreatedAt = pr.created_at ? Date.parse(pr.created_at) : NaN;
+  const prCreatedAt = Number.isFinite(parsedCreatedAt) && parsedCreatedAt > 0 ? Math.round(parsedCreatedAt) : undefined;
   const repoPrivate = typeof p.repository.private === 'boolean' ? p.repository.private : undefined;
   return {
     repo: p.repository.full_name,
     pr: pr.number,
     state,
     mergedAt,
+    ...(prCreatedAt !== undefined ? { prCreatedAt } : {}),
     ...(pr.title ? { title: String(pr.title).slice(0, 300) } : {}),
     ...(pr.user?.login ? { author: String(pr.user.login).toLowerCase().slice(0, 100) } : {}),
     ...(repoPrivate !== undefined ? { repoPrivate } : {}),

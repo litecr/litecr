@@ -71,9 +71,71 @@ export interface CategorySeverityStats {
   notes: number;
 }
 
+export type PrSizeBucket = 'XS' | 'S' | 'M' | 'L' | 'XL';
+
+export const PR_SIZE_BUCKETS: readonly PrSizeBucket[] = ['XS', 'S', 'M', 'L', 'XL'] as const;
+
+export const PR_SIZE_BUCKET_LABELS: Record<PrSizeBucket, string> = {
+  XS: '≤ 50 lines',
+  S: '51–200 lines',
+  M: '201–500 lines',
+  L: '501–1000 lines',
+  XL: '> 1000 lines',
+};
+
+export interface AnalyticsStageMetric {
+  count: number;
+  avgHours: number | null;
+  p50Hours: number | null;
+  p90Hours: number | null;
+}
+
+export interface AnalyticsCycleTimeBreakdown {
+  /** PR open -> first bot review. */
+  ttfr: AnalyticsStageMetric;
+  /** First bot review -> latest bot review (for merged PRs with valid timestamps, or reviewed PRs). */
+  reviewRework: AnalyticsStageMetric;
+  /** First blocking round -> first clean/notes round after the last blocking round. */
+  timeToFix: AnalyticsStageMetric;
+  /** Latest bot review -> PR merge. */
+  waitToMerge: AnalyticsStageMetric;
+  /** PR open -> PR merge. */
+  totalCycle: AnalyticsStageMetric;
+}
+
+export interface AnalyticsPrSizeBucketRow {
+  bucket: PrSizeBucket;
+  label: string;
+  prs: number;
+  merged: number;
+  avgRounds: number;
+  firstPassCleanRate: number;
+  blockingPrRate: number;
+  avgBlockingPerPr: number;
+  avgFindingsPerPr: number;
+  avgQualityScore: number;
+  avgMergeHours: number | null;
+  avgCycleHours: number | null;
+  avgFixHours: number | null;
+}
+
+export interface PrCycleMetrics {
+  /** PR open -> first review, in minutes (null if prCreatedAt missing or clock skew). */
+  ttfrMinutes: number | null;
+  /** First blocking round -> resolved round after last blocking round, in hours. */
+  fixHours: number | null;
+  /** PR open -> PR merge, in hours. */
+  cycleHours: number | null;
+  /** First review -> last review (non-negative), in hours. */
+  reviewReworkHours: number | null;
+  /** Last review -> PR merge (non-negative), in hours. */
+  waitToMergeHours: number | null;
+}
+
 export interface ReviewRoundMetrics {
   prTitle: string;
   prAuthor: string;
+  prCreatedAt?: number | null;
   headSha: string;
   verdict: ReviewVerdict;
   complexity: ComplexityLevel;
@@ -178,9 +240,14 @@ export interface AnalyticsPrItem {
   aiAgent: string;
   repoPrivate: boolean;
   prState: PrLifecycleState;
+  prCreatedAt: number | null;
   firstReviewedAt: number;
   lastReviewedAt: number;
   mergedAt: number | null;
+  sizeBucket: PrSizeBucket;
+  ttfrMinutes: number | null;
+  fixHours: number | null;
+  cycleHours: number | null;
   rounds: number;
   firstVerdict: ReviewVerdict;
   latestVerdict: ReviewVerdict;
@@ -372,6 +439,9 @@ export interface AnalyticsSummary {
   totalEstCostUsd: number | null;
   avgCostPerRoundUsd: number | null;
   avgMergeHours: number | null;
+  medianTtfrMinutes: number | null;
+  medianFixHours: number | null;
+  medianCycleHours: number | null;
   avgQualityScore: number;
 }
 
@@ -388,6 +458,8 @@ export interface AnalyticsResponse {
   categorySignal: AnalyticsCategorySignalRow[];
   tuningHints: AnalyticsTuningHint[];
   mergedWithBlockingPrs: AnalyticsMergedBlockingPr[];
+  cycleTime: AnalyticsCycleTimeBreakdown;
+  byPrSize: AnalyticsPrSizeBucketRow[];
   trend: AnalyticsTrendPoint[];
   byRepo: AnalyticsGroupRow[];
   byAuthor: AnalyticsGroupRow[];
@@ -778,14 +850,112 @@ export function isMergedWithBlocking(pr: {
   return lastRound.verdict === 'blocking' || lastRound.blockingCount > 0;
 }
 
+/** Classifies total PR lines changed (additions + deletions) into standard T-shirt size buckets. */
+export function classifyPrSizeBucket(linesChanged: number): PrSizeBucket {
+  const n = Number.isFinite(linesChanged) ? Math.max(0, Math.round(linesChanged)) : 0;
+  if (n <= 50) return 'XS';
+  if (n <= 200) return 'S';
+  if (n <= 500) return 'M';
+  if (n <= 1000) return 'L';
+  return 'XL';
+}
+
+/** Linear-interpolated percentile over a pre-sorted ascending array of finite numbers. */
+export function computePercentile(sortedAsc: readonly number[], p: number): number | null {
+  if (!sortedAsc.length) return null;
+  if (sortedAsc.length === 1) return sortedAsc[0]!;
+  const clampedP = Math.max(0, Math.min(1, p));
+  const idx = (sortedAsc.length - 1) * clampedP;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sortedAsc[lo]!;
+  return sortedAsc[lo]! + (sortedAsc[hi]! - sortedAsc[lo]!) * (idx - lo);
+}
+
+/** Aggregates a list of non-negative millisecond durations into avg/p50/p90 hours. */
+export function summarizeStageHours(msValues: readonly number[]): AnalyticsStageMetric {
+  const hours = msValues
+    .filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+    .map(v => v / 3_600_000)
+    .sort((a, b) => a - b);
+  if (!hours.length) return { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
+  const sum = hours.reduce((acc, v) => acc + v, 0);
+  const round2 = (v: number): number => Math.round(v * 100) / 100;
+  const p50 = computePercentile(hours, 0.5);
+  const p90 = computePercentile(hours, 0.9);
+  return {
+    count: hours.length,
+    avgHours: round2(sum / hours.length),
+    p50Hours: p50 !== null ? round2(p50) : null,
+    p90Hours: p90 !== null ? round2(p90) : null,
+  };
+}
+
+/** Computes per-PR cycle-time stage durations with clock-skew guards (never negative). */
+export function computePrCycleMetrics(pr: {
+  prState: PrLifecycleState | string;
+  prCreatedAt: number | null;
+  firstReviewedAt: number;
+  lastReviewedAt: number;
+  mergedAt: number | null;
+  roundDetails?: ReadonlyArray<Pick<AnalyticsRoundItem, 'reviewedAt' | 'verdict'>>;
+}): PrCycleMetrics {
+  const round1 = (v: number): number => Math.round(v * 10) / 10;
+  const round2 = (v: number): number => Math.round(v * 100) / 100;
+  const isMerged = normalizePrState(pr.prState) === 'merged';
+  const created = pr.prCreatedAt !== null && Number.isFinite(pr.prCreatedAt) && pr.prCreatedAt > 0 ? pr.prCreatedAt : null;
+  const first = Number.isFinite(pr.firstReviewedAt) && pr.firstReviewedAt > 0 ? pr.firstReviewedAt : 0;
+  const last = Number.isFinite(pr.lastReviewedAt) && pr.lastReviewedAt > 0 ? pr.lastReviewedAt : 0;
+  const merged = isMerged && pr.mergedAt !== null && Number.isFinite(pr.mergedAt) && pr.mergedAt > 0 ? pr.mergedAt : null;
+
+  const ttfrMinutes = created !== null && first > 0 && first >= created
+    ? round1((first - created) / 60_000)
+    : null;
+
+  const reviewReworkHours = first > 0 && last >= first
+    ? round2((last - first) / 3_600_000)
+    : null;
+
+  let fixHours: number | null = null;
+  if (pr.roundDetails && pr.roundDetails.length >= 2) {
+    const ordered = [...pr.roundDetails].sort((a, b) => a.reviewedAt - b.reviewedAt);
+    let firstBlockingIdx = -1;
+    let lastBlockingIdx = -1;
+    for (let i = 0; i < ordered.length; i++) {
+      if (ordered[i]!.verdict === 'blocking') {
+        if (firstBlockingIdx < 0) firstBlockingIdx = i;
+        lastBlockingIdx = i;
+      }
+    }
+    if (firstBlockingIdx >= 0 && lastBlockingIdx + 1 < ordered.length) {
+      const startTs = ordered[firstBlockingIdx]!.reviewedAt;
+      const resolvedTs = ordered[lastBlockingIdx + 1]!.reviewedAt;
+      if (resolvedTs >= startTs) {
+        fixHours = round2((resolvedTs - startTs) / 3_600_000);
+      }
+    }
+  }
+
+  const waitToMergeHours = merged !== null && last > 0 && merged >= last
+    ? round2((merged - last) / 3_600_000)
+    : null;
+
+  const cycleHours = merged !== null && created !== null && merged >= created
+    ? round2((merged - created) / 3_600_000)
+    : null;
+
+  return { ttfrMinutes, fixHours, cycleHours, reviewReworkHours, waitToMergeHours };
+}
+
 /** Deterministic, data-backed review quality & configuration tuning hints. */
 export function buildTuningHints(args: {
   summary: AnalyticsSummary;
   categorySignal: readonly AnalyticsCategorySignalRow[];
   opsHealth: AnalyticsOpsHealth;
+  byPrSize?: readonly AnalyticsPrSizeBucketRow[];
 }): AnalyticsTuningHint[] {
   const hints: AnalyticsTuningHint[] = [];
-  const { summary, categorySignal, opsHealth } = args;
+  const { summary, categorySignal, opsHealth, byPrSize } = args;
 
   if (summary.mergedWithBlockingCount > 0) {
     const pct = summary.mergedWithBlockingRate !== null ? ` (${Math.round(summary.mergedWithBlockingRate * 100)}% of merged PRs)` : '';
@@ -839,6 +1009,30 @@ export function buildTuningHints(args: {
     });
   }
 
+  if (byPrSize && byPrSize.length) {
+    let smallPrs = 0, smallBlockingPrs = 0, largePrs = 0, largeBlockingPrs = 0;
+    for (const row of byPrSize) {
+      if (row.bucket === 'XS' || row.bucket === 'S') {
+        smallPrs += row.prs;
+        smallBlockingPrs += Math.round(row.blockingPrRate * row.prs);
+      } else if (row.bucket === 'L' || row.bucket === 'XL') {
+        largePrs += row.prs;
+        largeBlockingPrs += Math.round(row.blockingPrRate * row.prs);
+      }
+    }
+    if (smallPrs >= 3 && largePrs >= 3) {
+      const smallRate = smallBlockingPrs / smallPrs;
+      const largeRate = largeBlockingPrs / largePrs;
+      if (largeRate - smallRate >= 0.25) {
+        hints.push({
+          level: 'info',
+          title: `Large PRs (>500 lines) hit blocking findings ${Math.round(largeRate * 100)}% of the time vs ${Math.round(smallRate * 100)}% for small PRs`,
+          detail: `${largePrs} large PRs (L/XL) show substantially higher rework than ${smallPrs} small PRs (XS/S). Splitting changes under ~300 lines speeds up reviews and improves first-pass clean rate.`,
+        });
+      }
+    }
+  }
+
   if (opsHealth.available && opsHealth.rateLimitErrors >= 2) {
     hints.push({
       level: 'warn',
@@ -859,7 +1053,7 @@ export function buildTuningHints(args: {
 }
 
 export interface BuildReviewRoundMetricsArgs {
-  pr: Pick<GitHubPullRequest, 'title' | 'user'>;
+  pr: Pick<GitHubPullRequest, 'title' | 'user' | 'created_at'>;
   head: string;
   diff: string;
   produced: Pick<ModelReviewOutput, 'complexity' | 'review_minutes'>;
@@ -945,9 +1139,15 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
     ? Math.max(rawVerifyChecked, verifyDropped + verifyDowngraded)
     : 0;
 
+  const parsedPrCreatedAt = args.pr?.created_at ? Date.parse(args.pr.created_at) : NaN;
+  const prCreatedAt = Number.isFinite(parsedPrCreatedAt) && parsedPrCreatedAt >= 946_684_800_000
+    ? Math.round(parsedPrCreatedAt)
+    : undefined;
+
   return {
     prTitle: String(args.pr?.title || '').trim().slice(0, 300),
     prAuthor: String(args.pr?.user?.login || '').trim().toLowerCase().slice(0, 100),
+    ...(prCreatedAt !== undefined ? { prCreatedAt } : {}),
     headSha: String(args.head || '').trim().slice(0, 64),
     verdict: args.verdict,
     complexity: aiComplexity ?? heuristic.complexity,
@@ -1019,6 +1219,13 @@ export function sanitizeReviewRoundMetrics(raw: unknown): ReviewRoundMetrics | n
     ? Math.round(r.reviewedAt)
     : undefined;
 
+  const rawPrCreatedAt = typeof r.prCreatedAt === 'number' ? r.prCreatedAt : NaN;
+  const prCreatedAt = Number.isFinite(rawPrCreatedAt)
+    && rawPrCreatedAt >= 946_684_800_000
+    && rawPrCreatedAt <= Date.now() + 86_400_000
+    ? Math.round(rawPrCreatedAt)
+    : undefined;
+
   const rawUrl = typeof r.reviewUrl === 'string' ? r.reviewUrl.trim() : '';
   const safeReviewUrl = /^https:\/\//i.test(rawUrl) ? rawUrl.slice(0, 300) : '';
   const model = String(r.model ?? '').trim().slice(0, 120);
@@ -1046,6 +1253,7 @@ export function sanitizeReviewRoundMetrics(raw: unknown): ReviewRoundMetrics | n
   return {
     prTitle: String(r.prTitle ?? '').trim().slice(0, 300),
     prAuthor: String(r.prAuthor ?? '').trim().toLowerCase().slice(0, 100),
+    ...(prCreatedAt !== undefined ? { prCreatedAt } : {}),
     headSha,
     verdict: normalizeVerdict(r.verdict),
     complexity,
@@ -1339,6 +1547,11 @@ export function serializeAnalyticsCsv(prs: readonly AnalyticsPrItem[]): string {
     'quality_grade',
     'quality_score',
     'quality_reasons',
+    'pr_created_at',
+    'size_bucket',
+    'ttfr_min',
+    'fix_hours',
+    'cycle_hours',
     'first_reviewed_at',
     'last_reviewed_at',
     'merged_at',
@@ -1385,6 +1598,11 @@ export function serializeAnalyticsCsv(prs: readonly AnalyticsPrItem[]): string {
       p.qualityGrade,
       p.qualityScore,
       p.qualityReasons.join('; '),
+      p.prCreatedAt ? new Date(p.prCreatedAt).toISOString() : '',
+      p.sizeBucket,
+      p.ttfrMinutes ?? '',
+      p.fixHours ?? '',
+      p.cycleHours ?? '',
       p.firstReviewedAt ? new Date(p.firstReviewedAt).toISOString() : '',
       p.lastReviewedAt ? new Date(p.lastReviewedAt).toISOString() : '',
       p.mergedAt ? new Date(p.mergedAt).toISOString() : '',
