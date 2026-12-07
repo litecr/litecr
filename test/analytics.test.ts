@@ -1779,6 +1779,68 @@ test('Batch 4: buildRuleSuggestions emits parseRepoConfig-valid YAML & AGENTS.md
   assert.match(rich.agentsMarkdown, /PR Hygiene/);
   assert.match(rich.agentsMarkdown, /Keep PRs under 500/);
   assert.match(rich.agentsMarkdown, /concurrency/i);
+
+  // Multi-repo isolation: same directory in different repos must NOT combine counts across repos
+  const crossRepoBelowThreshold = buildRuleSuggestions({
+    summary: {
+      totalPrs: 2, mergedPrs: 2, openPrs: 0, totalRounds: 2, avgRoundsPerPr: 1,
+      firstPassCleanCount: 0, firstPassCleanRate: 0, totalBlocking: 2, totalNotes: 0,
+      totalP1: 2, totalP2: 0, totalP3: 0, fixedCount: 0, stillPresentCount: 0, withdrawnCount: 0,
+      resolutionRate: null, falsePositiveRate: null, verifyDroppedTotal: 0, verifyDowngradedTotal: 0,
+      verifyCheckedTotal: 0, verifyDropRate: null, verifyDowngradeRate: null,
+      mergedWithBlockingCount: 0, mergedWithBlockingRate: 0, avgComplexity: 2,
+      avgEstReviewMinutes: 10, totalEstReviewMinutes: 20, avgQualityScore: 80,
+      avgDurationMs: 10000, avgReviewMs: 10000, avgVerifyMs: 0, avgDiagramMs: 0,
+      totalInputTokens: 10000, totalOutputTokens: 500, totalCacheReadTokens: 0, totalReasoningTokens: 0,
+      cacheHitRate: 0, totalEstCostUsd: 0.05, avgCostPerRoundUsd: 0.025,
+      avgMergeHours: 2, medianTtfrMinutes: 5, medianFixHours: null, medianCycleHours: 2,
+    },
+    hotspots: [
+      { path: 'src/api/a.ts', repo: 'acme/pay', findings: 1, blocking: 1, notes: 0, p1: 1, p2: 0, p3: 0, prs: 1 },
+      { path: 'src/api/b.ts', repo: 'acme/web', findings: 1, blocking: 1, notes: 0, p1: 1, p2: 0, p3: 0, prs: 1 },
+    ],
+    categorySignal: [],
+    byPrSize: [],
+    repo: '',
+    days: 30,
+  });
+  assert.equal(crossRepoBelowThreshold.rules.filter(r => r.kind === 'hotspot').length, 0);
+  assert.ok(!crossRepoBelowThreshold.reviewBotYaml.includes('src/api/**'));
+
+  // Two repos independently qualifying on the same directory keep per-repo attribution and valid non-duplicate YAML
+  const crossRepoBothQualify = buildRuleSuggestions({
+    summary: {
+      totalPrs: 4, mergedPrs: 4, openPrs: 0, totalRounds: 4, avgRoundsPerPr: 1,
+      firstPassCleanCount: 0, firstPassCleanRate: 0, totalBlocking: 6, totalNotes: 0,
+      totalP1: 6, totalP2: 0, totalP3: 0, fixedCount: 0, stillPresentCount: 0, withdrawnCount: 0,
+      resolutionRate: null, falsePositiveRate: null, verifyDroppedTotal: 0, verifyDowngradedTotal: 0,
+      verifyCheckedTotal: 0, verifyDropRate: null, verifyDowngradeRate: null,
+      mergedWithBlockingCount: 0, mergedWithBlockingRate: 0, avgComplexity: 2,
+      avgEstReviewMinutes: 10, totalEstReviewMinutes: 40, avgQualityScore: 70,
+      avgDurationMs: 10000, avgReviewMs: 10000, avgVerifyMs: 0, avgDiagramMs: 0,
+      totalInputTokens: 20000, totalOutputTokens: 1000, totalCacheReadTokens: 0, totalReasoningTokens: 0,
+      cacheHitRate: 0, totalEstCostUsd: 0.1, avgCostPerRoundUsd: 0.025,
+      avgMergeHours: 2, medianTtfrMinutes: 5, medianFixHours: null, medianCycleHours: 2,
+    },
+    hotspots: [
+      { path: 'src/api/a.ts', repo: 'acme/pay', findings: 2, blocking: 2, notes: 0, p1: 2, p2: 0, p3: 0, prs: 2 },
+      { path: 'src/api/b.ts', repo: 'acme/pay', findings: 1, blocking: 1, notes: 0, p1: 1, p2: 0, p3: 0, prs: 1 },
+      { path: 'src/api/c.ts', repo: 'acme/web', findings: 2, blocking: 2, notes: 0, p1: 2, p2: 0, p3: 0, prs: 2 },
+      { path: 'src/api/d.ts', repo: 'acme/web', findings: 1, blocking: 1, notes: 0, p1: 1, p2: 0, p3: 0, prs: 1 },
+    ],
+    categorySignal: [],
+    byPrSize: [],
+    repo: '',
+    days: 30,
+  });
+  const hsRules = crossRepoBothQualify.rules.filter(r => r.kind === 'hotspot');
+  assert.equal(hsRules.length, 2);
+  assert.ok(hsRules.some(r => r.evidence.startsWith('acme/pay · ')));
+  assert.ok(hsRules.some(r => r.evidence.startsWith('acme/web · ')));
+  assert.match(crossRepoBothQualify.agentsMarkdown, /acme\/pay · `src\/api\/\*\*`/);
+  assert.match(crossRepoBothQualify.agentsMarkdown, /acme\/web · `src\/api\/\*\*`/);
+  const parsedCross = parseRepoConfig(crossRepoBothQualify.reviewBotYaml);
+  assert.equal(parsedCross.path_instructions.filter(p => p.path.includes('src/api/**')).length, 1);
 });
 
 test('Batch 4: buildWeeklyDigest, validateWeeklyDigest, and evaluateWeeklyDigestSlot handle formatting, catch-up, midnight wrap, and dedup', () => {

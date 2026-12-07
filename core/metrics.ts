@@ -1727,10 +1727,10 @@ export function buildRuleSuggestions(args: {
     .sort((a, b) => (b.blocking - a.blocking) || (b.total - a.total) || a.category.localeCompare(b.category))
     .slice(0, 3);
 
-  // 2. Group recurring hotspots by parent directory when multiple files in the same dir have findings.
+  // 2. Group recurring hotspots by (repo, parent directory) so files from different repositories never mix.
   const dirGroups = new Map<string, {
+    repo: string;
     dir: string;
-    repos: Set<string>;
     files: string[];
     blocking: number;
     findings: number;
@@ -1739,15 +1739,15 @@ export function buildRuleSuggestions(args: {
   for (const h of hotspots) {
     const cleanPath = sanitizeGlobPath(h.path);
     if (!cleanPath) continue;
+    const repoName = sanitizeRuleText(h.repo || '');
     const slash = cleanPath.lastIndexOf('/');
     const dir = slash > 0 ? cleanPath.slice(0, slash) : '';
-    const key = dir || cleanPath;
+    const key = `${repoName}\0${dir || cleanPath}`;
     let g = dirGroups.get(key);
     if (!g) {
-      g = { dir, repos: new Set(), files: [], blocking: 0, findings: 0, prs: 0 };
+      g = { repo: repoName, dir, files: [], blocking: 0, findings: 0, prs: 0 };
       dirGroups.set(key, g);
     }
-    if (h.repo) g.repos.add(h.repo);
     if (!g.files.includes(cleanPath)) g.files.push(cleanPath);
     g.blocking += h.blocking;
     g.findings += h.findings;
@@ -1756,19 +1756,26 @@ export function buildRuleSuggestions(args: {
 
   const rankedHotspots = [...dirGroups.values()]
     .filter(g => g.blocking >= 2 || g.findings >= 3)
-    .sort((a, b) => (b.blocking - a.blocking) || (b.findings - a.findings) || (b.prs - a.prs) || (a.files[0] || '').localeCompare(b.files[0] || ''))
+    .sort((a, b) => (b.blocking - a.blocking) || (b.findings - a.findings) || (b.prs - a.prs) || a.repo.localeCompare(b.repo) || (a.files[0] || '').localeCompare(b.files[0] || ''))
     .slice(0, 3);
 
   const primaryCatAdvice = topCategories.slice(0, 2).map(c => CATEGORY_GUIDANCE[c.category].short);
+  const pathInstructionByGlob = new Map<string, { path: string; lines: string[] }>();
 
   for (const g of rankedHotspots) {
     const glob = g.files.length >= 2 && g.dir ? `${g.dir}/**` : g.files[0]!;
-    const lines: string[] = [
-      `High-churn hotspot (${g.blocking} blocking / ${g.findings} total findings). Review changes carefully for regressions and missing edge-case tests.`,
-    ];
-    for (const tip of primaryCatAdvice) lines.push(tip);
-    pathInstructions.push({ path: glob, lines });
-    const repoPrefix = !args.repo && g.repos.size === 1 ? `${[...g.repos][0]} · ` : '';
+    const repoPrefix = !args.repo && g.repo ? `${g.repo} · ` : '';
+    const hotspotLine = `${repoPrefix}High-churn hotspot (${g.blocking} blocking / ${g.findings} total findings). Review changes carefully for regressions and missing edge-case tests.`;
+    const existing = pathInstructionByGlob.get(glob);
+    if (existing) {
+      existing.lines.push(hotspotLine);
+    } else {
+      const lines: string[] = [hotspotLine];
+      for (const tip of primaryCatAdvice) lines.push(tip);
+      const entry = { path: glob, lines };
+      pathInstructionByGlob.set(glob, entry);
+      pathInstructions.push(entry);
+    }
     rules.push({
       kind: 'hotspot',
       path: glob,
@@ -1922,7 +1929,8 @@ export function buildRuleSuggestions(args: {
       mdLines.push('### High-Risk Hotspots');
       for (const g of rankedHotspots) {
         const glob = g.files.length >= 2 && g.dir ? `${g.dir}/**` : g.files[0]!;
-        mdLines.push(`- \`${glob}\` (${g.blocking} blocking / ${g.findings} total findings): add targeted regression tests and double-check invariants before opening a PR.`);
+        const repoPrefix = !args.repo && g.repo ? `${g.repo} · ` : '';
+        mdLines.push(`- ${repoPrefix}\`${glob}\` (${g.blocking} blocking / ${g.findings} total findings): add targeted regression tests and double-check invariants before opening a PR.`);
       }
       mdLines.push('');
     }
