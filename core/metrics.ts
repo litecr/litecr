@@ -90,11 +90,17 @@ export interface AnalyticsStageMetric {
   p90Hours: number | null;
 }
 
+export interface AnalyticsAlignedCycleStages {
+  /** Number of merged PRs with monotonic prCreatedAt <= firstReviewedAt <= lastReviewedAt <= mergedAt. */
+  count: number;
+  ttfrAvgHours: number | null;
+  reviewReworkAvgHours: number | null;
+  waitToMergeAvgHours: number | null;
+}
+
 export interface AnalyticsCycleTimeBreakdown {
   /** PR open -> first bot review across all reviewed PRs with pr_created_at. */
   ttfr: AnalyticsStageMetric;
-  /** PR open -> first bot review for merged PRs (cohort-aligned with reviewRework/waitToMerge/totalCycle). */
-  ttfrMerged: AnalyticsStageMetric;
   /** First bot review -> latest bot review (for merged PRs with valid timestamps). */
   reviewRework: AnalyticsStageMetric;
   /** First blocking round -> first clean/notes round after the last blocking round. */
@@ -103,6 +109,8 @@ export interface AnalyticsCycleTimeBreakdown {
   waitToMerge: AnalyticsStageMetric;
   /** PR open -> PR merge. */
   totalCycle: AnalyticsStageMetric;
+  /** Cohort-aligned stage averages over the exact same set of merged PRs for the stacked bar. */
+  alignedStages: AnalyticsAlignedCycleStages;
 }
 
 export interface AnalyticsPrSizeBucketRow {

@@ -693,11 +693,11 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
     mergedWithBlockingPrs: [],
     cycleTime: {
       ttfr: { count: 1, avgHours: 0.08, p50Hours: 0.08, p90Hours: 0.08 },
-      ttfrMerged: { count: 1, avgHours: 0.08, p50Hours: 0.08, p90Hours: 0.08 },
       reviewRework: { count: 1, avgHours: 0, p50Hours: 0, p90Hours: 0 },
       timeToFix: { count: 0, avgHours: null, p50Hours: null, p90Hours: null },
       waitToMerge: { count: 1, avgHours: 1.5, p50Hours: 1.5, p90Hours: 1.5 },
       totalCycle: { count: 1, avgHours: 1.58, p50Hours: 1.58, p90Hours: 1.58 },
+      alignedStages: { count: 1, ttfrAvgHours: 0.08, reviewReworkAvgHours: 0, waitToMergeAvgHours: 1.5 },
     },
     byPrSize: [],
     byRepo: [],
@@ -1599,9 +1599,9 @@ test('Batch 3 analytics: cycle time breakdown, PR size vs rework, tuning hint, l
   assert.ok(header.includes(',pr_created_at,size_bucket,ttfr_min,fix_hours,cycle_hours,'));
   assert.ok(csv.includes(',XL,30,2,3.5,'));
 
-  // Open PRs must not pollute ttfrMerged (cohort-aligned with reviewRework/waitToMerge/totalCycle)
-  assert.equal(report.cycleTime.ttfrMerged.count, 6);
-  const mergedTtfrAvgBefore = report.cycleTime.ttfrMerged.avgHours;
+  // Neither open PRs nor legacy merged PRs missing pr_created_at may skew alignedStages
+  assert.equal(report.cycleTime.alignedStages.count, 6);
+  const alignedBefore = { ...report.cycleTime.alignedStages };
   const openCreated = now - 50 * H;
   recordReviewRound(sql, {
     repo: 'acme/app',
@@ -1619,11 +1619,29 @@ test('Batch 3 analytics: cycle time breakdown, PR size vs rework, tuning hint, l
       reviewedAt: openCreated + 48 * H,
     }),
   });
-  const afterOpen = queryAnalytics(sql, { days: 30 }, now);
-  assert.equal(afterOpen.cycleTime.ttfr.count, 7);
-  assert.ok((afterOpen.cycleTime.ttfr.avgHours ?? 0) > 6);
-  assert.equal(afterOpen.cycleTime.ttfrMerged.count, 6);
-  assert.equal(afterOpen.cycleTime.ttfrMerged.avgHours, mergedTtfrAvgBefore);
+  // Legacy merged PR without pr_created_at and with a huge 24h wait-to-merge
+  recordReviewRound(sql, {
+    repo: 'acme/app',
+    pr: 31,
+    prState: 'merged',
+    mergedAt: now - 1 * H,
+    metrics: buildReviewRoundMetrics({
+      pr: { title: 'Legacy merged without created_at', user: { login: 'dave' } },
+      head: 'leg31aa',
+      diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -1,1 +1,2 @@\n a\n+b\n',
+      produced: { complexity: 1, review_minutes: 3 },
+      verdict: 'clean',
+      comments: [],
+      durationMs: 5_000,
+      model: 'claude-opus-5-5',
+      reviewedAt: now - 25 * H,
+    }),
+  });
+  const afterExtra = queryAnalytics(sql, { days: 30 }, now);
+  assert.equal(afterExtra.cycleTime.ttfr.count, 7);
+  assert.ok((afterExtra.cycleTime.ttfr.avgHours ?? 0) > 6);
+  assert.equal(afterExtra.cycleTime.waitToMerge.count, 7);
+  assert.deepEqual(afterExtra.cycleTime.alignedStages, alignedBefore);
 });
 
 

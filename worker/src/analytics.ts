@@ -1277,11 +1277,13 @@ function aggregateCycleTime(prs: readonly AnalyticsPrItem[]): {
   medianTtfrMinutes: number | null;
 } {
   const ttfrMs: number[] = [];
-  const ttfrMergedMs: number[] = [];
   const reviewReworkMs: number[] = [];
   const fixMs: number[] = [];
   const waitToMergeMs: number[] = [];
   const totalCycleMs: number[] = [];
+  const alignedTtfrMs: number[] = [];
+  const alignedReworkMs: number[] = [];
+  const alignedWaitMs: number[] = [];
 
   for (const p of prs) {
     if (p.prCreatedAt !== null && p.prCreatedAt > 0 && p.firstReviewedAt >= p.prCreatedAt) {
@@ -1291,9 +1293,6 @@ function aggregateCycleTime(prs: readonly AnalyticsPrItem[]): {
       fixMs.push(p.fixHours * 3_600_000);
     }
     if (p.prState === 'merged' && p.mergedAt !== null && p.mergedAt > 0) {
-      if (p.prCreatedAt !== null && p.prCreatedAt > 0 && p.firstReviewedAt >= p.prCreatedAt) {
-        ttfrMergedMs.push(p.firstReviewedAt - p.prCreatedAt);
-      }
       if (p.firstReviewedAt > 0 && p.lastReviewedAt >= p.firstReviewedAt) {
         reviewReworkMs.push(p.lastReviewedAt - p.firstReviewedAt);
       }
@@ -1302,6 +1301,16 @@ function aggregateCycleTime(prs: readonly AnalyticsPrItem[]): {
       }
       if (p.prCreatedAt !== null && p.prCreatedAt > 0 && p.mergedAt >= p.prCreatedAt) {
         totalCycleMs.push(p.mergedAt - p.prCreatedAt);
+      }
+      if (
+        p.prCreatedAt !== null && p.prCreatedAt > 0
+        && p.firstReviewedAt >= p.prCreatedAt
+        && p.lastReviewedAt >= p.firstReviewedAt
+        && p.mergedAt >= p.lastReviewedAt
+      ) {
+        alignedTtfrMs.push(p.firstReviewedAt - p.prCreatedAt);
+        alignedReworkMs.push(p.lastReviewedAt - p.firstReviewedAt);
+        alignedWaitMs.push(p.mergedAt - p.lastReviewedAt);
       }
     }
   }
@@ -1313,11 +1322,16 @@ function aggregateCycleTime(prs: readonly AnalyticsPrItem[]): {
   return {
     breakdown: {
       ttfr: summarizeStageHours(ttfrMs),
-      ttfrMerged: summarizeStageHours(ttfrMergedMs),
       reviewRework: summarizeStageHours(reviewReworkMs),
       timeToFix: summarizeStageHours(fixMs),
       waitToMerge: summarizeStageHours(waitToMergeMs),
       totalCycle: summarizeStageHours(totalCycleMs),
+      alignedStages: {
+        count: alignedTtfrMs.length,
+        ttfrAvgHours: summarizeStageHours(alignedTtfrMs).avgHours,
+        reviewReworkAvgHours: summarizeStageHours(alignedReworkMs).avgHours,
+        waitToMergeAvgHours: summarizeStageHours(alignedWaitMs).avgHours,
+      },
     },
     medianTtfrMinutes,
   };

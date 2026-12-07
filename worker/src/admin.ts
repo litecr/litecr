@@ -2913,19 +2913,18 @@ function renderDashboardPage(payload: {
         var s = data.summary || {};
         var ct = data.cycleTime || {};
         var ttfr = ct.ttfr || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
-        var ttfrMerged = ct.ttfrMerged || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
-        var rework = ct.reviewRework || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
         var fix = ct.timeToFix || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
         var wait = ct.waitToMerge || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
         var total = ct.totalCycle || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
+        var aligned = ct.alignedStages || { count: 0, ttfrAvgHours: null, reviewReworkAvgHours: null, waitToMergeAvgHours: null };
 
         var barWrap = document.getElementById('an-cycle-bar');
         if (barWrap) {
           clearChildren(barWrap);
           var segs = [
-            { label: 'Open → 1st Review', val: ttfrMerged.avgHours, cls: 'an-cycle-ttfr', dot: 'var(--accent)' },
-            { label: 'Review & Rework', val: rework.avgHours, cls: 'an-cycle-rework', dot: 'var(--warn)' },
-            { label: 'Wait to Merge', val: wait.avgHours, cls: 'an-cycle-wait', dot: 'var(--ok)' }
+            { label: 'Open → 1st Review', val: aligned.ttfrAvgHours, cls: 'an-cycle-ttfr', dot: 'var(--accent)' },
+            { label: 'Review & Rework', val: aligned.reviewReworkAvgHours, cls: 'an-cycle-rework', dot: 'var(--warn)' },
+            { label: 'Wait to Merge', val: aligned.waitToMergeAvgHours, cls: 'an-cycle-wait', dot: 'var(--ok)' }
           ];
           var segTotal = segs.reduce(function (acc, seg) { return acc + (seg.val && seg.val > 0 ? seg.val : 0); }, 0);
           if (segTotal > 0) {
