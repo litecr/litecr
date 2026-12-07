@@ -673,6 +673,8 @@ export interface QueryAnalyticsOptions {
   days?: number; // 0 means all stored (up to 365d)
   repo?: string;
   author?: string;
+  /** Maximum number of per-PR detail rows returned in `prs` (default 500; 0 = unlimited, e.g. CSV export). Aggregates always cover all matching rows. */
+  maxPrs?: number;
 }
 
 export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOptions = {}, now = Date.now()): AnalyticsResponse {
@@ -680,6 +682,8 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
   const days = Number.isFinite(rawDays) && rawDays >= 0 ? Math.min(365, Math.round(rawDays)) : 30;
   const repoFilter = String(opts.repo || '').trim();
   const authorFilter = String(opts.author || '').trim().toLowerCase();
+  const rawMax = opts.maxPrs === undefined ? 500 : Number(opts.maxPrs);
+  const maxPrs = Number.isFinite(rawMax) && rawMax >= 0 ? Math.round(rawMax) : 500;
 
   const where: string[] = [];
   const params: AnalyticsSqlValue[] = [];
@@ -697,8 +701,9 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
   }
 
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  // Fetch all matching metadata rows so KPIs, distributions, trends, and group breakdowns are never silently capped.
   const prRows = sql.exec<PrMetricsRow>(
-    `SELECT * FROM pr_metrics ${clause} ORDER BY last_reviewed_at DESC LIMIT 500`,
+    `SELECT * FROM pr_metrics ${clause} ORDER BY last_reviewed_at DESC`,
     ...params,
   ).toArray();
 
@@ -909,6 +914,9 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
   const repos = sql.exec<DistinctStringRow>('SELECT DISTINCT repo AS v FROM pr_metrics ORDER BY repo ASC LIMIT 200').toArray().map(r => r.v).filter(Boolean);
   const authors = sql.exec<DistinctStringRow>(`SELECT DISTINCT author AS v FROM pr_metrics WHERE author != '' ORDER BY author ASC LIMIT 200`).toArray().map(r => r.v).filter(Boolean);
 
+  const returnedPrs = maxPrs > 0 && prs.length > maxPrs ? prs.slice(0, maxPrs) : prs;
+  const prsTruncated = returnedPrs.length < prs.length;
+
   return {
     days,
     repo: repoFilter,
@@ -921,7 +929,8 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     trend,
     byRepo: aggregateGroups(prs, p => p.repo),
     byAuthor: aggregateGroups(prs, p => p.author),
-    prs,
+    prs: returnedPrs,
+    prsTruncated,
     filters: { repos, authors },
   };
 }

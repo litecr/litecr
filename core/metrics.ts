@@ -216,6 +216,7 @@ export interface AnalyticsResponse {
   byRepo: AnalyticsGroupRow[];
   byAuthor: AnalyticsGroupRow[];
   prs: AnalyticsPrItem[];
+  prsTruncated?: boolean;
   filters: {
     repos: string[];
     authors: string[];
@@ -256,7 +257,8 @@ export function analyzeUnifiedDiff(diff: string): DiffStats {
   const dirs = new Set<string>();
   let additions = 0;
   let deletions = 0;
-  let inHunk = false;
+  let remainingOld = 0;
+  let remainingNew = 0;
 
   const recordFile = (rawPath: string): void => {
     const clean = rawPath.replace(/^[ab]\//, '').replace(/^"|"$/g, '').trim();
@@ -266,30 +268,53 @@ export function analyzeUnifiedDiff(diff: string): DiffStats {
     dirs.add(slash === -1 ? '.' : clean.slice(0, slash));
   };
 
-  for (const line of String(diff || '').split('\n')) {
+  for (const rawLine of String(diff || '').split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (remainingOld > 0 || remainingNew > 0) {
+      if (line.startsWith('+')) {
+        additions++;
+        if (remainingNew > 0) remainingNew--;
+        continue;
+      }
+      if (line.startsWith('-')) {
+        deletions++;
+        if (remainingOld > 0) remainingOld--;
+        continue;
+      }
+      if (line.startsWith(' ')) {
+        if (remainingOld > 0) remainingOld--;
+        if (remainingNew > 0) remainingNew--;
+        continue;
+      }
+      if (line.startsWith('\\')) {
+        continue;
+      }
+      // Malformed or truncated hunk: exit hunk and let header rules process this line.
+      remainingOld = 0;
+      remainingNew = 0;
+    }
+
     if (line.startsWith('diff --git ')) {
-      inHunk = false;
       const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
       if (m) recordFile(m[2] !== '/dev/null' ? m[2] : m[1]);
       continue;
     }
     if (line.startsWith('+++ ')) {
-      inHunk = false;
       const p = line.slice(4).trim();
       if (p && p !== '/dev/null') recordFile(p);
       continue;
     }
     if (line.startsWith('--- ')) {
-      inHunk = false;
       continue;
     }
     if (line.startsWith('@@ ')) {
-      inHunk = true;
+      const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+      if (m) {
+        remainingOld = m[2] !== undefined ? Number(m[2]) : 1;
+        remainingNew = m[4] !== undefined ? Number(m[4]) : 1;
+      }
       continue;
     }
-    if (!inHunk) continue;
-    if (line.startsWith('+')) additions++;
-    else if (line.startsWith('-')) deletions++;
   }
 
   return {
@@ -600,7 +625,7 @@ export function parseBotReviewBodyMetrics(args: {
     if (parts.length >= 2) model = parts[parts.length - 1]!.slice(0, 120);
   }
 
-  // Previous findings section bullets: `- ✅ fixed · #1 ...`, `- ⚠️ still present · #2 ...`, `- 🚫 withdrawn · #3 ...`
+  // Previous findings section bullets: `- ✅ fixed · #1 ...`, `- ⚠️ still present · #2 ...`, `- ↩️ withdrawn · #3 ...`
   let prevFixed = 0;
   let prevStillPresent = 0;
   let prevWithdrawn = 0;
@@ -609,7 +634,7 @@ export function parseBotReviewBodyMetrics(args: {
     for (const line of prevSectionMatch[0].split('\n')) {
       if (/^\s*-\s*✅\s*fixed\b/i.test(line)) prevFixed++;
       else if (/^\s*-\s*⚠️?\s*still\s+present\b/i.test(line)) prevStillPresent++;
-      else if (/^\s*-\s*🚫\s*withdrawn\b/i.test(line)) prevWithdrawn++;
+      else if (/^\s*-\s*(?:↩️?|🚫)\s*withdrawn\b/i.test(line)) prevWithdrawn++;
     }
   }
 
@@ -635,11 +660,12 @@ export function parseBotReviewBodyMetrics(args: {
   }
 
   // Also count off-diff/loose findings listed directly in the review body (excluding Previous findings & details blocks).
+  // `reviewBody` renders them as `- `path:line` **[P1] title** ...` (optional backticked location before priority tag).
   const bodyWithoutPrev = body
     .replace(/\*\*Previous findings\*\*[\s\S]*?(?=\n\*\*|\n<sub>|\n<!--|$)/i, '')
     .replace(/<details>[\s\S]*?<\/details>/gi, '');
   for (const line of bodyWithoutPrev.split('\n')) {
-    if (/^\s*(?:[-*]\s+)?\*\*\[P([0-3])\]/i.test(line)) {
+    if (/^\s*(?:[-*]\s+(?:`[^`]*`\s+)?)?\*\*\[P([0-3])\]/i.test(line)) {
       const m = line.match(/\[P([0-3])\]/i);
       const n = Number(m?.[1] ?? 3);
       if (n <= 1) { p1Count++; blockingCount++; }

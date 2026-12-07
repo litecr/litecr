@@ -129,6 +129,22 @@ test('analyzeUnifiedDiff and estimateHeuristicComplexity compute diff metrics an
   const largeEst = estimateHeuristicComplexity(largeStats);
   assert.equal(largeEst.complexity, 5);
   assert.ok(largeEst.reviewMinutes >= 30);
+
+  // Content lines starting with `-- ` (deleted -> `--- `) or `++ ` (added -> `+++ `) inside a hunk
+  // must NOT be misinterpreted as file headers or reset hunk counting.
+  const trickyDiff = [
+    'diff --git a/db/query.sql b/db/query.sql',
+    '--- a/db/query.sql',
+    '+++ b/db/query.sql',
+    '@@ -1,3 +1,3 @@',
+    ' SELECT 1;',
+    '--- old SQL comment',
+    '-DELETE FROM old;',
+    '+++ new prefix line',
+    '+SELECT 2;',
+  ].join('\n');
+  const trickyStats = analyzeUnifiedDiff(trickyDiff);
+  assert.deepEqual(trickyStats, { filesChanged: 1, additions: 2, deletions: 2, directoriesTouched: 1 });
 });
 
 test('extractPriorityFromBody and buildReviewRoundMetrics handle AI fields and heuristic fallback', () => {
@@ -297,10 +313,16 @@ test('parseBotReviewBodyMetrics extracts verdict, priorities, model, and previou
   const blockingBody = [
     'Found issues.',
     '',
+    '**Blocking** (not on a diff line)',
+    '- `src/auth.ts:42` **[P1] Missing check** Off-diff blocking issue',
+    '',
+    '**Notes** (not on a diff line)',
+    '- `src/util.ts:10` **[P2] Minor cleanup** Off-diff note',
+    '',
     '**Previous findings**',
     '- ✅ fixed · #1 `a.ts:2`',
     '- ⚠️ still present · #2 `b.ts:5`',
-    '- 🚫 withdrawn · #3 `c.ts:9`',
+    '- ↩️ withdrawn · #3 `c.ts:9`',
     '',
     '<!-- pr-review-bot:v1 head=deadbeef1234 -->',
   ].join('\n');
@@ -315,12 +337,28 @@ test('parseBotReviewBodyMetrics extracts verdict, priorities, model, and previou
   });
   assert.equal(blk.headSha, 'deadbeef1234');
   assert.equal(blk.verdict, 'blocking');
-  assert.equal(blk.p1Count, 1);
-  assert.equal(blk.p2Count, 1);
+  assert.equal(blk.p1Count, 2);
+  assert.equal(blk.p2Count, 2);
   assert.equal(blk.p3Count, 1);
+  assert.equal(blk.blockingCount, 2);
+  assert.equal(blk.noteCount, 3);
   assert.equal(blk.prevFixed, 1);
   assert.equal(blk.prevStillPresent, 1);
   assert.equal(blk.prevWithdrawn, 1);
+
+  // Demoted body-only review posted as COMMENTED (e.g. after 422 on inline comments) must not become "clean"
+  const demotedBody = [
+    'Found a blocking bug.',
+    '',
+    '**Blocking** (not on a diff line)',
+    '- `worker/src/hub.ts:735` **[P1] Wrong owner check** Passes full repo instead of owner.',
+    '',
+    '<!-- pr-review-bot:v1 head=1122334455 -->',
+  ].join('\n');
+  const demoted = parseBotReviewBodyMetrics({ body: demotedBody, state: 'COMMENTED', inlineComments: [] });
+  assert.equal(demoted.verdict, 'blocking');
+  assert.equal(demoted.blockingCount, 1);
+  assert.equal(demoted.p1Count, 1);
 });
 
 test('CSV serialization escapes quotes and neutralizes spreadsheet formula injection', () => {
@@ -563,6 +601,7 @@ test('Hub analytics SQLite: idempotent round recording, lifecycle updates, aggre
   assert.equal(report.summary.firstPassCleanCount, 1);
   assert.equal(report.summary.firstPassCleanRate, 0.5);
   assert.equal(report.summary.resolutionRate, 1);
+  assert.equal(report.prsTruncated, false);
   assert.equal(report.byAuthor.length, 2);
 
   // Verify PR #1 retained its live AI complexity & categories
@@ -665,9 +704,10 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
   const jsonBody = await okJson.json() as AnalyticsResponse;
   assert.equal(jsonBody.summary.totalPrs, 1);
 
-  // CSV export
+  // CSV export requests limit=0 from Hub so all matching PRs are exported
   const okCsv = await handleAdmin(new Request('https://bot.example/admin/api/analytics.csv?days=30', { headers: authHeaders }), env, hub);
   assert.equal(okCsv.status, 200);
+  assert.match(lastHubUrl, /limit=0/);
   assert.match(okCsv.headers.get('content-type') || '', /text\/csv/);
   assert.match(okCsv.headers.get('content-disposition') || '', /litecr-pr-analytics-30d\.csv/);
   const csvText = await okCsv.text();
@@ -698,4 +738,51 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
   assert.match(html, /data-tab="analytics"/);
   assert.match(html, /id="panel-analytics"/);
   assert.match(html, /id="btn-an-backfill"/);
+});
+
+test('queryAnalytics computes full aggregates beyond 500 PRs and flags truncated detail list', () => {
+  const sql = makeMockSqlStorage();
+  initAnalyticsSchema(sql);
+  const now = 1_750_000_000_000;
+  const total = 520;
+  for (let i = 1; i <= total; i++) {
+    const reviewedAt = now - (total - i) * 60_000;
+    sql.exec(
+      `INSERT INTO pr_metrics (
+        repo, pr, title, author, repo_private, pr_state,
+        first_reviewed_at, last_reviewed_at, merged_at,
+        rounds, first_verdict, latest_verdict,
+        max_complexity, complexity_source, est_review_minutes,
+        files_changed, additions, deletions, directories_touched,
+        total_blocking, total_notes, p1_count, p2_count, p3_count,
+        fixed_count, still_present_count, withdrawn_count, verify_dropped,
+        avg_duration_ms, quality_grade, quality_score, quality_reasons_json,
+        categories_json, review_url, updated_at
+      ) VALUES (?, ?, ?, ?, 0, 'merged', ?, ?, ?, 1, 'clean', 'clean', 2, 'ai', 6, 2, 20, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5000, 'A', 100, '[]', '{}', ?, ?)`,
+      'acme/big',
+      i,
+      `PR #${i}`,
+      i % 2 === 0 ? 'alice' : 'bob',
+      reviewedAt,
+      reviewedAt,
+      reviewedAt + 3600_000,
+      `https://github.com/acme/big/pull/${i}`,
+      reviewedAt,
+    );
+  }
+
+  // Default cap applies only to the returned detail list; aggregates cover all 520 PRs
+  const capped = queryAnalytics(sql, { days: 30 }, now);
+  assert.equal(capped.summary.totalPrs, total);
+  assert.equal(capped.summary.mergedPrs, total);
+  assert.equal(capped.gradeDistribution.A, total);
+  assert.equal(capped.byRepo[0]?.prs, total);
+  assert.equal(capped.prs.length, 500);
+  assert.equal(capped.prsTruncated, true);
+
+  // maxPrs: 0 (used by CSV export) returns every matching PR without truncation
+  const unlimited = queryAnalytics(sql, { days: 30, maxPrs: 0 }, now);
+  assert.equal(unlimited.summary.totalPrs, total);
+  assert.equal(unlimited.prs.length, total);
+  assert.equal(unlimited.prsTruncated, false);
 });

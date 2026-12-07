@@ -1044,7 +1044,7 @@ function renderDashboardPage(payload: {
         <div class="card-head">
           <div>
             <h2>Pull Request Quality Details</h2>
-            <p class="sub">Click any row to inspect transparent quality factors and per-round review history.</p>
+            <p class="sub" id="an-prs-sub">Click any row to inspect transparent quality factors and per-round review history.</p>
           </div>
           <select id="an-sort" class="an-select" aria-label="Sort pull requests">
             <option value="recent">Most recent</option>
@@ -2339,6 +2339,15 @@ function renderDashboardPage(payload: {
         if (!tbody) return;
         clearChildren(tbody);
         var list = (data.prs || []).slice();
+        var subEl = document.getElementById('an-prs-sub');
+        if (subEl) {
+          var totalPrs = (data.summary && data.summary.totalPrs) || list.length;
+          if (data.prsTruncated && totalPrs > list.length) {
+            subEl.textContent = 'Showing the latest ' + list.length + ' of ' + totalPrs + ' matching PRs — click any row for details, or Export CSV for all.';
+          } else {
+            subEl.textContent = 'Click any row to inspect transparent quality factors and per-round review history.';
+          }
+        }
         if (!list.length) {
           var tr0 = document.createElement('tr');
           var td0 = document.createElement('td');
@@ -3165,6 +3174,7 @@ export async function handleAdmin(
     const authorParam = (url.searchParams.get('author') || '').trim();
     if (repoParam) hubParams.set('repo', repoParam);
     if (authorParam) hubParams.set('author', authorParam);
+    if (path === '/admin/api/analytics.csv') hubParams.set('limit', '0');
 
     const qs = hubParams.toString();
     const hubRes = await hub.fetch(`https://hub/admin/analytics${qs ? `?${qs}` : ''}`, { method: 'GET' });

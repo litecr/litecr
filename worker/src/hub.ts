@@ -741,7 +741,9 @@ export class Hub extends DurableObject<WorkerEnv> {
       const days = daysParam !== null && daysParam !== '' ? Number(daysParam) : 30;
       const repo = url.searchParams.get('repo') || '';
       const author = url.searchParams.get('author') || '';
-      return Response.json(queryAnalytics(this.sql, { days, repo, author }));
+      const limitParam = url.searchParams.get('limit');
+      const maxPrs = limitParam !== null && limitParam !== '' ? Number(limitParam) : undefined;
+      return Response.json(queryAnalytics(this.sql, { days, repo, author, maxPrs }));
     }
     if (p === '/admin/analytics/backfill' && req.method === 'POST') {
       let body: { days?: number } = {};
