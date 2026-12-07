@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { github } from './github.ts';
-import { runAgent } from './agent.ts';
+import { runAgentWithUsage, type RunAgentResult } from './agent.ts';
+import { addUsageStats, detectCodingAgent, emptyUsageStats } from './metrics.ts';
 import { buildPrompt, buildThreadPrompt, buildVerifyPrompt, RESULT_SCHEMA, THREAD_SCHEMA, VERIFY_SCHEMA, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.ts';
 import { runReviewTask, runControlTask, parseResult, previousStatus } from './task.ts';
 import { runThreadTask, threadText } from './thread.ts';
@@ -65,7 +66,8 @@ export function runTask(
       attempt,
       produce: ctx => withCheckout(task.repo, ctx.pr, token, config, log, async ({ run, head }) => {
         const prompt = buildThreadPrompt({ bot: config.bot, repo: task.repo, pr: ctx.pr, head, path: ctx.path, line: ctx.line, thread: threadText(ctx) });
-        return parseResult<ThreadModelOutput>(await runModel(run, prompt, config, THREAD_SCHEMA));
+        const { output } = await runModel(run, prompt, config, THREAD_SCHEMA);
+        return parseResult<ThreadModelOutput>(output);
       }),
     });
   }
@@ -137,9 +139,10 @@ interface CheckoutInfo {
   base: string;
   head: string;
   diff: string;
+  commitsLog: string;
 }
 
-/** A throwaway worktree of the PR head with the diff and commit list under .pr-review/; fn({run, base, head, diff}). */
+/** A throwaway worktree of the PR head with the diff and commit list under .pr-review/; fn({run, base, head, diff, commitsLog}). */
 async function withCheckout<T>(
   repo: string,
   pr: GitHubPullRequest,
@@ -183,8 +186,9 @@ async function withCheckout<T>(
     fs.rmSync(scratchDir, { recursive: true, force: true });
     fs.mkdirSync(scratchDir, { recursive: true });
     fs.writeFileSync(path.join(run, DIFF_FILE), diff);
-    fs.writeFileSync(path.join(run, LOG_FILE), git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]));
-    return await fn({ run, base, head, diff });
+    const commitsLog = git(run, ['log', '--no-color', '--format=%H %an%n%B', `${base}..${head}`]);
+    fs.writeFileSync(path.join(run, LOG_FILE), commitsLog);
+    return await fn({ run, base, head, diff, commitsLog });
   } finally {
     try { git(cache, ['worktree', 'remove', '--force', run]); }
     catch { fs.rmSync(run, { recursive: true, force: true }); try { git(cache, ['worktree', 'prune']); } catch {} }
@@ -203,7 +207,7 @@ function review(
 ): Promise<ReviewProduceResult> {
   const repo = task.repo;
   const startedAt = Date.now();
-  return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff }): Promise<ReviewProduceResult> => {
+  return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff, commitsLog }): Promise<ReviewProduceResult> => {
     const filtered = filterDiff(diff, repoConfig?.path_filters);
     if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
       return { skipped: 'all changed files excluded by path_filters', allExcluded: filtered.excludedFiles.length };
@@ -243,9 +247,15 @@ function review(
       previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }),
       pathInstructions, linkedIssues: linkedIssuesText, excludedFiles: filtered.excludedFiles.length,
     });
-    const parsed = parseResult<ModelReviewOutput>(await runModel(run, prompt, config));
+    let totalUsage = emptyUsageStats();
+    const reviewStart = Date.now();
+    const mainRun = await runModel(run, prompt, config);
+    const reviewMs = Date.now() - reviewStart;
+    totalUsage = addUsageStats(totalUsage, mainRun.usage);
+    const parsed = parseResult<ModelReviewOutput>(mainRun.output);
     let finalResult = parsed;
     let verifyDropped = 0;
+    let verifyMs = 0;
 
     const verifyMode = resolveVerifyMode(config, repoConfig);
     const candidates = selectVerifyCandidates(parsed.comments, verifyMode);
@@ -254,17 +264,19 @@ function review(
       if (!verifyTimeoutMs) {
         log(`verifier (${verifyMode}): skipped, insufficient remaining timeout budget`);
       } else {
+        const verifyStart = Date.now();
         try {
           const verifyPrompt = buildVerifyPrompt({
             bot: config.bot, repo, pr, base, head,
             candidatesText: formatVerifyCandidates(candidates),
             pathInstructions, linkedIssues: linkedIssuesText,
           });
-          const rawVerify = await runModel(run, verifyPrompt, config, VERIFY_SCHEMA, {
+          const verifyRun = await runModel(run, verifyPrompt, config, VERIFY_SCHEMA, {
             model: config.verifyModel || config.model,
             timeoutMs: verifyTimeoutMs,
           });
-          const verifyParsed = validateVerifyResult(parseResult<unknown>(rawVerify));
+          totalUsage = addUsageStats(totalUsage, verifyRun.usage);
+          const verifyParsed = validateVerifyResult(parseResult<unknown>(verifyRun.output));
           const prevStatuses = previousStatus(previous, parsed.previous);
           const hasOpenPrevious = prevStatuses.some(p => p.status === 'still_present' || p.status === 'unchecked')
             || (previous?.overflow?.length || 0) > 0
@@ -278,12 +290,15 @@ function review(
           finalResult = verified;
         } catch (e) {
           log('verifier failed, keeping initial findings:', e instanceof Error ? e.message : String(e));
+        } finally {
+          verifyMs = Date.now() - verifyStart;
         }
       }
     }
 
     const diagramMode = resolveDiagramMode({ task, config, repoConfig });
     let diagram: DiagramBundle | null = null;
+    let diagramMs = 0;
     if (diagramMode !== 'off') {
       const pre = preflightDiagram({
         repoRoot: run,
@@ -299,6 +314,7 @@ function review(
         if (!initialBudget) {
           log(`diagram (${diagramMode}): skipped, insufficient remaining timeout budget`);
         } else {
+          const diagramStart = Date.now();
           try {
             stageArchifySchemas(run);
             const diagramModel = config.diagramModel || config.model;
@@ -316,11 +332,12 @@ function review(
                 log(`diagram (${diagramMode}): stopped before attempt ${attempt}, timeout budget exhausted`);
                 break;
               }
-              const rawDiagram = await runModel(run, diagramPrompt, config, DIAGRAM_SCHEMA, {
+              const diagramRun = await runModel(run, diagramPrompt, config, DIAGRAM_SCHEMA, {
                 model: diagramModel,
                 timeoutMs: budgetMs,
               });
-              const diagramParsed = parseResult<RawDiagramModelOutput>(rawDiagram);
+              totalUsage = addUsageStats(totalUsage, diagramRun.usage);
+              const diagramParsed = parseResult<RawDiagramModelOutput>(diagramRun.output);
               try {
                 const rendered = await renderDiagramBundle(diagramParsed, {
                   repo, pr, base, head,
@@ -360,16 +377,22 @@ function review(
             }
           } catch (e) {
             log('diagram failed, continuing without diagram:', e instanceof Error ? e.message : String(e));
+          } finally {
+            diagramMs = Date.now() - diagramStart;
           }
         }
       }
     }
 
+    const aiAgent = detectCodingAgent(commitsLog, pr.user?.login);
     return {
       diff: filtered.diff,
       ...finalResult,
       ...(diagram ? { diagram } : {}),
       ...(verifyDropped ? { verifyDropped } : {}),
+      usage: totalUsage,
+      stages: { reviewMs, verifyMs, diagramMs },
+      aiAgent,
     };
   });
 }
@@ -380,8 +403,8 @@ function runModel(
   config: RunnerConfig,
   schema: Record<string, unknown> = RESULT_SCHEMA,
   { model = config.model, timeoutMs = config.timeoutMs }: { model?: string; timeoutMs?: number } = {},
-): Promise<unknown> {
-  return runAgent({
+): Promise<RunAgentResult<unknown>> {
+  return runAgentWithUsage({
     cwd,
     prompt,
     schema,

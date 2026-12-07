@@ -214,6 +214,9 @@ export async function runReviewTask(
     model: config.model,
     reviewUrl: posted.html_url,
     reviewedAt: Date.now(),
+    usage: produced.usage,
+    stages: produced.stages,
+    aiAgent: produced.aiAgent,
   });
   return {
     status: 'done',

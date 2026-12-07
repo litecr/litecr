@@ -48,7 +48,7 @@ import {
   type EncryptedAiSecretsMap,
   type EncryptedSecretEnvelope,
 } from './secrets.ts';
-import { reviewWithModel, type ModelEnv } from './llm.ts';
+import { reviewWithModel, reviewWithModelWithUsage, type ModelEnv } from './llm.ts';
 import { publishDiagram } from './assets.ts';
 import {
   backfillAnalyticsFromGitHub,
@@ -741,9 +741,10 @@ export class Hub extends DurableObject<WorkerEnv> {
       const days = daysParam !== null && daysParam !== '' ? Number(daysParam) : 30;
       const repo = url.searchParams.get('repo') || '';
       const author = url.searchParams.get('author') || '';
+      const agent = url.searchParams.get('agent') || '';
       const limitParam = url.searchParams.get('limit');
       const maxPrs = limitParam !== null && limitParam !== '' ? Number(limitParam) : undefined;
-      return Response.json(queryAnalytics(this.sql, { days, repo, author, maxPrs }));
+      return Response.json(queryAnalytics(this.sql, { days, repo, author, agent, maxPrs }));
     }
     if (p === '/admin/analytics/backfill' && req.method === 'POST') {
       let body: { days?: number } = {};
@@ -1331,7 +1332,8 @@ export class Hub extends DurableObject<WorkerEnv> {
                 sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null,
               });
               const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
-              const out = await reviewWithModel<ModelReviewOutput>({
+              const reviewStart = Date.now();
+              const { output: out, usage } = await reviewWithModelWithUsage<ModelReviewOutput>({
                 env: this.modelEnv(),
                 model: p.model,
                 prompt: buildDiffPrompt({
@@ -1347,7 +1349,8 @@ export class Hub extends DurableObject<WorkerEnv> {
                   excludedFiles: filtered.excludedFiles.length,
                 }),
               });
-              return { diff, ...out };
+              const reviewMs = Date.now() - reviewStart;
+              return { diff, ...out, usage, stages: { reviewMs, verifyMs: 0, diagramMs: 0 } };
             },
           });
         }

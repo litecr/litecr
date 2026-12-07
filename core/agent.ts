@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { generateText, tool, jsonSchema, Output, stepCountIs, type ModelMessage } from 'ai';
 import { languageModel, type LanguageModelInstance, type ModelEnv } from './llm.ts';
+import { addUsageStats, extractAiSdkUsage, type UsageStats } from './metrics.ts';
 import { matchGlob } from './repo-config.ts';
 
 export const DEFAULT_MAX_STEPS = 40;
@@ -662,7 +663,12 @@ function tryReadOutput<T>(result: { output: T }): { ok: true; value: T } | { ok:
   }
 }
 
-export async function runAgent<T = unknown>({
+export interface RunAgentResult<T = unknown> {
+  output: T;
+  usage: UsageStats;
+}
+
+export async function runAgentWithUsage<T = unknown>({
   cwd,
   prompt,
   schema,
@@ -672,7 +678,7 @@ export async function runAgent<T = unknown>({
   maxTokens = DEFAULT_MAX_TOKENS,
   timeoutMs,
   modelInstance,
-}: RunAgentOptions): Promise<T> {
+}: RunAgentOptions): Promise<RunAgentResult<T>> {
   const resolvedModel = modelInstance || languageModel(model, env);
   const controller = new AbortController();
   let timedOut = false;
@@ -697,9 +703,10 @@ export async function runAgent<T = unknown>({
       maxRetries: 2,
       abortSignal: controller.signal,
     });
+    const baseUsage = extractAiSdkUsage(res.totalUsage ?? res.usage);
 
     const parsed = tryReadOutput(res);
-    if (parsed.ok) return parsed.value;
+    if (parsed.ok) return { output: parsed.value, usage: baseUsage };
 
     // If the model exhausted its tool step budget while still requesting tools,
     // give it one tool-less wrap-up turn to emit the structured final answer.
@@ -721,7 +728,8 @@ export async function runAgent<T = unknown>({
         maxRetries: 1,
         abortSignal: controller.signal,
       });
-      return finalRes.output;
+      const wrapUsage = extractAiSdkUsage(finalRes.totalUsage ?? finalRes.usage);
+      return { output: finalRes.output, usage: addUsageStats(baseUsage, wrapUsage) };
     }
 
     throw parsed.error;
@@ -731,4 +739,9 @@ export async function runAgent<T = unknown>({
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function runAgent<T = unknown>(options: RunAgentOptions): Promise<T> {
+  const { output } = await runAgentWithUsage<T>(options);
+  return output;
 }

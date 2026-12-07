@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  addUsageStats,
   analyzeUnifiedDiff,
   buildReviewRoundMetrics,
   computePrQuality,
+  detectCodingAgent,
   estimateHeuristicComplexity,
+  estimateUsageCostUsd,
+  extractAiSdkUsage,
   extractPriorityFromBody,
   formatCsvCell,
+  isRateLimitDetail,
   parseBotReviewBodyMetrics,
   sanitizeReviewRoundMetrics,
   serializeAnalyticsCsv,
@@ -373,6 +378,7 @@ test('CSV serialization escapes quotes and neutralizes spreadsheet formula injec
     pr: 12,
     title: '=HYPERLINK("http://evil")',
     author: 'alice',
+    aiAgent: 'Claude Code',
     repoPrivate: false,
     prState: 'merged',
     firstReviewedAt: 1700000000000,
@@ -398,6 +404,14 @@ test('CSV serialization escapes quotes and neutralizes spreadsheet formula injec
     withdrawnCount: 0,
     verifyDropped: 0,
     avgDurationMs: 14000,
+    avgReviewMs: 9000,
+    avgVerifyMs: 3000,
+    avgDiagramMs: 2000,
+    totalInputTokens: 20000,
+    totalOutputTokens: 2500,
+    totalCacheReadTokens: 12000,
+    totalReasoningTokens: 0,
+    estCostUsd: 0.082,
     qualityScore: 86,
     qualityGrade: 'A',
     qualityReasons: ['1 blocking finding'],
@@ -407,8 +421,10 @@ test('CSV serialization escapes quotes and neutralizes spreadsheet formula injec
   }]);
   const lines = csv.trimEnd().split('\r\n');
   assert.equal(lines.length, 2);
-  assert.match(lines[0]!, /^repo,pr,title,author,/);
+  assert.match(lines[0]!, /^repo,pr,title,author,ai_agent,/);
   assert.ok(lines[1]!.includes('"\'=HYPERLINK(""http://evil"")"'));
+  assert.ok(lines[1]!.includes(',Claude Code,'));
+  assert.ok(lines[1]!.includes(',20000,2500,12000,0.082,'));
 });
 
 test('eventPrLifecycle parses pull_request closed (merged & closed) and reopened', () => {
@@ -637,6 +653,7 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
     days: 30,
     repo: '',
     author: '',
+    agent: '',
     generatedAt: 1700000000000,
     summary: {
       totalPrs: 1, mergedPrs: 1, openPrs: 0, totalRounds: 1,
@@ -645,7 +662,9 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
       fixedCount: 0, stillPresentCount: 0, withdrawnCount: 0,
       resolutionRate: null, falsePositiveRate: null, verifyDroppedTotal: 0,
       avgComplexity: 2, avgEstReviewMinutes: 8, totalEstReviewMinutes: 8,
-      avgQualityScore: 100, avgDurationMs: 12000, avgMergeHours: 1.5,
+      avgQualityScore: 100, avgDurationMs: 12000, avgReviewMs: 8000, avgVerifyMs: 2500, avgDiagramMs: 1500,
+      totalInputTokens: 15000, totalOutputTokens: 1200, totalCacheReadTokens: 8000, totalReasoningTokens: 0,
+      cacheHitRate: 0.533, totalEstCostUsd: 0.041, avgCostPerRoundUsd: 0.041, avgMergeHours: 1.5,
     },
     trend: [{ bucket: '2026-12-06', prs: 1, firstPassClean: 1, rounds: 1, blockingRounds: 0 }],
     complexityDistribution: { 1: 0, 2: 1, 3: 0, 4: 0, 5: 0 },
@@ -653,15 +672,24 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
     categoryDistribution: [],
     byRepo: [],
     byAuthor: [],
-    filters: { repos: ['acme/app'], authors: ['alice'] },
+    byAgent: [],
+    byModel: [],
+    hotspots: [],
+    opsHealth: {
+      available: false, totalTasks: 0, done: 0, failed: 0, skipped: 0, inFlight: 0,
+      successRate: null, retriedTasks: 0, retryRate: null, rateLimitErrors: 0,
+      byProvider: [], recentErrors: [],
+    },
+    filters: { repos: ['acme/app'], authors: ['alice'], agents: ['Human'] },
     prs: [{
-      repo: 'acme/app', pr: 7, title: 'Clean PR', author: 'alice', repoPrivate: false,
+      repo: 'acme/app', pr: 7, title: 'Clean PR', author: 'alice', aiAgent: 'Human', repoPrivate: false,
       prState: 'merged', firstReviewedAt: 1700000000000, lastReviewedAt: 1700000000000,
       mergedAt: 1700005400000, rounds: 1, firstVerdict: 'clean', latestVerdict: 'clean',
       maxComplexity: 2, complexitySource: 'ai', estReviewMinutes: 8, filesChanged: 2,
       additions: 40, deletions: 10, directoriesTouched: 1, totalBlocking: 0, totalNotes: 0,
       p1Count: 0, p2Count: 0, p3Count: 0, fixedCount: 0, stillPresentCount: 0,
-      withdrawnCount: 0, verifyDropped: 0, avgDurationMs: 12000,
+      withdrawnCount: 0, verifyDropped: 0, avgDurationMs: 12000, avgReviewMs: 8000, avgVerifyMs: 2500, avgDiagramMs: 1500,
+      totalInputTokens: 15000, totalOutputTokens: 1200, totalCacheReadTokens: 8000, totalReasoningTokens: 0, estCostUsd: 0.041,
       qualityScore: 100, qualityGrade: 'A', qualityReasons: ['Clean on first review'],
       categories: {}, reviewUrl: 'https://github.com/acme/app/pull/7', roundDetails: [],
     }],
@@ -696,11 +724,11 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
   const badDays = await handleAdmin(new Request('https://bot.example/admin/api/analytics?days=999', { headers: authHeaders }), env, hub);
   assert.equal(badDays.status, 400);
 
-  // Valid JSON analytics
-  const okJson = await handleAdmin(new Request('https://bot.example/admin/api/analytics?days=7&repo=acme/app&author=alice', { headers: authHeaders }), env, hub);
+  // Valid JSON analytics (including agent filter forwarding)
+  const okJson = await handleAdmin(new Request('https://bot.example/admin/api/analytics?days=7&repo=acme/app&author=alice&agent=Claude+Code', { headers: authHeaders }), env, hub);
   assert.equal(okJson.status, 200);
   assert.equal(okJson.headers.get('cache-control'), 'no-store');
-  assert.match(lastHubUrl, /days=7&repo=acme%2Fapp&author=alice/);
+  assert.match(lastHubUrl, /days=7&repo=acme%2Fapp&author=alice&agent=Claude\+Code/);
   const jsonBody = await okJson.json() as AnalyticsResponse;
   assert.equal(jsonBody.summary.totalPrs, 1);
 
@@ -711,7 +739,7 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
   assert.match(okCsv.headers.get('content-type') || '', /text\/csv/);
   assert.match(okCsv.headers.get('content-disposition') || '', /litecr-pr-analytics-30d\.csv/);
   const csvText = await okCsv.text();
-  assert.match(csvText, /acme\/app,7,Clean PR,alice/);
+  assert.match(csvText, /acme\/app,7,Clean PR,alice,Human/);
 
   // Backfill requires CSRF + same-origin
   const noCsrf = await handleAdmin(new Request('https://bot.example/admin/api/analytics/backfill', {
@@ -731,13 +759,211 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
   const bfJson = await okBf.json() as { prsSynced: number };
   assert.equal(bfJson.prsSynced, 3);
 
-  // Dashboard HTML includes the Analytics tab
+  // Dashboard HTML includes the Analytics tab and Phase 2 panels
   const pageRes = await handleAdmin(new Request('https://bot.example/admin', { headers: authHeaders }), env, hub);
   assert.equal(pageRes.status, 200);
   const html = await pageRes.text();
   assert.match(html, /data-tab="analytics"/);
   assert.match(html, /id="panel-analytics"/);
   assert.match(html, /id="btn-an-backfill"/);
+  assert.match(html, /id="an-filter-agent"/);
+  assert.match(html, /id="an-kpi-cost"/);
+  assert.match(html, /id="an-kpi-health"/);
+  assert.match(html, /id="an-hotspots-body"/);
+  assert.match(html, /id="an-health-body"/);
+  assert.match(html, /data-group="model"/);
+  assert.match(html, /data-group="agent"/);
+});
+
+test('Phase 2 helpers: usage extraction, USD cost estimation, coding agent detection, and 429 classification', () => {
+  const u1 = extractAiSdkUsage({
+    inputTokens: 100_000,
+    outputTokens: 4_000,
+    cachedInputTokens: 60_000,
+    reasoningTokens: 500,
+  });
+  const u2 = extractAiSdkUsage({
+    promptTokens: 50_000,
+    completionTokens: 1_000,
+    inputTokenDetails: { cacheReadTokens: 20_000 },
+  });
+  const total = addUsageStats(u1, u2);
+  assert.deepEqual(total, {
+    inputTokens: 150_000,
+    outputTokens: 5_000,
+    cacheReadTokens: 80_000,
+    reasoningTokens: 500,
+  });
+
+  // Claude Sonnet: $3/M uncached input, $0.3/M cache read, $15/M output
+  // uncached = 70k * 3e-6 = 0.21; cache = 80k * 0.3e-6 = 0.024; out = 5k * 15e-6 = 0.075 => 0.309
+  const sonnetCost = estimateUsageCostUsd('claude-sonnet-5-5', total);
+  assert.equal(sonnetCost, 0.309);
+  assert.equal(estimateUsageCostUsd('unknown-local-model', total), null);
+  assert.equal(estimateUsageCostUsd('claude-sonnet-5-5', { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 }), null);
+
+  assert.equal(detectCodingAgent('feat: x\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'), 'GitHub Copilot');
+  assert.equal(detectCodingAgent('fix: y\n\nCo-Authored-By: Claude <noreply@anthropic.com>'), 'Claude Code');
+  assert.equal(detectCodingAgent('refactor: z\n\nCo-authored-by: Codex <noreply@openai.com>'), 'Codex');
+  assert.equal(detectCodingAgent('', 'dependabot[bot]'), 'Dependency Bot');
+  assert.equal(detectCodingAgent('feat: normal commit', 'alice'), 'Human');
+
+  assert.equal(isRateLimitDetail('AI_APICallError: Too Many Requests'), true);
+  assert.equal(isRateLimitDetail('HTTP 429 rate limit exceeded'), true);
+  assert.equal(isRateLimitDetail('git clone failed: permission denied'), false);
+});
+
+test('Phase 2 SQLite: v1-to-v2 schema migration, byAgent/byModel/hotspots, agent filtering, and opsHealth', () => {
+  const sql = makeMockSqlStorage();
+  // Seed a legacy v1 schema (without Phase 2 columns) + tasks table
+  sql.exec(`CREATE TABLE review_rounds (
+    repo TEXT NOT NULL, pr INTEGER NOT NULL, head_sha TEXT NOT NULL,
+    reviewed_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'live',
+    verdict TEXT NOT NULL, complexity INTEGER NOT NULL, complexity_source TEXT NOT NULL,
+    review_minutes INTEGER NOT NULL, files_changed INTEGER NOT NULL,
+    additions INTEGER NOT NULL, deletions INTEGER NOT NULL, directories_touched INTEGER NOT NULL,
+    blocking_count INTEGER NOT NULL, note_count INTEGER NOT NULL,
+    p1_count INTEGER NOT NULL, p2_count INTEGER NOT NULL, p3_count INTEGER NOT NULL,
+    prev_fixed INTEGER NOT NULL, prev_still_present INTEGER NOT NULL, prev_withdrawn INTEGER NOT NULL,
+    verify_dropped INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+    model TEXT NOT NULL DEFAULT '', categories_json TEXT NOT NULL DEFAULT '{}',
+    review_url TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (repo, pr, head_sha)
+  )`);
+  sql.exec(`CREATE TABLE pr_metrics (
+    repo TEXT NOT NULL, pr INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '', repo_private INTEGER,
+    pr_state TEXT NOT NULL DEFAULT 'open', first_reviewed_at INTEGER NOT NULL,
+    last_reviewed_at INTEGER NOT NULL, merged_at INTEGER, rounds INTEGER NOT NULL,
+    first_verdict TEXT NOT NULL, latest_verdict TEXT NOT NULL, max_complexity INTEGER NOT NULL,
+    complexity_source TEXT NOT NULL, est_review_minutes INTEGER NOT NULL,
+    files_changed INTEGER NOT NULL, additions INTEGER NOT NULL, deletions INTEGER NOT NULL,
+    directories_touched INTEGER NOT NULL, total_blocking INTEGER NOT NULL, total_notes INTEGER NOT NULL,
+    p1_count INTEGER NOT NULL, p2_count INTEGER NOT NULL, p3_count INTEGER NOT NULL,
+    fixed_count INTEGER NOT NULL, still_present_count INTEGER NOT NULL, withdrawn_count INTEGER NOT NULL,
+    verify_dropped INTEGER NOT NULL, avg_duration_ms INTEGER NOT NULL,
+    quality_grade TEXT NOT NULL, quality_score INTEGER NOT NULL,
+    quality_reasons_json TEXT NOT NULL DEFAULT '[]', categories_json TEXT NOT NULL DEFAULT '{}',
+    review_url TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL,
+    PRIMARY KEY (repo, pr)
+  )`);
+  sql.exec(`CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, pr INTEGER NOT NULL,
+    trigger TEXT NOT NULL, state TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  )`);
+
+  const now = Date.now();
+  // Insert a pre-existing v1 row before migrating
+  sql.exec(
+    `INSERT INTO review_rounds (repo, pr, head_sha, reviewed_at, source, verdict, complexity, complexity_source,
+      review_minutes, files_changed, additions, deletions, directories_touched,
+      blocking_count, note_count, p1_count, p2_count, p3_count,
+      prev_fixed, prev_still_present, prev_withdrawn, verify_dropped, duration_ms, model, categories_json, review_url)
+     VALUES ('acme/app', 1, 'old1111', ?, 'live', 'clean', 2, 'ai', 8, 2, 20, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10000, 'claude-sonnet-5-5', '{}', '')`,
+    now - 5 * 3600_000,
+  );
+  sql.exec(
+    `INSERT INTO pr_metrics (repo, pr, title, author, repo_private, pr_state, first_reviewed_at, last_reviewed_at, merged_at,
+      rounds, first_verdict, latest_verdict, max_complexity, complexity_source, est_review_minutes,
+      files_changed, additions, deletions, directories_touched, total_blocking, total_notes,
+      p1_count, p2_count, p3_count, fixed_count, still_present_count, withdrawn_count, verify_dropped,
+      avg_duration_ms, quality_grade, quality_score, quality_reasons_json, categories_json, review_url, updated_at)
+     VALUES ('acme/app', 1, 'Legacy PR', 'alice', 0, 'merged', ?, ?, ?, 1, 'clean', 'clean', 2, 'ai', 8, 2, 20, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10000, 'A', 100, '[]', '{}', '', ?)`,
+    now - 5 * 3600_000, now - 5 * 3600_000, now - 4 * 3600_000, now - 4 * 3600_000,
+  );
+
+  // Idempotent migration adds Phase 2 columns without losing legacy rows
+  initAnalyticsSchema(sql);
+  initAnalyticsSchema(sql);
+
+  // Record a Phase 2 live round with tokens, cost, stage timings, coding agent, and file hotspots
+  const p2Metrics = buildReviewRoundMetrics({
+    head: 'new2222',
+    diff: 'diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1,1 +1,2 @@\n-a\n+b\n+c\n',
+    verdict: 'blocking',
+    comments: [
+      { path: 'src/auth.ts', severity: 'blocking', category: 'security', body: '**[P1] Missing auth** Check token' },
+      { path: 'src/auth.ts', severity: 'note', category: 'maintainability', body: '**[P3] Nit** Rename' },
+      { path: 'src/db.ts', severity: 'blocking', category: 'bug', body: '**[P2] Null ref** Guard null' },
+    ],
+    verifyDropped: 1,
+    durationMs: 28000,
+    model: 'claude-opus-5-5',
+    usage: { inputTokens: 80_000, outputTokens: 3_000, cacheReadTokens: 40_000, reasoningTokens: 200 },
+    stages: { reviewMs: 16000, verifyMs: 8000, diagramMs: 4000 },
+    aiAgent: 'Claude Code',
+    reviewedAt: now - 1800_000,
+  });
+  recordReviewRound(sql, {
+    repo: 'acme/app',
+    pr: 2,
+    title: 'AI Auth Refactor',
+    author: 'bob',
+    metrics: p2Metrics,
+    source: 'live',
+  });
+
+  // Seed tasks rows for opsHealth (including retries + 429 rate-limit failure)
+  sql.exec(
+    `INSERT INTO tasks (repo, pr, trigger, state, provider, attempts, detail, created_at, updated_at)
+     VALUES ('acme/app', 1, 'opened', 'done', 'self-hosted', 1, '', ?, ?),
+            ('acme/app', 2, 'opened', 'done', 'self-hosted', 2, 'recovered after retry', ?, ?),
+            ('acme/app', 3, 'opened', 'failed', 'self-hosted', 3, 'AI_APICallError: Too Many Requests', ?, ?),
+            ('acme/app', 4, 'opened', 'done', 'worker', 1, '', ?, ?)`,
+    now - 3600_000, now - 3500_000,
+    now - 2400_000, now - 2300_000,
+    now - 1200_000, now - 1100_000,
+    now - 600_000, now - 500_000,
+  );
+
+  const report = queryAnalytics(sql, { days: 30 }, now);
+  assert.equal(report.summary.totalPrs, 2);
+  assert.equal(report.summary.totalInputTokens, 80_000);
+  assert.equal(report.summary.totalOutputTokens, 3_000);
+  assert.equal(report.summary.totalCacheReadTokens, 40_000);
+  assert.equal(report.summary.cacheHitRate, 0.5);
+  assert.ok(report.summary.totalEstCostUsd !== null && report.summary.totalEstCostUsd > 0);
+  assert.equal(report.summary.avgReviewMs, 16000);
+  assert.equal(report.summary.avgVerifyMs, 8000);
+  assert.equal(report.summary.avgDiagramMs, 4000);
+
+  // Breakdown by agent & model
+  assert.deepEqual(report.filters.agents, ['Claude Code', 'Human']);
+  assert.equal(report.byAgent.length, 2);
+  assert.equal(report.byModel.length, 2);
+  const opusRow = report.byModel.find(m => m.model === 'claude-opus-5-5')!;
+  assert.equal(opusRow.rounds, 1);
+  assert.equal(opusRow.blockingRate, 1);
+  assert.equal(opusRow.verifyDropRate, 0.25); // 1 dropped / (3 findings + 1 dropped)
+
+  // Hotspots sorted by blocking desc
+  assert.equal(report.hotspots.length, 2);
+  assert.equal(report.hotspots[0]!.path, 'src/auth.ts');
+  assert.equal(report.hotspots[0]!.findings, 2);
+  assert.equal(report.hotspots[0]!.blocking, 1);
+  assert.equal(report.hotspots[0]!.p1, 1);
+
+  // Ops health
+  assert.equal(report.opsHealth.available, true);
+  assert.equal(report.opsHealth.totalTasks, 4);
+  assert.equal(report.opsHealth.done, 3);
+  assert.equal(report.opsHealth.failed, 1);
+  assert.equal(report.opsHealth.successRate, 0.75);
+  assert.equal(report.opsHealth.retriedTasks, 2);
+  assert.equal(report.opsHealth.rateLimitErrors, 1);
+  assert.equal(report.opsHealth.byProvider.length, 2);
+  assert.equal(report.opsHealth.recentErrors.length, 1);
+  assert.equal(report.opsHealth.recentErrors[0]!.rateLimited, true);
+
+  // Filter by coding agent
+  const claudeOnly = queryAnalytics(sql, { days: 30, agent: 'Claude Code' }, now);
+  assert.equal(claudeOnly.summary.totalPrs, 1);
+  assert.equal(claudeOnly.prs[0]!.pr, 2);
+  const humanOnly = queryAnalytics(sql, { days: 30, agent: 'Human' }, now);
+  assert.equal(humanOnly.summary.totalPrs, 1);
+  assert.equal(humanOnly.prs[0]!.pr, 1);
 });
 
 test('queryAnalytics computes full aggregates beyond 500 PRs and flags truncated detail list', () => {
