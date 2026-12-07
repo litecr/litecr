@@ -70,6 +70,7 @@ export interface GitHubPullRequest {
   body?: string | null;
   state: string;
   draft?: boolean;
+  created_at?: string | null;
   user?: GitHubUser | null;
   head: GitHubPullRequestRef;
   base: GitHubPullRequestRef;

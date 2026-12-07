@@ -2,6 +2,9 @@
 // inside the Hub Durable Object's SQLite database.
 import {
   buildTuningHints,
+  classifyPrSizeBucket,
+  computePercentile,
+  computePrCycleMetrics,
   computePrQuality,
   detectCodingAgent,
   estimateHeuristicComplexity,
@@ -14,16 +17,21 @@ import {
   normalizePrState,
   normalizeVerdict,
   parseBotReviewBodyMetrics,
+  PR_SIZE_BUCKET_LABELS,
+  PR_SIZE_BUCKETS,
   sanitizeCategoryBreakdown,
   sanitizeFindingFiles,
   sanitizeReviewRoundMetrics,
+  summarizeStageHours,
   type AnalyticsCategorySignalRow,
+  type AnalyticsCycleTimeBreakdown,
   type AnalyticsGroupRow,
   type AnalyticsHotspotRow,
   type AnalyticsMergedBlockingPr,
   type AnalyticsModelRow,
   type AnalyticsOpsHealth,
   type AnalyticsPrItem,
+  type AnalyticsPrSizeBucketRow,
   type AnalyticsProviderHealthRow,
   type AnalyticsRecentError,
   type AnalyticsResponse,
@@ -36,6 +44,7 @@ import {
   type FileFindingStats,
   type FindingCategory,
   type PrLifecycleState,
+  type PrSizeBucket,
   type QualityGrade,
   type ReviewRoundMetrics,
 } from '../../core/metrics.ts';
@@ -151,6 +160,7 @@ type PrMetricsRow = {
   verify_downgraded: number;
   verify_checked: number;
   category_breakdown_json: string;
+  pr_created_at: number | null;
 };
 
 type TaskHealthRow = {
@@ -190,6 +200,7 @@ interface BackfillPrNode {
   title?: string | null;
   state?: string | null;
   url?: string | null;
+  createdAt?: string | null;
   mergedAt?: string | null;
   closedAt?: string | null;
   additions?: number | null;
@@ -217,6 +228,7 @@ const BACKFILL_QUERY = `query($q: String!, $after: String) {
         title
         state
         url
+        createdAt
         mergedAt
         closedAt
         additions
@@ -276,6 +288,7 @@ const PR_EXTRA_COLUMNS: ReadonlyArray<readonly [string, string]> = [
   ['verify_downgraded', 'INTEGER NOT NULL DEFAULT 0'],
   ['verify_checked', 'INTEGER NOT NULL DEFAULT 0'],
   ['category_breakdown_json', `TEXT NOT NULL DEFAULT '{}'`],
+  ['pr_created_at', 'INTEGER'],
 ];
 
 function ensureColumns(
@@ -387,6 +400,7 @@ export function initAnalyticsSchema(sql: AnalyticsSqlStorage): void {
     verify_downgraded INTEGER NOT NULL DEFAULT 0,
     verify_checked INTEGER NOT NULL DEFAULT 0,
     category_breakdown_json TEXT NOT NULL DEFAULT '{}',
+    pr_created_at INTEGER,
     PRIMARY KEY (repo, pr)
   )`);
   ensureColumns(sql, 'pr_metrics', PR_EXTRA_COLUMNS);
@@ -569,6 +583,7 @@ export function recordReviewRound(sql: AnalyticsSqlStorage, opts: UpsertRoundOpt
     title: clean.prTitle || undefined,
     author: clean.prAuthor || undefined,
     aiAgent: clean.aiAgent || undefined,
+    prCreatedAt: clean.prCreatedAt ?? undefined,
     repoPrivate: opts.repoPrivate,
     prState: opts.prState,
     mergedAt: opts.mergedAt,
@@ -585,6 +600,7 @@ export function recomputePrMetrics(
     title?: string;
     author?: string;
     aiAgent?: string;
+    prCreatedAt?: number | null;
     repoPrivate?: boolean | null;
     prState?: PrLifecycleState;
     mergedAt?: number | null;
@@ -597,8 +613,8 @@ export function recomputePrMetrics(
   ).toArray();
   if (!rounds.length) return false;
 
-  const prev = sql.exec<Pick<PrMetricsRow, 'title' | 'author' | 'ai_agent' | 'repo_private' | 'pr_state' | 'merged_at'>>(
-    'SELECT title, author, ai_agent, repo_private, pr_state, merged_at FROM pr_metrics WHERE repo = ? AND pr = ?',
+  const prev = sql.exec<Pick<PrMetricsRow, 'title' | 'author' | 'ai_agent' | 'repo_private' | 'pr_state' | 'merged_at' | 'pr_created_at'>>(
+    'SELECT title, author, ai_agent, repo_private, pr_state, merged_at, pr_created_at FROM pr_metrics WHERE repo = ? AND pr = ?',
     repo,
     pr,
   ).toArray()[0];
@@ -717,6 +733,11 @@ export function recomputePrMetrics(
   const mergedAt = meta && 'mergedAt' in meta
     ? (prState === 'merged' ? (meta.mergedAt ?? prev?.merged_at ?? null) : null)
     : (prState === 'merged' ? (prev?.merged_at ?? null) : null);
+  const prCreatedAt = meta?.prCreatedAt != null && Number.isFinite(meta.prCreatedAt) && meta.prCreatedAt > 0
+    ? Math.round(meta.prCreatedAt)
+    : (prev?.pr_created_at != null && Number.isFinite(Number(prev.pr_created_at)) && Number(prev.pr_created_at) > 0
+      ? Math.round(Number(prev.pr_created_at))
+      : null);
 
   const firstVerdict = normalizeVerdict(first.verdict);
   const latestVerdict = normalizeVerdict(latest.verdict);
@@ -758,8 +779,8 @@ export function recomputePrMetrics(
       quality_grade, quality_score, quality_reasons_json, categories_json, review_url, updated_at,
       ai_agent, total_input_tokens, total_output_tokens, total_cache_read_tokens, total_reasoning_tokens,
       est_cost_usd, avg_review_ms, avg_verify_ms, avg_diagram_ms, finding_files_json,
-      verify_downgraded, verify_checked, category_breakdown_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      verify_downgraded, verify_checked, category_breakdown_json, pr_created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(repo, pr) DO UPDATE SET
       title = excluded.title,
       author = excluded.author,
@@ -806,7 +827,8 @@ export function recomputePrMetrics(
       finding_files_json = excluded.finding_files_json,
       verify_downgraded = excluded.verify_downgraded,
       verify_checked = excluded.verify_checked,
-      category_breakdown_json = excluded.category_breakdown_json`,
+      category_breakdown_json = excluded.category_breakdown_json,
+      pr_created_at = excluded.pr_created_at`,
     repo,
     pr,
     title,
@@ -855,6 +877,7 @@ export function recomputePrMetrics(
     verifyDowngraded,
     verifyChecked,
     JSON.stringify(categoryBreakdown),
+    prCreatedAt,
   );
   return true;
 }
@@ -866,6 +889,7 @@ export function recordPrLifecycle(sql: AnalyticsSqlStorage, ev: PrLifecycleEvent
   return recomputePrMetrics(sql, ev.repo, ev.pr, {
     title: ev.title,
     author: ev.author,
+    prCreatedAt: ev.prCreatedAt,
     repoPrivate: ev.repoPrivate,
     prState: ev.state,
     mergedAt: ev.mergedAt,
@@ -1248,6 +1272,152 @@ export function queryOpsHealth(
   };
 }
 
+function aggregateCycleTime(prs: readonly AnalyticsPrItem[]): {
+  breakdown: AnalyticsCycleTimeBreakdown;
+  medianTtfrMinutes: number | null;
+} {
+  const ttfrMs: number[] = [];
+  const reviewReworkMs: number[] = [];
+  const fixMs: number[] = [];
+  const waitToMergeMs: number[] = [];
+  const totalCycleMs: number[] = [];
+  const alignedTtfrMs: number[] = [];
+  const alignedReworkMs: number[] = [];
+  const alignedWaitMs: number[] = [];
+
+  for (const p of prs) {
+    if (p.prCreatedAt !== null && p.prCreatedAt > 0 && p.firstReviewedAt >= p.prCreatedAt) {
+      ttfrMs.push(p.firstReviewedAt - p.prCreatedAt);
+    }
+    if (p.fixHours !== null && p.fixHours >= 0) {
+      fixMs.push(p.fixHours * 3_600_000);
+    }
+    if (p.prState === 'merged' && p.mergedAt !== null && p.mergedAt > 0) {
+      if (p.firstReviewedAt > 0 && p.lastReviewedAt >= p.firstReviewedAt) {
+        reviewReworkMs.push(p.lastReviewedAt - p.firstReviewedAt);
+      }
+      if (p.lastReviewedAt > 0 && p.mergedAt >= p.lastReviewedAt) {
+        waitToMergeMs.push(p.mergedAt - p.lastReviewedAt);
+      }
+      if (p.prCreatedAt !== null && p.prCreatedAt > 0 && p.mergedAt >= p.prCreatedAt) {
+        totalCycleMs.push(p.mergedAt - p.prCreatedAt);
+      }
+      if (
+        p.prCreatedAt !== null && p.prCreatedAt > 0
+        && p.firstReviewedAt >= p.prCreatedAt
+        && p.lastReviewedAt >= p.firstReviewedAt
+        && p.mergedAt >= p.lastReviewedAt
+      ) {
+        alignedTtfrMs.push(p.firstReviewedAt - p.prCreatedAt);
+        alignedReworkMs.push(p.lastReviewedAt - p.firstReviewedAt);
+        alignedWaitMs.push(p.mergedAt - p.lastReviewedAt);
+      }
+    }
+  }
+
+  const ttfrMinsSorted = ttfrMs.map(v => v / 60_000).sort((a, b) => a - b);
+  const rawMedianTtfr = computePercentile(ttfrMinsSorted, 0.5);
+  const medianTtfrMinutes = rawMedianTtfr !== null ? Math.round(rawMedianTtfr * 10) / 10 : null;
+
+  return {
+    breakdown: {
+      ttfr: summarizeStageHours(ttfrMs),
+      reviewRework: summarizeStageHours(reviewReworkMs),
+      timeToFix: summarizeStageHours(fixMs),
+      waitToMerge: summarizeStageHours(waitToMergeMs),
+      totalCycle: summarizeStageHours(totalCycleMs),
+      alignedStages: {
+        count: alignedTtfrMs.length,
+        ttfrAvgHours: summarizeStageHours(alignedTtfrMs).avgHours,
+        reviewReworkAvgHours: summarizeStageHours(alignedReworkMs).avgHours,
+        waitToMergeAvgHours: summarizeStageHours(alignedWaitMs).avgHours,
+      },
+    },
+    medianTtfrMinutes,
+  };
+}
+
+function aggregateByPrSize(prs: readonly AnalyticsPrItem[]): AnalyticsPrSizeBucketRow[] {
+  const buckets = new Map<PrSizeBucket, {
+    prs: number;
+    merged: number;
+    rounds: number;
+    firstPassClean: number;
+    blockingPrs: number;
+    blockingTotal: number;
+    findingsTotal: number;
+    scoreSum: number;
+    mergeHoursSum: number;
+    mergeHoursN: number;
+    cycleHoursSum: number;
+    cycleHoursN: number;
+    fixHoursSum: number;
+    fixHoursN: number;
+  }>();
+
+  for (const b of PR_SIZE_BUCKETS) {
+    buckets.set(b, {
+      prs: 0,
+      merged: 0,
+      rounds: 0,
+      firstPassClean: 0,
+      blockingPrs: 0,
+      blockingTotal: 0,
+      findingsTotal: 0,
+      scoreSum: 0,
+      mergeHoursSum: 0,
+      mergeHoursN: 0,
+      cycleHoursSum: 0,
+      cycleHoursN: 0,
+      fixHoursSum: 0,
+      fixHoursN: 0,
+    });
+  }
+
+  for (const p of prs) {
+    const acc = buckets.get(p.sizeBucket)!;
+    acc.prs++;
+    if (p.prState === 'merged') acc.merged++;
+    acc.rounds += p.rounds;
+    if (p.firstVerdict !== 'blocking') acc.firstPassClean++;
+    if (p.totalBlocking > 0) acc.blockingPrs++;
+    acc.blockingTotal += p.totalBlocking;
+    acc.findingsTotal += p.totalBlocking + p.totalNotes;
+    acc.scoreSum += p.qualityScore;
+    if (p.prState === 'merged' && p.mergedAt !== null && p.firstReviewedAt > 0 && p.mergedAt >= p.firstReviewedAt) {
+      acc.mergeHoursSum += (p.mergedAt - p.firstReviewedAt) / 3_600_000;
+      acc.mergeHoursN++;
+    }
+    if (p.cycleHours !== null) {
+      acc.cycleHoursSum += p.cycleHours;
+      acc.cycleHoursN++;
+    }
+    if (p.fixHours !== null) {
+      acc.fixHoursSum += p.fixHours;
+      acc.fixHoursN++;
+    }
+  }
+
+  return PR_SIZE_BUCKETS.map((bucket): AnalyticsPrSizeBucketRow => {
+    const a = buckets.get(bucket)!;
+    return {
+      bucket,
+      label: PR_SIZE_BUCKET_LABELS[bucket],
+      prs: a.prs,
+      merged: a.merged,
+      avgRounds: a.prs ? Number((a.rounds / a.prs).toFixed(2)) : 0,
+      firstPassCleanRate: a.prs ? Number((a.firstPassClean / a.prs).toFixed(3)) : 0,
+      blockingPrRate: a.prs ? Number((a.blockingPrs / a.prs).toFixed(3)) : 0,
+      avgBlockingPerPr: a.prs ? Number((a.blockingTotal / a.prs).toFixed(2)) : 0,
+      avgFindingsPerPr: a.prs ? Number((a.findingsTotal / a.prs).toFixed(2)) : 0,
+      avgQualityScore: a.prs ? Math.round(a.scoreSum / a.prs) : 0,
+      avgMergeHours: a.mergeHoursN ? Number((a.mergeHoursSum / a.mergeHoursN).toFixed(1)) : null,
+      avgCycleHours: a.cycleHoursN ? Number((a.cycleHoursSum / a.cycleHoursN).toFixed(1)) : null,
+      avgFixHours: a.fixHoursN ? Number((a.fixHoursSum / a.fixHoursN).toFixed(1)) : null,
+    };
+  });
+}
+
 function aggregateGroups(prs: readonly AnalyticsPrItem[], keyFn: (p: AnalyticsPrItem) => string): AnalyticsGroupRow[] {
   const map = new Map<string, {
     prs: number;
@@ -1368,6 +1538,22 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     const roundDetails = roundsByKey.get(`${r.repo}#${r.pr}`) || [];
     const prState = normalizePrState(r.pr_state);
     const latestVerdict = normalizeVerdict(r.latest_verdict);
+    const prCreatedAt = r.pr_created_at != null && Number.isFinite(Number(r.pr_created_at)) && Number(r.pr_created_at) > 0
+      ? Number(r.pr_created_at)
+      : null;
+    const firstReviewedAt = Number(r.first_reviewed_at) || 0;
+    const lastReviewedAt = Number(r.last_reviewed_at) || 0;
+    const mergedAt = r.merged_at != null ? Number(r.merged_at) : null;
+    const additions = Math.max(0, Number(r.additions) || 0);
+    const deletions = Math.max(0, Number(r.deletions) || 0);
+    const cycle = computePrCycleMetrics({
+      prState,
+      prCreatedAt,
+      firstReviewedAt,
+      lastReviewedAt,
+      mergedAt,
+      roundDetails,
+    });
     return {
       repo: r.repo,
       pr: Number(r.pr),
@@ -1375,9 +1561,14 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
       author: r.author || '',
       repoPrivate: r.repo_private === 1,
       prState,
-      firstReviewedAt: Number(r.first_reviewed_at) || 0,
-      lastReviewedAt: Number(r.last_reviewed_at) || 0,
-      mergedAt: r.merged_at != null ? Number(r.merged_at) : null,
+      prCreatedAt,
+      firstReviewedAt,
+      lastReviewedAt,
+      mergedAt,
+      sizeBucket: classifyPrSizeBucket(additions + deletions),
+      ttfrMinutes: cycle.ttfrMinutes,
+      fixHours: cycle.fixHours,
+      cycleHours: cycle.cycleHours,
       rounds: Math.max(1, Number(r.rounds) || 1),
       firstVerdict: normalizeVerdict(r.first_verdict),
       latestVerdict,
@@ -1385,8 +1576,8 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
       complexitySource: r.complexity_source === 'ai' ? 'ai' : 'heuristic',
       estReviewMinutes: Math.max(1, Number(r.est_review_minutes) || 5),
       filesChanged: Math.max(0, Number(r.files_changed) || 0),
-      additions: Math.max(0, Number(r.additions) || 0),
-      deletions: Math.max(0, Number(r.deletions) || 0),
+      additions,
+      deletions,
       directoriesTouched: Math.max(0, Number(r.directories_touched) || 0),
       totalBlocking: Math.max(0, Number(r.total_blocking) || 0),
       totalNotes: Math.max(0, Number(r.total_notes) || 0),
@@ -1559,6 +1750,8 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     }
   }
 
+  const { breakdown: cycleTime, medianTtfrMinutes } = aggregateCycleTime(prs);
+  const byPrSize = aggregateByPrSize(prs);
   const totalPrs = prs.length;
   const evaluatedPrev = fixedCount + stillPresentCount + withdrawnCount;
   const totalEstCostUsd = costRoundCount > 0 ? Number(costSum.toFixed(4)) : null;
@@ -1596,6 +1789,9 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     totalEstReviewMinutes: estMinSum,
     avgDurationMs: durationCount ? Math.round(durationSum / durationCount) : 0,
     avgMergeHours: mergeHoursCount ? Number((mergeHoursSum / mergeHoursCount).toFixed(1)) : null,
+    medianTtfrMinutes,
+    medianFixHours: cycleTime.timeToFix.p50Hours,
+    medianCycleHours: cycleTime.totalCycle.p50Hours,
     avgQualityScore: totalPrs ? Math.round(scoreSum / totalPrs) : 0,
     totalInputTokens,
     totalOutputTokens,
@@ -1616,7 +1812,7 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
 
   const categorySignal = aggregateCategorySignal(prs);
   const opsHealth = queryOpsHealth(sql, { days, repo: repoFilter, now });
-  const tuningHints = buildTuningHints({ summary, categorySignal, opsHealth });
+  const tuningHints = buildTuningHints({ summary, categorySignal, opsHealth, byPrSize });
   const mergedWithBlockingPrs: AnalyticsMergedBlockingPr[] = prs
     .filter(p => p.mergedWithBlocking)
     .slice(0, 20)
@@ -1652,6 +1848,8 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     categorySignal,
     tuningHints,
     mergedWithBlockingPrs,
+    cycleTime,
+    byPrSize,
     trend,
     byRepo: aggregateGroups(prs, p => p.repo),
     byAuthor: aggregateGroups(prs, p => p.author),
@@ -1741,6 +1939,8 @@ export async function backfillAnalyticsFromGitHub(
           const heuristic = estimateHeuristicComplexity({ filesChanged, additions, deletions });
           const rawState = String(pr.state || '').toUpperCase();
           const prState: PrLifecycleState = rawState === 'MERGED' ? 'merged' : (rawState === 'CLOSED' ? 'closed' : 'open');
+          const createdTs = pr.createdAt ? Date.parse(pr.createdAt) : NaN;
+          const prCreatedAt = Number.isFinite(createdTs) && createdTs > 0 ? Math.round(createdTs) : undefined;
           const mergedTs = pr.mergedAt ? Date.parse(pr.mergedAt) : NaN;
           const mergedAt = prState === 'merged' && Number.isFinite(mergedTs) ? mergedTs : null;
 
@@ -1771,6 +1971,7 @@ export async function backfillAnalyticsFromGitHub(
               metrics: {
                 prTitle: String(pr.title || '').slice(0, 300),
                 prAuthor: String(pr.author?.login || '').toLowerCase().slice(0, 100),
+                ...(prCreatedAt !== undefined ? { prCreatedAt } : {}),
                 headSha,
                 verdict: parsed.verdict,
                 complexity: heuristic.complexity,

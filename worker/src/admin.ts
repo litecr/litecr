@@ -511,6 +511,20 @@ const ADMIN_CSS = `
   .an-mwb-links { display: flex; flex-wrap: wrap; gap: 6px; }
   .an-mwb-link { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface); border: 1px solid var(--border); color: var(--fg); text-decoration: none; }
   .an-mwb-link:hover { border-color: var(--danger); color: var(--danger); }
+  .an-cycle-ttfr { background: var(--accent); }
+  .an-cycle-rework { background: var(--warn); }
+  .an-cycle-wait { background: var(--ok); }
+  .an-cycle-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+  .an-grid-cycle { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.18fr); gap: 14px; margin-bottom: 16px; }
+  .an-grid-cycle .card { margin-bottom: 0; }
+  @media (max-width: 860px) { .an-grid-cycle { grid-template-columns: 1fr; } }
+  .an-size-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface2); border: 1px solid var(--border); color: var(--fg); }
+  .an-size-lg { border-color: rgba(251,191,36,0.45); color: var(--warn); }
+  .an-size-xl { border-color: rgba(248,113,113,0.45); color: var(--danger); }
+  .an-size-cell { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .an-nowrap { white-space: nowrap; }
+  .an-compact-table th, .an-compact-table td { padding: 8px 6px; font-size: 12.5px; }
+  .an-expand-row > td { max-width: 0; }
   .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
   .an-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
   .an-grid-2 .card { margin-bottom: 0; }
@@ -1139,6 +1153,34 @@ function renderDashboardPage(payload: {
         </section>
       </div>
 
+      <div class="an-grid-cycle">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Cycle Time Breakdown</h2>
+              <p class="sub">PR open &rarr; first review &rarr; rework &amp; fix &rarr; merge (median &amp; p90).</p>
+            </div>
+          </div>
+          <div id="an-cycle-bar"></div>
+          <div class="an-cycle-grid" id="an-cycle-stats"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>PR Size vs. Rework</h2>
+              <p class="sub">How diff size correlates with blocking rate, review rounds, and merge time.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="an-compact-table">
+              <thead><tr><th>Size</th><th>PRs</th><th>Rounds</th><th>Block %</th><th>Findings</th><th>Cycle</th></tr></thead>
+              <tbody id="an-size-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
       <section class="card">
         <div class="card-head">
           <div>
@@ -1148,6 +1190,7 @@ function renderDashboardPage(payload: {
           <select id="an-sort" class="an-select" aria-label="Sort pull requests">
             <option value="recent">Most recent</option>
             <option value="merged_blocking">Merged w/ blocking first</option>
+            <option value="cycle_desc">Longest cycle time</option>
             <option value="quality_asc">Lowest quality first</option>
             <option value="complexity_desc">Highest complexity</option>
             <option value="rounds_desc">Most review rounds</option>
@@ -1155,7 +1198,7 @@ function renderDashboardPage(payload: {
           </select>
         </div>
         <div class="table-wrap">
-          <table>
+          <table class="an-compact-table">
             <thead>
               <tr>
                 <th>Pull Request</th>
@@ -2845,6 +2888,194 @@ function renderDashboardPage(payload: {
         }
       }
 
+      function fmtDurationHours(hours) {
+        if (hours === null || hours === undefined || !isFinite(hours)) return '—';
+        if (hours < 1) return Math.round(hours * 60) + 'm';
+        if (hours < 48) return hours.toFixed(1) + 'h';
+        return (hours / 24).toFixed(1) + 'd';
+      }
+
+      function fmtDurationMinutes(mins) {
+        if (mins === null || mins === undefined || !isFinite(mins)) return '—';
+        if (mins < 60) return (mins < 10 ? mins.toFixed(1) : Math.round(mins)) + 'm';
+        return fmtDurationHours(mins / 60);
+      }
+
+      function makeSizeBadge(bucket) {
+        var b = bucket || 'XS';
+        var el = document.createElement('span');
+        el.className = 'an-size-pill' + (b === 'XL' ? ' an-size-xl' : (b === 'L' ? ' an-size-lg' : ''));
+        el.textContent = b;
+        return el;
+      }
+
+      function renderAnalyticsCycleAndSize(data) {
+        var s = data.summary || {};
+        var ct = data.cycleTime || {};
+        var ttfr = ct.ttfr || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
+        var fix = ct.timeToFix || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
+        var wait = ct.waitToMerge || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
+        var total = ct.totalCycle || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
+        var aligned = ct.alignedStages || { count: 0, ttfrAvgHours: null, reviewReworkAvgHours: null, waitToMergeAvgHours: null };
+
+        var barWrap = document.getElementById('an-cycle-bar');
+        if (barWrap) {
+          clearChildren(barWrap);
+          var segs = [
+            { label: 'Open → 1st Review', val: aligned.ttfrAvgHours, cls: 'an-cycle-ttfr', dot: 'var(--accent)' },
+            { label: 'Review & Rework', val: aligned.reviewReworkAvgHours, cls: 'an-cycle-rework', dot: 'var(--warn)' },
+            { label: 'Wait to Merge', val: aligned.waitToMergeAvgHours, cls: 'an-cycle-wait', dot: 'var(--ok)' }
+          ];
+          var segTotal = segs.reduce(function (acc, seg) { return acc + (seg.val && seg.val > 0 ? seg.val : 0); }, 0);
+          if (segTotal > 0) {
+            var bar = document.createElement('div');
+            bar.className = 'an-stage-bar';
+            segs.forEach(function (seg) {
+              if (!seg.val || seg.val <= 0) return;
+              var el = document.createElement('div');
+              el.className = 'an-stage-seg ' + seg.cls;
+              el.style.width = ((seg.val / segTotal) * 100).toFixed(1) + '%';
+              el.title = seg.label + ': avg ' + fmtDurationHours(seg.val);
+              bar.appendChild(el);
+            });
+            barWrap.appendChild(bar);
+            var leg = document.createElement('div');
+            leg.className = 'an-legend';
+            segs.forEach(function (seg) {
+              var sp = document.createElement('span');
+              sp.className = 'an-legend-item';
+              var dot = document.createElement('span');
+              dot.className = 'an-dot';
+              dot.style.background = seg.dot;
+              sp.appendChild(dot);
+              sp.appendChild(document.createTextNode(seg.label + ': avg ' + fmtDurationHours(seg.val)));
+              leg.appendChild(sp);
+            });
+            barWrap.appendChild(leg);
+          } else {
+            var empty = document.createElement('div');
+            empty.className = 'kpi-sub';
+            empty.textContent = 'Stage breakdown appears once PRs have creation and merge timestamps (sync history or complete new reviews).';
+            barWrap.appendChild(empty);
+          }
+        }
+
+        var statsEl = document.getElementById('an-cycle-stats');
+        if (statsEl) {
+          clearChildren(statsEl);
+          var tiles = [
+            {
+              label: 'First Review (p50)',
+              value: fmtDurationMinutes(s.medianTtfrMinutes),
+              sub: ttfr.count ? ('p90 ' + fmtDurationHours(ttfr.p90Hours) + ' · n=' + ttfr.count) : 'Needs PR created_at'
+            },
+            {
+              label: 'Time to Fix (p50)',
+              value: fmtDurationHours(fix.p50Hours),
+              sub: fix.count ? ('p90 ' + fmtDurationHours(fix.p90Hours) + ' · n=' + fix.count) : 'No fixed blockers yet'
+            },
+            {
+              label: 'Wait to Merge (p50)',
+              value: fmtDurationHours(wait.p50Hours),
+              sub: wait.count ? ('p90 ' + fmtDurationHours(wait.p90Hours) + ' · n=' + wait.count) : 'No merged PRs yet'
+            },
+            {
+              label: 'Total Cycle (p50)',
+              value: fmtDurationHours(total.p50Hours),
+              sub: total.count ? ('p90 ' + fmtDurationHours(total.p90Hours) + ' · n=' + total.count) : 'Open → merge'
+            }
+          ];
+          tiles.forEach(function (t) {
+            var box = document.createElement('div');
+            box.className = 'an-signal-stat';
+            var v = document.createElement('div');
+            v.className = 'an-signal-val';
+            v.textContent = t.value;
+            var l = document.createElement('div');
+            l.className = 'an-signal-lbl';
+            l.textContent = t.label;
+            var sb = document.createElement('div');
+            sb.className = 'kpi-sub';
+            sb.textContent = t.sub;
+            box.appendChild(v);
+            box.appendChild(l);
+            box.appendChild(sb);
+            statsEl.appendChild(box);
+          });
+        }
+
+        var sizeBody = document.getElementById('an-size-body');
+        if (sizeBody) {
+          clearChildren(sizeBody);
+          var rows = data.byPrSize || [];
+          var hasAny = rows.some(function (r) { return r.prs > 0; });
+          if (!hasAny) {
+            var tr0 = document.createElement('tr');
+            var td0 = document.createElement('td');
+            td0.colSpan = 6;
+            td0.className = 'empty';
+            td0.textContent = 'No PR size data in this filter yet.';
+            tr0.appendChild(td0);
+            sizeBody.appendChild(tr0);
+          } else {
+            rows.forEach(function (r) {
+              var tr = document.createElement('tr');
+              if (!r.prs) tr.style.opacity = '0.5';
+
+              var tdSize = document.createElement('td');
+              var cell = document.createElement('span');
+              cell.className = 'an-size-cell';
+              cell.appendChild(makeSizeBadge(r.bucket));
+              var lbl = document.createElement('span');
+              lbl.className = 'kpi-sub';
+              lbl.style.marginTop = '0';
+              lbl.textContent = r.label;
+              cell.appendChild(lbl);
+              tdSize.appendChild(cell);
+
+              var tdPrs = document.createElement('td');
+              tdPrs.className = 'an-nowrap';
+              tdPrs.textContent = r.prs ? (r.prs + (r.merged ? (' (' + r.merged + 'm)') : '')) : '0';
+
+              var tdRounds = document.createElement('td');
+              tdRounds.textContent = r.prs ? r.avgRounds.toFixed(1) : '—';
+
+              var tdBlock = document.createElement('td');
+              if (r.prs) {
+                var bp = Math.round(r.blockingPrRate * 100);
+                var pill = document.createElement('span');
+                pill.className = bp >= 50 ? 'pill pill-err' : (bp >= 25 ? 'pill pill-warn' : 'pill pill-ok');
+                pill.textContent = bp + '%';
+                tdBlock.appendChild(pill);
+              } else {
+                tdBlock.textContent = '—';
+              }
+
+              var tdFind = document.createElement('td');
+              tdFind.textContent = r.prs ? r.avgFindingsPerPr.toFixed(1) : '—';
+
+              var tdCycle = document.createElement('td');
+              if (r.avgCycleHours !== null) {
+                tdCycle.textContent = fmtDurationHours(r.avgCycleHours);
+              } else if (r.avgMergeHours !== null) {
+                tdCycle.textContent = fmtDurationHours(r.avgMergeHours) + '*';
+                tdCycle.title = 'First review to merge (PR creation timestamp unavailable)';
+              } else {
+                tdCycle.textContent = '—';
+              }
+
+              tr.appendChild(tdSize);
+              tr.appendChild(tdPrs);
+              tr.appendChild(tdRounds);
+              tr.appendChild(tdBlock);
+              tr.appendChild(tdFind);
+              tr.appendChild(tdCycle);
+              sizeBody.appendChild(tr);
+            });
+          }
+        }
+      }
+
       function renderAnalyticsPrs(data) {
         var tbody = document.getElementById('an-prs-body');
         if (!tbody) return;
@@ -2874,6 +3105,7 @@ function renderDashboardPage(payload: {
         var sort = analyticsState.sortBy;
         list.sort(function (a, b) {
           if (sort === 'merged_blocking') return (Number(Boolean(b.mergedWithBlocking)) - Number(Boolean(a.mergedWithBlocking))) || (b.lastReviewedAt - a.lastReviewedAt);
+          if (sort === 'cycle_desc') return ((b.cycleHours !== null && b.cycleHours !== undefined ? b.cycleHours : -1) - (a.cycleHours !== null && a.cycleHours !== undefined ? a.cycleHours : -1)) || (b.lastReviewedAt - a.lastReviewedAt);
           if (sort === 'quality_asc') return (a.qualityScore - b.qualityScore) || (b.lastReviewedAt - a.lastReviewedAt);
           if (sort === 'complexity_desc') return (b.maxComplexity - a.maxComplexity) || ((b.additions + b.deletions) - (a.additions + a.deletions));
           if (sort === 'rounds_desc') return (b.rounds - a.rounds) || (b.lastReviewedAt - a.lastReviewedAt);
@@ -2939,10 +3171,16 @@ function renderDashboardPage(payload: {
 
           // Column 3: Size & Complexity
           var tdSize = document.createElement('td');
+          var szTop = document.createElement('div');
+          szTop.style.display = 'flex';
+          szTop.style.alignItems = 'center';
+          szTop.style.gap = '5px';
+          if (p.sizeBucket) szTop.appendChild(makeSizeBadge(p.sizeBucket));
           var cPill = document.createElement('span');
           cPill.className = p.maxComplexity >= 4 ? 'pill pill-warn' : 'pill';
           cPill.textContent = 'C' + p.maxComplexity + '/5' + (p.complexitySource === 'ai' ? ' AI' : '');
-          tdSize.appendChild(cPill);
+          szTop.appendChild(cPill);
+          tdSize.appendChild(szTop);
           var diffInfo = document.createElement('div');
           diffInfo.className = 'kpi-sub';
           diffInfo.textContent = '+' + p.additions + '/-' + p.deletions + ' · ' + p.filesChanged + 'f · ~' + p.estReviewMinutes + 'm';
@@ -3014,6 +3252,24 @@ function renderDashboardPage(payload: {
               rp.textContent = rs;
               reasonsWrap.appendChild(rp);
             });
+            if (p.ttfrMinutes !== null && p.ttfrMinutes !== undefined) {
+              var tp = document.createElement('span');
+              tp.className = 'pill';
+              tp.textContent = 'TTFR ' + fmtDurationMinutes(p.ttfrMinutes);
+              reasonsWrap.appendChild(tp);
+            }
+            if (p.fixHours !== null && p.fixHours !== undefined) {
+              var fp = document.createElement('span');
+              fp.className = 'pill';
+              fp.textContent = 'Fix ' + fmtDurationHours(p.fixHours);
+              reasonsWrap.appendChild(fp);
+            }
+            if (p.cycleHours !== null && p.cycleHours !== undefined) {
+              var cp = document.createElement('span');
+              cp.className = 'pill';
+              cp.textContent = 'Cycle ' + fmtDurationHours(p.cycleHours);
+              reasonsWrap.appendChild(cp);
+            }
             exTd.appendChild(reasonsWrap);
 
             if (p.roundDetails && p.roundDetails.length) {
@@ -3199,6 +3455,7 @@ function renderDashboardPage(payload: {
         renderAnalyticsHotspots(data);
         renderAnalyticsOpsAndStages(data);
         renderAnalyticsSignalAndHints(data);
+        renderAnalyticsCycleAndSize(data);
         renderAnalyticsPrs(data);
       }
 

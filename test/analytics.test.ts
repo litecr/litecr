@@ -5,6 +5,9 @@ import {
   analyzeUnifiedDiff,
   buildReviewRoundMetrics,
   buildTuningHints,
+  classifyPrSizeBucket,
+  computePercentile,
+  computePrCycleMetrics,
   computePrQuality,
   detectCodingAgent,
   estimateHeuristicComplexity,
@@ -17,6 +20,7 @@ import {
   parseBotReviewBodyMetrics,
   sanitizeReviewRoundMetrics,
   serializeAnalyticsCsv,
+  summarizeStageHours,
   type AnalyticsResponse,
   type ReviewRoundMetrics,
 } from '../core/metrics.ts';
@@ -384,9 +388,14 @@ test('CSV serialization escapes quotes and neutralizes spreadsheet formula injec
     aiAgent: 'Claude Code',
     repoPrivate: false,
     prState: 'merged',
+    prCreatedAt: 1699999400000,
     firstReviewedAt: 1700000000000,
     lastReviewedAt: 1700003600000,
     mergedAt: 1700007200000,
+    sizeBucket: 'S',
+    ttfrMinutes: 10,
+    fixHours: 1,
+    cycleHours: 2.17,
     rounds: 2,
     firstVerdict: 'blocking',
     latestVerdict: 'clean',
@@ -673,6 +682,7 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
       avgQualityScore: 100, avgDurationMs: 12000, avgReviewMs: 8000, avgVerifyMs: 2500, avgDiagramMs: 1500,
       totalInputTokens: 15000, totalOutputTokens: 1200, totalCacheReadTokens: 8000, totalReasoningTokens: 0,
       cacheHitRate: 0.533, totalEstCostUsd: 0.041, avgCostPerRoundUsd: 0.041, avgMergeHours: 1.5,
+      medianTtfrMinutes: 5, medianFixHours: null, medianCycleHours: 1.58,
     },
     trend: [{ bucket: '2026-12-06', prs: 1, firstPassClean: 1, rounds: 1, blockingRounds: 0 }],
     complexityDistribution: { 1: 0, 2: 1, 3: 0, 4: 0, 5: 0 },
@@ -681,6 +691,15 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
     categorySignal: [],
     tuningHints: [],
     mergedWithBlockingPrs: [],
+    cycleTime: {
+      ttfr: { count: 1, avgHours: 0.08, p50Hours: 0.08, p90Hours: 0.08 },
+      reviewRework: { count: 1, avgHours: 0, p50Hours: 0, p90Hours: 0 },
+      timeToFix: { count: 0, avgHours: null, p50Hours: null, p90Hours: null },
+      waitToMerge: { count: 1, avgHours: 1.5, p50Hours: 1.5, p90Hours: 1.5 },
+      totalCycle: { count: 1, avgHours: 1.58, p50Hours: 1.58, p90Hours: 1.58 },
+      alignedStages: { count: 1, ttfrAvgHours: 0.08, reviewReworkAvgHours: 0, waitToMergeAvgHours: 1.5 },
+    },
+    byPrSize: [],
     byRepo: [],
     byAuthor: [],
     byAgent: [],
@@ -694,8 +713,9 @@ test('handleAdmin /admin/api/analytics, /admin/api/analytics.csv, and /admin/api
     filters: { repos: ['acme/app'], authors: ['alice'], agents: ['Human'] },
     prs: [{
       repo: 'acme/app', pr: 7, title: 'Clean PR', author: 'alice', aiAgent: 'Human', repoPrivate: false,
-      prState: 'merged', firstReviewedAt: 1700000000000, lastReviewedAt: 1700000000000,
-      mergedAt: 1700005400000, rounds: 1, firstVerdict: 'clean', latestVerdict: 'clean',
+      prState: 'merged', prCreatedAt: 1699999700000, firstReviewedAt: 1700000000000, lastReviewedAt: 1700000000000,
+      mergedAt: 1700005400000, sizeBucket: 'XS', ttfrMinutes: 5, fixHours: null, cycleHours: 1.58,
+      rounds: 1, firstVerdict: 'clean', latestVerdict: 'clean',
       maxComplexity: 2, complexitySource: 'ai', estReviewMinutes: 8, filesChanged: 2,
       additions: 40, deletions: 10, directoriesTouched: 1, totalBlocking: 0, totalNotes: 0,
       p1Count: 0, p2Count: 0, p3Count: 0, fixedCount: 0, stillPresentCount: 0,
@@ -1384,4 +1404,244 @@ test('Batch 2 edge cases: notes-only merged PR is not mergedWithBlocking and mix
   const miniModel = report.byModel.find(m => m.model === 'gpt-5-mini')!;
   assert.equal(miniModel.verifyDropRate, null);
 });
+
+test('classifyPrSizeBucket, computePercentile, summarizeStageHours, and computePrCycleMetrics handle boundaries & edge cases', () => {
+  assert.equal(classifyPrSizeBucket(-10), 'XS');
+  assert.equal(classifyPrSizeBucket(0), 'XS');
+  assert.equal(classifyPrSizeBucket(50), 'XS');
+  assert.equal(classifyPrSizeBucket(51), 'S');
+  assert.equal(classifyPrSizeBucket(200), 'S');
+  assert.equal(classifyPrSizeBucket(201), 'M');
+  assert.equal(classifyPrSizeBucket(500), 'M');
+  assert.equal(classifyPrSizeBucket(501), 'L');
+  assert.equal(classifyPrSizeBucket(1000), 'L');
+  assert.equal(classifyPrSizeBucket(1001), 'XL');
+
+  assert.equal(computePercentile([], 0.5), null);
+  assert.equal(computePercentile([4], 0.5), 4);
+  assert.equal(computePercentile([1, 2, 3, 4], 0.5), 2.5);
+  assert.equal(computePercentile([1, 2, 3, 4, 5], 0.9), 4.6);
+
+  const stage = summarizeStageHours([-1000, 3_600_000, 7_200_000, 10_800_000]);
+  assert.deepEqual(stage, { count: 3, avgHours: 2, p50Hours: 2, p90Hours: 2.8 });
+
+  // Multi-round PR: blocking at t+1h, still blocking at t+2h, clean at t+4h, extra polish notes at t+10h, merged at t+12h
+  // Time to Fix must measure first blocking (t+1h) -> first resolved round after last blocking (t+4h) = 3h, NOT 9h.
+  const t0 = 1_700_000_000_000;
+  const H = 3_600_000;
+  const m1 = computePrCycleMetrics({
+    prState: 'merged',
+    prCreatedAt: t0,
+    firstReviewedAt: t0 + 15 * 60_000, // 15m TTFR
+    lastReviewedAt: t0 + 10 * H,
+    mergedAt: t0 + 12 * H,
+    roundDetails: [
+      { reviewedAt: t0 + 1 * H, verdict: 'blocking' },
+      { reviewedAt: t0 + 2 * H, verdict: 'blocking' },
+      { reviewedAt: t0 + 4 * H, verdict: 'clean' },
+      { reviewedAt: t0 + 10 * H, verdict: 'notes' },
+    ],
+  });
+  assert.equal(m1.ttfrMinutes, 15);
+  assert.equal(m1.fixHours, 3);
+  assert.equal(m1.waitToMergeHours, 2);
+  assert.equal(m1.cycleHours, 12);
+
+  // Unresolved blocking round -> fixHours is null
+  const mUnresolved = computePrCycleMetrics({
+    prState: 'open',
+    prCreatedAt: t0,
+    firstReviewedAt: t0 + 600_000,
+    lastReviewedAt: t0 + 3_600_000,
+    mergedAt: null,
+    roundDetails: [
+      { reviewedAt: t0 + 600_000, verdict: 'blocking' },
+      { reviewedAt: t0 + 3_600_000, verdict: 'blocking' },
+    ],
+  });
+  assert.equal(mUnresolved.ttfrMinutes, 10);
+  assert.equal(mUnresolved.fixHours, null);
+  assert.equal(mUnresolved.cycleHours, null);
+
+  // Clock skew guard: never returns negative values
+  const mSkew = computePrCycleMetrics({
+    prState: 'merged',
+    prCreatedAt: t0 + 5 * H,
+    firstReviewedAt: t0 + 2 * H,
+    lastReviewedAt: t0 + 4 * H,
+    mergedAt: t0 + 3 * H,
+    roundDetails: [],
+  });
+  assert.equal(mSkew.ttfrMinutes, null);
+  assert.equal(mSkew.waitToMergeHours, null);
+  assert.equal(mSkew.cycleHours, null);
+});
+
+test('Batch 3 analytics: cycle time breakdown, PR size vs rework, tuning hint, lifecycle created_at, and CSV', () => {
+  const sql = makeMockSqlStorage();
+  initAnalyticsSchema(sql);
+  const now = Date.UTC(2026, 11, 7, 16, 0, 0);
+  const H = 3_600_000;
+  const MIN = 60_000;
+
+  const makeDiff = (addedLines: number, file = 'src/mod.ts'): string => {
+    const body = Array.from({ length: addedLines }, (_, i) => `+const v${i} = ${i};`).join('\n');
+    return `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1,0 +1,${addedLines} @@\n${body}\n`;
+  };
+
+  // 3 small clean PRs (XS/S) with fast TTFR & short cycle
+  for (let i = 1; i <= 3; i++) {
+    const created = now - (20 - i) * H;
+    const rev1 = created + 6 * MIN;
+    const merged = created + 1 * H;
+    const metrics = buildReviewRoundMetrics({
+      pr: { title: `Small PR #${i}`, user: { login: 'alice' }, created_at: new Date(created).toISOString() },
+      head: `small${i}aaa`,
+      diff: makeDiff(i === 1 ? 20 : 80, `src/s${i}.ts`),
+      produced: { complexity: 1, review_minutes: 4 },
+      verdict: 'clean',
+      comments: [],
+      durationMs: 9_000,
+      model: 'claude-opus-5-5',
+      reviewedAt: rev1,
+    });
+    recordReviewRound(sql, { repo: 'acme/app', pr: i, prState: 'open', metrics, source: 'live' });
+    // Lifecycle webhook without created_at must preserve existing pr_created_at
+    recordPrLifecycle(sql, { repo: 'acme/app', pr: i, state: 'merged', mergedAt: merged });
+  }
+
+  // 3 large PRs (L/XL) that all hit blocking on round 1 and get fixed on round 2
+  for (let i = 4; i <= 6; i++) {
+    const created = now - (15 - i) * H;
+    const rev1 = created + 30 * MIN;
+    const rev2 = rev1 + 2 * H; // 2h to fix
+    const merged = rev2 + 1 * H; // 1h wait to merge -> 3.5h total cycle
+    const diff = makeDiff(i === 4 ? 600 : 1200, `src/big${i}.ts`);
+    const r1 = buildReviewRoundMetrics({
+      pr: { title: `Big PR #${i}`, user: { login: 'bob' }, created_at: new Date(created).toISOString() },
+      head: `big${i}r1`,
+      diff,
+      produced: { complexity: 4, review_minutes: 25 },
+      verdict: 'blocking',
+      comments: [{ path: `src/big${i}.ts`, severity: 'blocking', category: 'bug', body: '**[P1] Race condition**' }],
+      durationMs: 22_000,
+      model: 'claude-opus-5-5',
+      reviewedAt: rev1,
+    });
+    const r2 = buildReviewRoundMetrics({
+      pr: { title: `Big PR #${i}`, user: { login: 'bob' } }, // omit created_at on round 2 to test preservation
+      head: `big${i}r2`,
+      diff,
+      produced: { complexity: 4, review_minutes: 15 },
+      verdict: 'clean',
+      comments: [],
+      previous: [{ ref: 1, path: 'src/big.ts', line: 10, title: 'Null check', status: 'fixed', note: 'Fixed' }],
+      durationMs: 14_000,
+      model: 'claude-opus-5-5',
+      reviewedAt: rev2,
+    });
+    recordReviewRound(sql, { repo: 'acme/app', pr: i, prState: 'open', metrics: r1, source: 'live' });
+    recordReviewRound(sql, { repo: 'acme/app', pr: i, prState: 'merged', mergedAt: merged, metrics: r2, source: 'live' });
+  }
+
+  // Check eventPrLifecycle captures created_at
+  const lifeEv = eventPrLifecycle('pull_request', {
+    action: 'closed',
+    repository: { full_name: 'acme/app', private: false },
+    pull_request: {
+      number: 99,
+      title: 'With created_at',
+      created_at: '2026-12-07T10:00:00Z',
+      merged: true,
+      merged_at: '2026-12-07T12:00:00Z',
+      user: { login: 'alice' },
+      head: { sha: 'a'.repeat(40) },
+    },
+  });
+  assert.equal(lifeEv?.prCreatedAt, Date.parse('2026-12-07T10:00:00Z'));
+
+  const report = queryAnalytics(sql, { days: 30 }, now);
+  assert.equal(report.summary.totalPrs, 6);
+  // TTFR samples: [6m, 6m, 6m, 30m, 30m, 30m] -> median 18m
+  assert.equal(report.summary.medianTtfrMinutes, 18);
+  // Time to fix samples: [2h, 2h, 2h] -> median 2h
+  assert.equal(report.summary.medianFixHours, 2);
+  assert.equal(report.cycleTime.timeToFix.count, 3);
+  assert.equal(report.cycleTime.timeToFix.p50Hours, 2);
+  // Total cycle samples: [1h, 1h, 1h, 3.5h, 3.5h, 3.5h] -> median 2.25h
+  assert.equal(report.summary.medianCycleHours, 2.25);
+  assert.equal(report.cycleTime.totalCycle.count, 6);
+  assert.equal(report.cycleTime.totalCycle.p50Hours, 2.25);
+  assert.equal(report.cycleTime.waitToMerge.count, 6);
+
+  // Size bucket distribution: XS=1, S=2, M=0, L=1, XL=2
+  assert.deepEqual(
+    report.byPrSize.map(r => [r.bucket, r.prs, r.blockingPrRate]),
+    [
+      ['XS', 1, 0],
+      ['S', 2, 0],
+      ['M', 0, 0],
+      ['L', 1, 1],
+      ['XL', 2, 1],
+    ],
+  );
+  const xlRow = report.byPrSize.find(r => r.bucket === 'XL')!;
+  assert.equal(xlRow.avgRounds, 2);
+  assert.equal(xlRow.avgFixHours, 2);
+  assert.equal(xlRow.avgCycleHours, 3.5);
+
+  // Large-PR tuning hint should fire (L+XL blocking rate 100% vs XS+S 0%)
+  assert.ok(report.tuningHints.some(h => /Large PRs \(>500 lines\)/.test(h.title)));
+
+  // CSV includes new Batch 3 columns
+  const csv = serializeAnalyticsCsv(report.prs);
+  const header = csv.split('\r\n')[0]!;
+  assert.ok(header.includes(',pr_created_at,size_bucket,ttfr_min,fix_hours,cycle_hours,'));
+  assert.ok(csv.includes(',XL,30,2,3.5,'));
+
+  // Neither open PRs nor legacy merged PRs missing pr_created_at may skew alignedStages
+  assert.equal(report.cycleTime.alignedStages.count, 6);
+  const alignedBefore = { ...report.cycleTime.alignedStages };
+  const openCreated = now - 50 * H;
+  recordReviewRound(sql, {
+    repo: 'acme/app',
+    pr: 30,
+    prState: 'open',
+    metrics: buildReviewRoundMetrics({
+      pr: { title: 'Long-lived open draft', user: { login: 'carol' }, created_at: new Date(openCreated).toISOString() },
+      head: 'open30aa',
+      diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -1,1 +1,2 @@\n a\n+b\n',
+      produced: { complexity: 1, review_minutes: 3 },
+      verdict: 'clean',
+      comments: [],
+      durationMs: 5_000,
+      model: 'claude-opus-5-5',
+      reviewedAt: openCreated + 48 * H,
+    }),
+  });
+  // Legacy merged PR without pr_created_at and with a huge 24h wait-to-merge
+  recordReviewRound(sql, {
+    repo: 'acme/app',
+    pr: 31,
+    prState: 'merged',
+    mergedAt: now - 1 * H,
+    metrics: buildReviewRoundMetrics({
+      pr: { title: 'Legacy merged without created_at', user: { login: 'dave' } },
+      head: 'leg31aa',
+      diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -1,1 +1,2 @@\n a\n+b\n',
+      produced: { complexity: 1, review_minutes: 3 },
+      verdict: 'clean',
+      comments: [],
+      durationMs: 5_000,
+      model: 'claude-opus-5-5',
+      reviewedAt: now - 25 * H,
+    }),
+  });
+  const afterExtra = queryAnalytics(sql, { days: 30 }, now);
+  assert.equal(afterExtra.cycleTime.ttfr.count, 7);
+  assert.ok((afterExtra.cycleTime.ttfr.avgHours ?? 0) > 6);
+  assert.equal(afterExtra.cycleTime.waitToMerge.count, 7);
+  assert.deepEqual(afterExtra.cycleTime.alignedStages, alignedBefore);
+});
+
 
