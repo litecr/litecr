@@ -480,8 +480,19 @@ const ADMIN_CSS = `
   .seg-btn:hover { color: var(--fg); background: var(--surface2); }
   .seg-btn.active { background: var(--accent); color: #ffffff; }
   .an-select { width: auto !important; min-width: 140px; max-width: 220px; padding: 6px 10px !important; font-size: 12.5px !important; }
-  #an-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  @media (max-width: 640px) { #an-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  #an-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (max-width: 860px) { #an-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .an-stage-bar { display: flex; height: 12px; border-radius: 999px; overflow: hidden; background: var(--surface2); margin: 8px 0 6px; }
+  .an-stage-seg { height: 100%; min-width: 3px; }
+  .an-stage-rev { background: var(--accent); }
+  .an-stage-ver { background: var(--cyan); }
+  .an-stage-dia { background: var(--ok); }
+  .an-err-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+  .an-err-item { padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface2); font-size: 12px; }
+  .an-err-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .an-err-detail { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; margin-top: 3px; word-break: break-word; }
+  .an-hotspot-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+  .an-agent-tag { display: inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; background: var(--surface2); border: 1px solid var(--border); color: var(--cyan); }
   .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
   .an-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
   .an-grid-2 .card { margin-bottom: 0; }
@@ -957,6 +968,9 @@ function renderDashboardPage(payload: {
           <select id="an-filter-author" class="an-select" aria-label="Filter by author">
             <option value="">All authors</option>
           </select>
+          <select id="an-filter-agent" class="an-select" aria-label="Filter by coding agent">
+            <option value="">All agents</option>
+          </select>
         </div>
         <div class="actions">
           <button class="btn btn-sec btn-sm" type="button" id="btn-an-backfill">Sync 30d history</button>
@@ -972,6 +986,8 @@ function renderDashboardPage(payload: {
         <div class="kpi"><div class="kpi-label">Findings &amp; Fix Rate</div><div class="kpi-val" id="an-kpi-findings">—</div><div class="kpi-sub" id="an-kpi-findings-sub"></div></div>
         <div class="kpi"><div class="kpi-label">Avg Complexity</div><div class="kpi-val" id="an-kpi-complexity">—</div><div class="kpi-sub" id="an-kpi-complexity-sub"></div></div>
         <div class="kpi"><div class="kpi-label">Avg Quality Score</div><div class="kpi-val" id="an-kpi-quality">—</div><div class="kpi-sub" id="an-kpi-quality-sub"></div></div>
+        <div class="kpi"><div class="kpi-label">Tokens &amp; Est. Cost</div><div class="kpi-val" id="an-kpi-cost">—</div><div class="kpi-sub" id="an-kpi-cost-sub"></div></div>
+        <div class="kpi"><div class="kpi-label">Runner Health</div><div class="kpi-val" id="an-kpi-health">—</div><div class="kpi-sub" id="an-kpi-health-sub"></div></div>
       </section>
 
       <div class="an-grid-2">
@@ -1024,19 +1040,55 @@ function renderDashboardPage(payload: {
           <div class="card-head">
             <div>
               <h2>Breakdown</h2>
-              <p class="sub">Compare volume, review rounds, and quality score.</p>
+              <p class="sub">Compare volume, review rounds, quality score, and model cost.</p>
             </div>
             <div class="seg-group" id="an-group-toggle" role="group" aria-label="Group breakdown by">
               <button class="seg-btn active" type="button" data-group="repo">Repos</button>
               <button class="seg-btn" type="button" data-group="author">Authors</button>
+              <button class="seg-btn" type="button" data-group="agent">Agents</button>
+              <button class="seg-btn" type="button" data-group="model">Models</button>
             </div>
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th id="an-group-col">Repository</th><th>PRs</th><th>Avg Rounds</th><th>Clean %</th><th>Avg Cpx</th><th>Score</th></tr></thead>
+              <thead id="an-group-head"><tr><th id="an-group-col">Repository</th><th>PRs</th><th>Avg Rounds</th><th>Clean %</th><th>Avg Cpx</th><th>Score</th></tr></thead>
               <tbody id="an-group-body"></tbody>
             </table>
           </div>
+        </section>
+      </div>
+
+      <div class="an-grid-2">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Codebase Hotspots</h2>
+              <p class="sub">Files with the most frequent review findings across pull requests.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>File</th><th>PRs</th><th>Findings</th><th>Blocking</th></tr></thead>
+              <tbody id="an-hotspots-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Stage Latency &amp; Provider Health</h2>
+              <p class="sub">Average time spent per stage and runner/provider reliability.</p>
+            </div>
+          </div>
+          <div id="an-stages-wrap"></div>
+          <div class="table-wrap" style="margin-top:12px">
+            <table>
+              <thead><tr><th>Provider</th><th>Tasks</th><th>Success</th><th>Retries</th><th>429s</th></tr></thead>
+              <tbody id="an-health-body"></tbody>
+            </table>
+          </div>
+          <div class="an-err-list" id="an-errors-list"></div>
         </section>
       </div>
 
@@ -2065,6 +2117,7 @@ function renderDashboardPage(payload: {
         days: 30,
         repo: '',
         author: '',
+        agent: '',
         groupBy: 'repo',
         sortBy: 'recent',
         loaded: false,
@@ -2109,11 +2162,29 @@ function renderDashboardPage(payload: {
         return (n / 60000).toFixed(1) + 'm';
       }
 
+      function fmtTokens(n) {
+        var v = Number(n) || 0;
+        if (!v) return '0';
+        if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
+        if (v >= 1000) return (v / 1000).toFixed(1) + 'k';
+        return String(v);
+      }
+
+      function fmtUsd(v) {
+        if (v === null || v === undefined || isNaN(v)) return '—';
+        var n = Number(v);
+        if (n === 0) return '$0.00';
+        if (n < 0.01) return '$' + n.toFixed(4);
+        if (n < 1) return '$' + n.toFixed(3);
+        return '$' + n.toFixed(2);
+      }
+
       function analyticsQueryString() {
         var params = new URLSearchParams();
         params.set('days', String(analyticsState.days));
         if (analyticsState.repo) params.set('repo', analyticsState.repo);
         if (analyticsState.author) params.set('author', analyticsState.author);
+        if (analyticsState.agent) params.set('agent', analyticsState.agent);
         return params.toString();
       }
 
@@ -2296,12 +2367,68 @@ function renderDashboardPage(payload: {
       }
 
       function renderAnalyticsGroups(data) {
+        var thead = document.getElementById('an-group-head');
         var tbody = document.getElementById('an-group-body');
-        var col = document.getElementById('an-group-col');
-        if (!tbody || !col) return;
+        if (!tbody || !thead) return;
+        clearChildren(thead);
         clearChildren(tbody);
-        var rows = analyticsState.groupBy === 'author' ? (data.byAuthor || []) : (data.byRepo || []);
-        col.textContent = analyticsState.groupBy === 'author' ? 'Author' : 'Repository';
+        var mode = analyticsState.groupBy;
+
+        var htr = document.createElement('tr');
+        var headers = mode === 'model'
+          ? ['Model', 'Rounds (PRs)', 'Blocking %', 'Avg Lat', 'Tokens / Cost', 'Drop / FP']
+          : [mode === 'author' ? 'Author' : (mode === 'agent' ? 'Coding Agent' : 'Repository'), 'PRs', 'Avg Rounds', 'Clean %', 'Avg Cpx', 'Score'];
+        headers.forEach(function (h) {
+          var th = document.createElement('th');
+          th.textContent = h;
+          htr.appendChild(th);
+        });
+        thead.appendChild(htr);
+
+        if (mode === 'model') {
+          var mRows = data.byModel || [];
+          if (!mRows.length) {
+            var mtr0 = document.createElement('tr');
+            var mtd0 = document.createElement('td');
+            mtd0.colSpan = 6;
+            mtd0.className = 'empty';
+            mtd0.textContent = 'Model breakdown appears as live AI reviews run.';
+            mtr0.appendChild(mtd0);
+            tbody.appendChild(mtr0);
+            return;
+          }
+          mRows.slice(0, 12).forEach(function (m) {
+            var tr = document.createElement('tr');
+            var c1 = document.createElement('td');
+            c1.className = 'mono';
+            c1.textContent = m.model || '(unknown)';
+            var c2 = document.createElement('td');
+            c2.className = 'an-nowrap';
+            c2.textContent = m.rounds + ' (' + m.prs + ' PRs)';
+            var c3 = document.createElement('td');
+            c3.textContent = fmtPct(m.blockingRate);
+            var c4 = document.createElement('td');
+            c4.textContent = fmtDuration(m.avgDurationMs);
+            var c5 = document.createElement('td');
+            var totTok = (m.totalInputTokens || 0) + (m.totalOutputTokens || 0);
+            c5.textContent = totTok > 0
+              ? (fmtTokens(totTok) + (m.totalEstCostUsd !== null ? (' · ' + fmtUsd(m.totalEstCostUsd)) : ''))
+              : '—';
+            var c6 = document.createElement('td');
+            var dParts = [];
+            if (m.verifyDropRate !== null && m.verifyDropRate !== undefined) dParts.push('Drop ' + fmtPct(m.verifyDropRate));
+            if (m.falsePositiveRate !== null && m.falsePositiveRate !== undefined) dParts.push('FP ' + fmtPct(m.falsePositiveRate));
+            c6.textContent = dParts.length ? dParts.join(' · ') : '—';
+            tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3);
+            tr.appendChild(c4); tr.appendChild(c5); tr.appendChild(c6);
+            tbody.appendChild(tr);
+          });
+          return;
+        }
+
+        var rows = mode === 'author'
+          ? (data.byAuthor || [])
+          : (mode === 'agent' ? (data.byAgent || []) : (data.byRepo || []));
         if (!rows.length) {
           var tr0 = document.createElement('tr');
           var td0 = document.createElement('td');
@@ -2315,8 +2442,8 @@ function renderDashboardPage(payload: {
         rows.slice(0, 12).forEach(function (r) {
           var tr = document.createElement('tr');
           var c1 = document.createElement('td');
-          c1.className = 'mono';
-          c1.textContent = analyticsState.groupBy === 'author' && r.name !== '(unknown)' ? ('@' + r.name) : r.name;
+          c1.className = mode === 'agent' ? '' : 'mono';
+          c1.textContent = mode === 'author' && r.name !== '(unknown)' ? ('@' + r.name) : r.name;
           var c2 = document.createElement('td');
           c2.className = 'an-nowrap';
           c2.textContent = r.prs + (r.merged ? (' (' + r.merged + 'm)') : '');
@@ -2332,6 +2459,191 @@ function renderDashboardPage(payload: {
           tr.appendChild(c4); tr.appendChild(c5); tr.appendChild(c6);
           tbody.appendChild(tr);
         });
+      }
+
+      function renderAnalyticsHotspots(data) {
+        var tbody = document.getElementById('an-hotspots-body');
+        if (!tbody) return;
+        clearChildren(tbody);
+        var list = data.hotspots || [];
+        if (!list.length) {
+          var tr0 = document.createElement('tr');
+          var td0 = document.createElement('td');
+          td0.colSpan = 4;
+          td0.className = 'empty';
+          td0.textContent = 'File hotspots appear from live reviews and synced inline comments.';
+          tr0.appendChild(td0);
+          tbody.appendChild(tr0);
+          return;
+        }
+        list.slice(0, 10).forEach(function (h) {
+          var tr = document.createElement('tr');
+          var c1 = document.createElement('td');
+          var pathEl = document.createElement('div');
+          pathEl.className = 'an-hotspot-path';
+          pathEl.textContent = h.path;
+          pathEl.title = h.repo + '/' + h.path;
+          var repoEl = document.createElement('div');
+          repoEl.className = 'kpi-sub';
+          repoEl.textContent = h.repo;
+          c1.appendChild(pathEl);
+          c1.appendChild(repoEl);
+
+          var c2 = document.createElement('td');
+          c2.textContent = String(h.prs);
+
+          var c3 = document.createElement('td');
+          c3.textContent = String(h.findings);
+          if (h.p1 || h.p2 || h.p3) {
+            var sevEl = document.createElement('div');
+            sevEl.className = 'kpi-sub';
+            sevEl.textContent = 'P1:' + h.p1 + ' P2:' + h.p2 + ' P3:' + h.p3;
+            c3.appendChild(sevEl);
+          }
+
+          var c4 = document.createElement('td');
+          if (h.blocking > 0) {
+            var bp = document.createElement('span');
+            bp.className = 'pill pill-err';
+            bp.textContent = String(h.blocking);
+            c4.appendChild(bp);
+          } else {
+            c4.textContent = '0';
+          }
+
+          tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3); tr.appendChild(c4);
+          tbody.appendChild(tr);
+        });
+      }
+
+      function renderAnalyticsOpsAndStages(data) {
+        var stagesWrap = document.getElementById('an-stages-wrap');
+        if (stagesWrap) {
+          clearChildren(stagesWrap);
+          var s = data.summary || {};
+          var rMs = Number(s.avgReviewMs) || 0;
+          var vMs = Number(s.avgVerifyMs) || 0;
+          var dMs = Number(s.avgDiagramMs) || 0;
+          var stageTot = rMs + vMs + dMs;
+          if (stageTot > 0) {
+            var bar = document.createElement('div');
+            bar.className = 'an-stage-bar';
+            if (rMs > 0) {
+              var s1 = document.createElement('div');
+              s1.className = 'an-stage-seg an-stage-rev';
+              s1.style.width = ((rMs / stageTot) * 100).toFixed(1) + '%';
+              s1.title = 'Review: ' + fmtDuration(rMs);
+              bar.appendChild(s1);
+            }
+            if (vMs > 0) {
+              var s2 = document.createElement('div');
+              s2.className = 'an-stage-seg an-stage-ver';
+              s2.style.width = ((vMs / stageTot) * 100).toFixed(1) + '%';
+              s2.title = 'Verify: ' + fmtDuration(vMs);
+              bar.appendChild(s2);
+            }
+            if (dMs > 0) {
+              var s3 = document.createElement('div');
+              s3.className = 'an-stage-seg an-stage-dia';
+              s3.style.width = ((dMs / stageTot) * 100).toFixed(1) + '%';
+              s3.title = 'Diagram: ' + fmtDuration(dMs);
+              bar.appendChild(s3);
+            }
+            stagesWrap.appendChild(bar);
+            var leg = document.createElement('div');
+            leg.className = 'an-legend';
+            [
+              { label: 'Review ' + fmtDuration(rMs), color: 'var(--accent)' },
+              { label: 'Verify ' + fmtDuration(vMs), color: 'var(--cyan)' },
+              { label: 'Diagram ' + fmtDuration(dMs), color: 'var(--ok)' }
+            ].forEach(function (it) {
+              var sp = document.createElement('span');
+              sp.className = 'an-legend-item';
+              var dt = document.createElement('span');
+              dt.className = 'an-dot';
+              dt.style.background = it.color;
+              sp.appendChild(dt);
+              sp.appendChild(document.createTextNode(it.label));
+              leg.appendChild(sp);
+            });
+            stagesWrap.appendChild(leg);
+          } else {
+            var noSt = document.createElement('div');
+            noSt.className = 'kpi-sub';
+            noSt.textContent = 'Stage latency breakdown (Review / Verify / Diagram) will populate on new live reviews.';
+            stagesWrap.appendChild(noSt);
+          }
+        }
+
+        var hBody = document.getElementById('an-health-body');
+        var errWrap = document.getElementById('an-errors-list');
+        var ops = data.opsHealth || { available: false, byProvider: [], recentErrors: [] };
+        if (hBody) {
+          clearChildren(hBody);
+          var provs = ops.byProvider || [];
+          if (!ops.available || !provs.length) {
+            var tr0 = document.createElement('tr');
+            var td0 = document.createElement('td');
+            td0.colSpan = 5;
+            td0.className = 'empty';
+            td0.textContent = 'No runner/provider task history in this window.';
+            tr0.appendChild(td0);
+            hBody.appendChild(tr0);
+          } else {
+            provs.forEach(function (p) {
+              var tr = document.createElement('tr');
+              var c1 = document.createElement('td');
+              c1.className = 'mono';
+              c1.textContent = p.provider;
+              var c2 = document.createElement('td');
+              c2.textContent = p.total + ' (' + p.done + ' ok' + (p.failed ? (', ' + p.failed + ' err') : '') + ')';
+              var c3 = document.createElement('td');
+              c3.textContent = p.successRate !== null ? fmtPct(p.successRate) : '—';
+              var c4 = document.createElement('td');
+              c4.textContent = String(p.retried);
+              var c5 = document.createElement('td');
+              if (p.rateLimitErrors > 0) {
+                var rp = document.createElement('span');
+                rp.className = 'pill pill-warn';
+                rp.textContent = String(p.rateLimitErrors);
+                c5.appendChild(rp);
+              } else {
+                c5.textContent = '0';
+              }
+              tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3); tr.appendChild(c4); tr.appendChild(c5);
+              hBody.appendChild(tr);
+            });
+          }
+        }
+
+        if (errWrap) {
+          clearChildren(errWrap);
+          var errs = ops.recentErrors || [];
+          errs.slice(0, 5).forEach(function (er) {
+            var item = document.createElement('div');
+            item.className = 'an-err-item';
+            var head = document.createElement('div');
+            head.className = 'an-err-head';
+            var left = document.createElement('span');
+            left.className = 'mono';
+            left.textContent = er.repo + '#' + er.pr + ' · ' + er.provider + ' (' + er.attempts + 'x)';
+            head.appendChild(left);
+            if (er.rateLimited) {
+              var tag = document.createElement('span');
+              tag.className = 'pill pill-warn';
+              tag.textContent = '429 Rate Limit';
+              head.appendChild(tag);
+            }
+            item.appendChild(head);
+            if (er.detail) {
+              var det = document.createElement('div');
+              det.className = 'an-err-detail';
+              det.textContent = er.detail;
+              item.appendChild(det);
+            }
+            errWrap.appendChild(item);
+          });
+        }
       }
 
       function renderAnalyticsPrs(data) {
@@ -2406,10 +2718,18 @@ function renderDashboardPage(payload: {
           tdPr.appendChild(titleEl);
           tdPr.appendChild(metaEl);
 
-          // Column 2: Author
+          // Column 2: Author (+ Coding Agent tag)
           var tdAuth = document.createElement('td');
-          tdAuth.className = 'mono';
-          tdAuth.textContent = p.author ? ('@' + p.author) : '—';
+          var authLine = document.createElement('div');
+          authLine.className = 'mono';
+          authLine.textContent = p.author ? ('@' + p.author) : '—';
+          tdAuth.appendChild(authLine);
+          if (p.aiAgent && p.aiAgent !== 'Human') {
+            var agTag = document.createElement('span');
+            agTag.className = 'an-agent-tag';
+            agTag.textContent = p.aiAgent;
+            tdAuth.appendChild(agTag);
+          }
 
           // Column 3: Size & Complexity
           var tdSize = document.createElement('td');
@@ -2497,7 +2817,7 @@ function renderDashboardPage(payload: {
               rt.className = 'an-round-tbl';
               var rhead = document.createElement('thead');
               var htr = document.createElement('tr');
-              ['#', 'Commit', 'Verdict', 'Complexity', 'Findings', 'Prev', 'Duration', 'Model', 'Reviewed'].forEach(function (h) {
+              ['#', 'Commit', 'Verdict', 'Complexity', 'Findings', 'Prev', 'Duration', 'Tokens / Cost', 'Model', 'Reviewed'].forEach(function (h) {
                 var th = document.createElement('th');
                 th.textContent = h;
                 htr.appendChild(th);
@@ -2529,7 +2849,31 @@ function renderDashboardPage(payload: {
                 if (rd.prevStillPresent) prevParts.push('⚠️' + rd.prevStillPresent);
                 if (rd.prevWithdrawn) prevParts.push('🚫' + rd.prevWithdrawn);
                 td6.textContent = prevParts.length ? prevParts.join(' ') : '—';
-                var td7 = document.createElement('td'); td7.textContent = fmtDuration(rd.durationMs);
+                var td7 = document.createElement('td');
+                td7.textContent = fmtDuration(rd.durationMs);
+                var stageBits = [];
+                if (rd.reviewMs) stageBits.push('R:' + fmtDuration(rd.reviewMs));
+                if (rd.verifyMs) stageBits.push('V:' + fmtDuration(rd.verifyMs));
+                if (rd.diagramMs) stageBits.push('D:' + fmtDuration(rd.diagramMs));
+                if (stageBits.length) {
+                  var stSub = document.createElement('div');
+                  stSub.className = 'kpi-sub';
+                  stSub.textContent = stageBits.join(' ');
+                  td7.appendChild(stSub);
+                }
+                var tdTok = document.createElement('td');
+                var rdTotTok = (rd.inputTokens || 0) + (rd.outputTokens || 0);
+                if (rdTotTok > 0) {
+                  tdTok.textContent = fmtTokens(rd.inputTokens) + ' / ' + fmtTokens(rd.outputTokens);
+                  if (rd.estCostUsd !== null && rd.estCostUsd !== undefined) {
+                    var cSub = document.createElement('div');
+                    cSub.className = 'kpi-sub';
+                    cSub.textContent = fmtUsd(rd.estCostUsd);
+                    tdTok.appendChild(cSub);
+                  }
+                } else {
+                  tdTok.textContent = '—';
+                }
                 var td8 = document.createElement('td'); td8.className = 'mono'; td8.textContent = rd.model || '—';
                 var td9 = document.createElement('td'); td9.className = 'mono';
                 var rdDate = rd.reviewedAt ? new Date(rd.reviewedAt) : null;
@@ -2538,7 +2882,7 @@ function renderDashboardPage(payload: {
                   : '—';
                 rtr.appendChild(td1); rtr.appendChild(td2); rtr.appendChild(td3);
                 rtr.appendChild(td4); rtr.appendChild(td5); rtr.appendChild(td6);
-                rtr.appendChild(td7); rtr.appendChild(td8); rtr.appendChild(td9);
+                rtr.appendChild(td7); rtr.appendChild(tdTok); rtr.appendChild(td8); rtr.appendChild(td9);
                 rbody.appendChild(rtr);
               });
               rt.appendChild(rbody);
@@ -2577,8 +2921,44 @@ function renderDashboardPage(payload: {
           : (s.avgDurationMs ? ('Bot avg ' + fmtDuration(s.avgDurationMs)) : 'Transparent formula');
         document.getElementById('an-kpi-quality-sub').textContent = qualSub;
 
+        var totTok = (s.totalInputTokens || 0) + (s.totalOutputTokens || 0);
+        if (s.totalEstCostUsd !== null && s.totalEstCostUsd !== undefined) {
+          document.getElementById('an-kpi-cost').textContent = fmtUsd(s.totalEstCostUsd);
+          var costBits = [fmtTokens(s.totalInputTokens) + ' in / ' + fmtTokens(s.totalOutputTokens) + ' out'];
+          if (s.cacheHitRate !== null && s.cacheHitRate !== undefined && s.totalCacheReadTokens > 0) {
+            costBits.push('Cache ' + fmtPct(s.cacheHitRate));
+          }
+          if (s.avgCostPerRoundUsd !== null && s.avgCostPerRoundUsd !== undefined) {
+            costBits.push(fmtUsd(s.avgCostPerRoundUsd) + '/rnd');
+          }
+          document.getElementById('an-kpi-cost-sub').textContent = costBits.join(' · ');
+        } else if (totTok > 0) {
+          document.getElementById('an-kpi-cost').textContent = fmtTokens(totTok) + ' tok';
+          document.getElementById('an-kpi-cost-sub').textContent = fmtTokens(s.totalInputTokens) + ' in / ' + fmtTokens(s.totalOutputTokens) + ' out';
+        } else {
+          document.getElementById('an-kpi-cost').textContent = '—';
+          document.getElementById('an-kpi-cost-sub').textContent = 'Captured on live reviews';
+        }
+
+        var ops = data.opsHealth || {};
+        if (ops.available && ops.totalTasks > 0) {
+          document.getElementById('an-kpi-health').textContent = ops.successRate !== null && ops.successRate !== undefined
+            ? fmtPct(ops.successRate)
+            : (ops.totalTasks + ' tasks');
+          var hBits = [ops.done + ' ok · ' + ops.failed + ' err'];
+          if (ops.retryRate !== null && ops.retryRate !== undefined && ops.retriedTasks > 0) {
+            hBits.push('Retry ' + fmtPct(ops.retryRate));
+          }
+          if (ops.rateLimitErrors > 0) hBits.push(ops.rateLimitErrors + '× 429');
+          document.getElementById('an-kpi-health-sub').textContent = hBits.join(' · ');
+        } else {
+          document.getElementById('an-kpi-health').textContent = s.avgDurationMs ? fmtDuration(s.avgDurationMs) : '—';
+          document.getElementById('an-kpi-health-sub').textContent = s.avgDurationMs ? 'Avg bot latency' : 'No task history yet';
+        }
+
         populateSelect('an-filter-repo', 'All repositories', data.filters && data.filters.repos, analyticsState.repo);
         populateSelect('an-filter-author', 'All authors', data.filters && data.filters.authors, analyticsState.author);
+        populateSelect('an-filter-agent', 'All agents', data.filters && data.filters.agents, analyticsState.agent);
 
         renderTrendSvg(data.trend || []);
 
@@ -2605,6 +2985,8 @@ function renderDashboardPage(payload: {
         renderBarList('an-category-bars', catItems, 'Categories appear as live AI reviews run.');
 
         renderAnalyticsGroups(data);
+        renderAnalyticsHotspots(data);
+        renderAnalyticsOpsAndStages(data);
         renderAnalyticsPrs(data);
       }
 
@@ -2648,6 +3030,12 @@ function renderDashboardPage(payload: {
 
       document.getElementById('an-filter-author').addEventListener('change', function (ev) {
         analyticsState.author = ev.target.value || '';
+        updateAnalyticsCsvLink();
+        loadAnalytics(false);
+      });
+
+      document.getElementById('an-filter-agent').addEventListener('change', function (ev) {
+        analyticsState.agent = ev.target.value || '';
         updateAnalyticsCsvLink();
         loadAnalytics(false);
       });
@@ -3172,8 +3560,10 @@ export async function handleAdmin(
     }
     const repoParam = (url.searchParams.get('repo') || '').trim();
     const authorParam = (url.searchParams.get('author') || '').trim();
+    const agentParam = (url.searchParams.get('agent') || '').trim();
     if (repoParam) hubParams.set('repo', repoParam);
     if (authorParam) hubParams.set('author', authorParam);
+    if (agentParam) hubParams.set('agent', agentParam);
     if (path === '/admin/api/analytics.csv') hubParams.set('limit', '0');
 
     const qs = hubParams.toString();

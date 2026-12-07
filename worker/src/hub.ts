@@ -48,7 +48,7 @@ import {
   type EncryptedAiSecretsMap,
   type EncryptedSecretEnvelope,
 } from './secrets.ts';
-import { reviewWithModel, type ModelEnv } from './llm.ts';
+import { reviewWithModel, reviewWithModelWithUsage, type ModelEnv } from './llm.ts';
 import { publishDiagram } from './assets.ts';
 import {
   backfillAnalyticsFromGitHub,
@@ -59,7 +59,7 @@ import {
   recordReviewRound,
 } from './analytics.ts';
 import type { PrLifecycleEvent } from './events.ts';
-import { normalizeVerdict, sanitizeReviewRoundMetrics } from '../../core/metrics.ts';
+import { detectCodingAgent, normalizeVerdict, sanitizeReviewRoundMetrics } from '../../core/metrics.ts';
 import { github } from '../../core/github.ts';
 import { runReviewTask, runControlTask } from '../../core/task.ts';
 import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.ts';
@@ -741,9 +741,10 @@ export class Hub extends DurableObject<WorkerEnv> {
       const days = daysParam !== null && daysParam !== '' ? Number(daysParam) : 30;
       const repo = url.searchParams.get('repo') || '';
       const author = url.searchParams.get('author') || '';
+      const agent = url.searchParams.get('agent') || '';
       const limitParam = url.searchParams.get('limit');
       const maxPrs = limitParam !== null && limitParam !== '' ? Number(limitParam) : undefined;
-      return Response.json(queryAnalytics(this.sql, { days, repo, author, maxPrs }));
+      return Response.json(queryAnalytics(this.sql, { days, repo, author, agent, maxPrs }));
     }
     if (p === '/admin/analytics/backfill' && req.method === 'POST') {
       let body: { days?: number } = {};
@@ -1331,7 +1332,9 @@ export class Hub extends DurableObject<WorkerEnv> {
                 sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null,
               });
               const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
-              const out = await reviewWithModel<ModelReviewOutput>({
+              const commitsPromise = gh<Array<{ commit?: { message?: string } }>>('GET', `/repos/${t.repo}/pulls/${t.pr}/commits?per_page=100`).catch(() => null);
+              const reviewStart = Date.now();
+              const { output: out, usage } = await reviewWithModelWithUsage<ModelReviewOutput>({
                 env: this.modelEnv(),
                 model: p.model,
                 prompt: buildDiffPrompt({
@@ -1347,7 +1350,13 @@ export class Hub extends DurableObject<WorkerEnv> {
                   excludedFiles: filtered.excludedFiles.length,
                 }),
               });
-              return { diff, ...out };
+              const reviewMs = Date.now() - reviewStart;
+              const commits = await commitsPromise;
+              const commitMessages = Array.isArray(commits)
+                ? commits.map(c => c?.commit?.message || '').filter(Boolean)
+                : [];
+              const aiAgent = detectCodingAgent(commitMessages, pr.user?.login);
+              return { diff, ...out, usage, stages: { reviewMs, verifyMs: 0, diagramMs: 0 }, aiAgent };
             },
           });
         }

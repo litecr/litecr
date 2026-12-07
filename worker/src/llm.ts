@@ -9,8 +9,10 @@ export {
   missingModelKeyMessage,
   languageModel,
   reviewWithModel,
+  reviewWithModelWithUsage,
   type ModelEnv,
   type ParsedModelSpec,
   type LanguageModelInstance,
   type ReviewWithModelParams,
+  type ReviewWithModelResult,
 } from '../../core/llm.ts';

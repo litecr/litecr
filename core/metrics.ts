@@ -45,6 +45,27 @@ export interface DiffStats {
   directoriesTouched: number;
 }
 
+export interface UsageStats {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  reasoningTokens: number;
+}
+
+export interface StageTimings {
+  reviewMs: number;
+  verifyMs: number;
+  diagramMs: number;
+}
+
+export interface FileFindingStats {
+  blocking: number;
+  notes: number;
+  p1: number;
+  p2: number;
+  p3: number;
+}
+
 export interface ReviewRoundMetrics {
   prTitle: string;
   prAuthor: string;
@@ -71,6 +92,16 @@ export interface ReviewRoundMetrics {
   model: string;
   reviewUrl?: string;
   reviewedAt?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  reasoningTokens?: number;
+  estCostUsd?: number | null;
+  reviewMs?: number;
+  verifyMs?: number;
+  diagramMs?: number;
+  findingFiles?: Record<string, FileFindingStats>;
+  aiAgent?: string;
 }
 
 export interface PrQualityEvaluation {
@@ -116,6 +147,16 @@ export interface AnalyticsRoundItem {
   durationMs: number;
   model: string;
   reviewUrl: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  reasoningTokens: number;
+  estCostUsd: number | null;
+  reviewMs: number;
+  verifyMs: number;
+  diagramMs: number;
+  findingFiles: Record<string, FileFindingStats>;
+  aiAgent: string;
 }
 
 export interface AnalyticsPrItem {
@@ -123,6 +164,7 @@ export interface AnalyticsPrItem {
   pr: number;
   title: string;
   author: string;
+  aiAgent: string;
   repoPrivate: boolean;
   prState: PrLifecycleState;
   firstReviewedAt: number;
@@ -148,10 +190,19 @@ export interface AnalyticsPrItem {
   withdrawnCount: number;
   verifyDropped: number;
   avgDurationMs: number;
+  avgReviewMs: number;
+  avgVerifyMs: number;
+  avgDiagramMs: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCacheReadTokens: number;
+  totalReasoningTokens: number;
+  estCostUsd: number | null;
   qualityGrade: QualityGrade;
   qualityScore: number;
   qualityReasons: string[];
   categories: Partial<Record<FindingCategory, number>>;
+  findingFiles?: Record<string, FileFindingStats>;
   reviewUrl: string;
   roundDetails: AnalyticsRoundItem[];
 }
@@ -174,6 +225,70 @@ export interface AnalyticsGroupRow {
   avgComplexity: number;
   blockingTotal: number;
   avgQualityScore: number;
+}
+
+export interface AnalyticsModelRow {
+  model: string;
+  rounds: number;
+  prs: number;
+  blockingRate: number;
+  avgFindingsPerRound: number;
+  avgDurationMs: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalEstCostUsd: number | null;
+  verifyDropRate: number | null;
+  falsePositiveRate: number | null;
+}
+
+export interface AnalyticsHotspotRow {
+  path: string;
+  repo: string;
+  prs: number;
+  findings: number;
+  blocking: number;
+  notes: number;
+  p1: number;
+  p2: number;
+  p3: number;
+}
+
+export interface AnalyticsProviderHealthRow {
+  provider: string;
+  total: number;
+  done: number;
+  failed: number;
+  inFlight: number;
+  retried: number;
+  rateLimitErrors: number;
+  successRate: number | null;
+}
+
+export interface AnalyticsRecentError {
+  id: number;
+  repo: string;
+  pr: number;
+  trigger: string;
+  provider: string;
+  attempts: number;
+  detail: string;
+  updatedAt: number;
+  rateLimited: boolean;
+}
+
+export interface AnalyticsOpsHealth {
+  available: boolean;
+  totalTasks: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  inFlight: number;
+  successRate: number | null;
+  retriedTasks: number;
+  retryRate: number | null;
+  rateLimitErrors: number;
+  byProvider: AnalyticsProviderHealthRow[];
+  recentErrors: AnalyticsRecentError[];
 }
 
 export interface AnalyticsSummary {
@@ -199,6 +314,16 @@ export interface AnalyticsSummary {
   avgEstReviewMinutes: number;
   totalEstReviewMinutes: number;
   avgDurationMs: number;
+  avgReviewMs: number;
+  avgVerifyMs: number;
+  avgDiagramMs: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCacheReadTokens: number;
+  totalReasoningTokens: number;
+  cacheHitRate: number | null;
+  totalEstCostUsd: number | null;
+  avgCostPerRoundUsd: number | null;
   avgMergeHours: number | null;
   avgQualityScore: number;
 }
@@ -207,6 +332,7 @@ export interface AnalyticsResponse {
   days: number;
   repo: string;
   author: string;
+  agent: string;
   generatedAt: number;
   summary: AnalyticsSummary;
   complexityDistribution: Record<ComplexityLevel, number>;
@@ -215,11 +341,16 @@ export interface AnalyticsResponse {
   trend: AnalyticsTrendPoint[];
   byRepo: AnalyticsGroupRow[];
   byAuthor: AnalyticsGroupRow[];
+  byAgent: AnalyticsGroupRow[];
+  byModel: AnalyticsModelRow[];
+  hotspots: AnalyticsHotspotRow[];
+  opsHealth: AnalyticsOpsHealth;
   prs: AnalyticsPrItem[];
   prsTruncated?: boolean;
   filters: {
     repos: string[];
     authors: string[];
+    agents: string[];
   };
 }
 
@@ -361,12 +492,214 @@ export function extractPriorityFromBody(body: string, severity: 'blocking' | 'no
   return severity === 'blocking' ? 1 : 3;
 }
 
+export function emptyUsageStats(): UsageStats {
+  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 };
+}
+
+function nonNegInt(v: unknown): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n);
+}
+
+/** Extracts normalized token counts from a Vercel AI SDK LanguageModelUsage object (v4/v7 compatible). */
+export function extractAiSdkUsage(raw: unknown): UsageStats {
+  if (!raw || typeof raw !== 'object') return emptyUsageStats();
+  const u = raw as Record<string, unknown>;
+  const inDet = (u.inputTokenDetails && typeof u.inputTokenDetails === 'object')
+    ? (u.inputTokenDetails as Record<string, unknown>)
+    : null;
+  const outDet = (u.outputTokenDetails && typeof u.outputTokenDetails === 'object')
+    ? (u.outputTokenDetails as Record<string, unknown>)
+    : null;
+  const inputTokens = nonNegInt(u.inputTokens ?? u.promptTokens);
+  const outputTokens = nonNegInt(u.outputTokens ?? u.completionTokens);
+  const cacheReadTokens = nonNegInt(inDet?.cacheReadTokens ?? u.cachedInputTokens ?? u.cacheReadTokens);
+  const reasoningTokens = nonNegInt(outDet?.reasoningTokens ?? u.reasoningTokens);
+  return { inputTokens, outputTokens, cacheReadTokens, reasoningTokens };
+}
+
+export function addUsageStats(a: Partial<UsageStats> | undefined, b: Partial<UsageStats> | undefined): UsageStats {
+  return {
+    inputTokens: nonNegInt(a?.inputTokens) + nonNegInt(b?.inputTokens),
+    outputTokens: nonNegInt(a?.outputTokens) + nonNegInt(b?.outputTokens),
+    cacheReadTokens: nonNegInt(a?.cacheReadTokens) + nonNegInt(b?.cacheReadTokens),
+    reasoningTokens: nonNegInt(a?.reasoningTokens) + nonNegInt(b?.reasoningTokens),
+  };
+}
+
+interface ModelPricing {
+  /** USD per 1M non-cached input tokens */
+  inputPerM: number;
+  /** USD per 1M output tokens (including reasoning tokens) */
+  outputPerM: number;
+  /** USD per 1M cache-read input tokens */
+  cacheReadPerM: number;
+}
+
+const MODEL_PRICING_RULES: ReadonlyArray<{ pattern: RegExp; pricing: ModelPricing }> = [
+  // Anthropic Claude (Opus 4.0/4.1 vs 4.5+ / 5.x)
+  { pattern: /claude-opus-4(?:[.-][01](?!\d))?(?!\.\d|-[2-9]\b|-1\d)/i, pricing: { inputPerM: 15, outputPerM: 75, cacheReadPerM: 1.5 } },
+  { pattern: /claude-opus/i, pricing: { inputPerM: 5, outputPerM: 25, cacheReadPerM: 0.5 } },
+  { pattern: /claude-sonnet/i, pricing: { inputPerM: 3, outputPerM: 15, cacheReadPerM: 0.3 } },
+  { pattern: /claude-haiku/i, pricing: { inputPerM: 1, outputPerM: 5, cacheReadPerM: 0.1 } },
+  // OpenAI
+  { pattern: /gpt-5(?:\.\d+)?-mini\b/i, pricing: { inputPerM: 0.25, outputPerM: 2, cacheReadPerM: 0.025 } },
+  { pattern: /gpt-5(?:\.\d+)?-nano\b/i, pricing: { inputPerM: 0.05, outputPerM: 0.4, cacheReadPerM: 0.005 } },
+  { pattern: /gpt-5/i, pricing: { inputPerM: 1.25, outputPerM: 10, cacheReadPerM: 0.125 } },
+  { pattern: /gpt-4o-mini/i, pricing: { inputPerM: 0.15, outputPerM: 0.6, cacheReadPerM: 0.075 } },
+  { pattern: /gpt-4o/i, pricing: { inputPerM: 2.5, outputPerM: 10, cacheReadPerM: 1.25 } },
+  { pattern: /gpt-4\.1-mini/i, pricing: { inputPerM: 0.4, outputPerM: 1.6, cacheReadPerM: 0.1 } },
+  { pattern: /gpt-4\.1-nano/i, pricing: { inputPerM: 0.1, outputPerM: 0.4, cacheReadPerM: 0.025 } },
+  { pattern: /gpt-4\.1/i, pricing: { inputPerM: 2, outputPerM: 8, cacheReadPerM: 0.5 } },
+  { pattern: /\bo3-mini\b|\bo4-mini\b/i, pricing: { inputPerM: 1.1, outputPerM: 4.4, cacheReadPerM: 0.275 } },
+  { pattern: /\bo3\b/i, pricing: { inputPerM: 2, outputPerM: 8, cacheReadPerM: 0.5 } },
+  // Google Gemini
+  { pattern: /gemini-[\d.]+-flash-lite/i, pricing: { inputPerM: 0.1, outputPerM: 0.4, cacheReadPerM: 0.025 } },
+  { pattern: /gemini-[\d.]+-flash/i, pricing: { inputPerM: 0.3, outputPerM: 2.5, cacheReadPerM: 0.075 } },
+  { pattern: /gemini-[\d.]+-pro/i, pricing: { inputPerM: 1.25, outputPerM: 10, cacheReadPerM: 0.3125 } },
+  { pattern: /gemini-/i, pricing: { inputPerM: 1.25, outputPerM: 10, cacheReadPerM: 0.3125 } },
+  // DeepSeek
+  { pattern: /deepseek/i, pricing: { inputPerM: 0.27, outputPerM: 1.1, cacheReadPerM: 0.07 } },
+];
+
+/**
+ * Estimates API list-price USD cost for a model + token usage.
+ * Returns null when the model is unknown or no tokens were recorded.
+ */
+export function estimateUsageCostUsd(model: string, usage: Partial<UsageStats> | undefined): number | null {
+  const input = nonNegInt(usage?.inputTokens);
+  const output = nonNegInt(usage?.outputTokens);
+  const cacheRead = Math.min(input, nonNegInt(usage?.cacheReadTokens));
+  if (input === 0 && output === 0) return null;
+  const spec = String(model || '').trim();
+  const id = spec.includes(':') ? spec.slice(spec.indexOf(':') + 1).trim() : spec;
+  if (!id) return null;
+  const matched = MODEL_PRICING_RULES.find(r => r.pattern.test(id));
+  if (!matched) return null;
+  const nonCachedInput = Math.max(0, input - cacheRead);
+  const usd =
+    (nonCachedInput * matched.pricing.inputPerM +
+      cacheRead * matched.pricing.cacheReadPerM +
+      output * matched.pricing.outputPerM) / 1_000_000;
+  return Number(usd.toFixed(6));
+}
+
+const AI_AGENT_PATTERNS: ReadonlyArray<{ name: string; pattern: RegExp }> = [
+  { name: 'Claude Code', pattern: /claude(?:\s+code)?\b|noreply@anthropic\.com/i },
+  { name: 'GitHub Copilot', pattern: /\bcopilot\b|copilot@users\.noreply\.github\.com/i },
+  { name: 'Codex', pattern: /\bcodex\b|openai\.com/i },
+  { name: 'Cursor', pattern: /\bcursor\b|cursoragent@cursor\.com/i },
+  { name: 'Devin', pattern: /\bdevin\b|devin-ai-integration/i },
+  { name: 'Gemini', pattern: /\bgemini\b|jules@google\.com/i },
+  { name: 'Aider', pattern: /\baider\b/i },
+];
+
+/**
+ * Infers the primary coding agent (e.g. "Claude Code", "GitHub Copilot", "Codex", "Cursor")
+ * from PR commit messages (`Co-authored-by:` / `Generated with`) or bot author login.
+ * Returns "Human" when no AI agent signature is detected.
+ */
+export function detectCodingAgent(commitLogOrMessages: string | readonly string[], author?: string): string {
+  const counts = new Map<string, number>();
+  const bump = (name: string) => counts.set(name, (counts.get(name) || 0) + 1);
+
+  const authorLower = String(author || '').trim().toLowerCase();
+  if (authorLower) {
+    if (authorLower.includes('copilot')) bump('GitHub Copilot');
+    else if (authorLower.includes('devin')) bump('Devin');
+    else if (authorLower.includes('dependabot') || authorLower.includes('renovate')) bump('Dependency Bot');
+  }
+
+  const text = Array.isArray(commitLogOrMessages)
+    ? commitLogOrMessages.join('\n')
+    : String(commitLogOrMessages || '');
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const isTrailer = /^co-authored-by:/i.test(line) || /generated\s+with\b/i.test(line);
+    if (!isTrailer) continue;
+    for (const rule of AI_AGENT_PATTERNS) {
+      if (rule.pattern.test(line)) {
+        bump(rule.name);
+        break;
+      }
+    }
+  }
+
+  if (!counts.size) return 'Human';
+  let bestName = 'Human';
+  let bestCount = -1;
+  for (const [name, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestName = name;
+      bestCount = count;
+    }
+  }
+  return bestName;
+}
+
+export function isRateLimitDetail(detail: unknown): boolean {
+  const s = String(detail || '');
+  return /\b429\b|too many requests|rate[_\s-]?limit/i.test(s);
+}
+
+const MAX_FINDING_FILES_PER_ROUND = 50;
+
+function normalizeFindingFilePath(raw: unknown): string {
+  const s = String(raw || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!s || s === '/dev/null' || s.length > 260) return '';
+  return s;
+}
+
+function recordFileFinding(
+  map: Record<string, FileFindingStats>,
+  rawPath: unknown,
+  severity: 'blocking' | 'note',
+  prio: 1 | 2 | 3,
+): void {
+  const filePath = normalizeFindingFilePath(rawPath);
+  if (!filePath) return;
+  let entry = map[filePath];
+  if (!entry) {
+    if (Object.keys(map).length >= MAX_FINDING_FILES_PER_ROUND) return;
+    entry = { blocking: 0, notes: 0, p1: 0, p2: 0, p3: 0 };
+    map[filePath] = entry;
+  }
+  if (severity === 'blocking') entry.blocking++;
+  else entry.notes++;
+  if (prio === 1) entry.p1++;
+  else if (prio === 2) entry.p2++;
+  else entry.p3++;
+}
+
+export function sanitizeFindingFiles(raw: unknown): Record<string, FileFindingStats> {
+  const out: Record<string, FileFindingStats> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (Object.keys(out).length >= MAX_FINDING_FILES_PER_ROUND) break;
+    const p = normalizeFindingFilePath(k);
+    if (!p || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const o = v as Record<string, unknown>;
+    const blocking = clampInt(Number(o.blocking) || 0, 0, 1000);
+    const notes = clampInt(Number(o.notes) || 0, 0, 1000);
+    const p1 = clampInt(Number(o.p1) || 0, 0, 1000);
+    const p2 = clampInt(Number(o.p2) || 0, 0, 1000);
+    const p3 = clampInt(Number(o.p3) || 0, 0, 1000);
+    if (blocking + notes + p1 + p2 + p3 > 0) {
+      out[p] = { blocking, notes, p1, p2, p3 };
+    }
+  }
+  return out;
+}
+
 export interface BuildReviewRoundMetricsArgs {
   pr: Pick<GitHubPullRequest, 'title' | 'user'>;
   head: string;
   diff: string;
   produced: Pick<ModelReviewOutput, 'complexity' | 'review_minutes'>;
-  comments: readonly (Pick<AnchoredComment, 'body' | 'severity' | 'category'> | Pick<LooseComment, 'body' | 'severity' | 'category'>)[];
+  comments: readonly (Pick<AnchoredComment, 'path' | 'body' | 'severity' | 'category'> | Pick<LooseComment, 'path' | 'body' | 'severity' | 'category'>)[];
   previous?: readonly PreviousStatusEntry[];
   verdict: ReviewVerdict;
   verifyDropped?: number;
@@ -374,6 +707,10 @@ export interface BuildReviewRoundMetricsArgs {
   model?: string;
   reviewUrl?: string;
   reviewedAt?: number;
+  usage?: Partial<UsageStats>;
+  estCostUsd?: number | null;
+  stages?: Partial<StageTimings>;
+  aiAgent?: string;
 }
 
 export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): ReviewRoundMetrics {
@@ -391,6 +728,7 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
   let p2Count = 0;
   let p3Count = 0;
   const categories: Partial<Record<FindingCategory, number>> = {};
+  const findingFiles: Record<string, FileFindingStats> = {};
 
   for (const c of args.comments) {
     const sev = c.severity === 'note' ? 'note' : 'blocking';
@@ -402,6 +740,7 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
     else p3Count++;
     const cat = normalizeCategory(c.category);
     categories[cat] = (categories[cat] || 0) + 1;
+    if (c.path) recordFileFinding(findingFiles, c.path, sev, prio);
   }
 
   let prevFixed = 0;
@@ -412,6 +751,21 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
     else if (p.status === 'still_present') prevStillPresent++;
     else if (p.status === 'withdrawn') prevWithdrawn++;
   }
+
+  const model = String(args.model || '').trim().slice(0, 120);
+  const inputTokens = clampInt(Number(args.usage?.inputTokens) || 0, 0, 100_000_000);
+  const outputTokens = clampInt(Number(args.usage?.outputTokens) || 0, 0, 100_000_000);
+  const cacheReadTokens = clampInt(Number(args.usage?.cacheReadTokens) || 0, 0, inputTokens || 100_000_000);
+  const reasoningTokens = clampInt(Number(args.usage?.reasoningTokens) || 0, 0, 100_000_000);
+  const estCostUsd = args.estCostUsd !== undefined
+    ? (typeof args.estCostUsd === 'number' && Number.isFinite(args.estCostUsd) && args.estCostUsd >= 0
+      ? Number(Math.min(1000, args.estCostUsd).toFixed(6))
+      : null)
+    : estimateUsageCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, reasoningTokens });
+  const reviewMs = clampInt(Number(args.stages?.reviewMs) || 0, 0, 4 * 3600 * 1000);
+  const verifyMs = clampInt(Number(args.stages?.verifyMs) || 0, 0, 4 * 3600 * 1000);
+  const diagramMs = clampInt(Number(args.stages?.diagramMs) || 0, 0, 4 * 3600 * 1000);
+  const aiAgent = String(args.aiAgent || '').trim().slice(0, 60);
 
   return {
     prTitle: String(args.pr?.title || '').trim().slice(0, 300),
@@ -436,9 +790,19 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
     prevWithdrawn,
     verifyDropped: clampInt(args.verifyDropped || 0, 0, 1000),
     durationMs: clampInt(args.durationMs || 0, 0, 4 * 3600 * 1000),
-    model: String(args.model || '').trim().slice(0, 120),
+    model,
     ...(args.reviewUrl ? { reviewUrl: String(args.reviewUrl).slice(0, 300) } : {}),
     ...(args.reviewedAt !== undefined ? { reviewedAt: Math.round(args.reviewedAt) } : {}),
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    reasoningTokens,
+    estCostUsd,
+    reviewMs,
+    verifyMs,
+    diagramMs,
+    findingFiles,
+    ...(aiAgent ? { aiAgent } : {}),
   };
 }
 
@@ -476,6 +840,20 @@ export function sanitizeReviewRoundMetrics(raw: unknown): ReviewRoundMetrics | n
 
   const rawUrl = typeof r.reviewUrl === 'string' ? r.reviewUrl.trim() : '';
   const safeReviewUrl = /^https:\/\//i.test(rawUrl) ? rawUrl.slice(0, 300) : '';
+  const model = String(r.model ?? '').trim().slice(0, 120);
+  const inputTokens = clampInt(Number(r.inputTokens) || 0, 0, 100_000_000);
+  const outputTokens = clampInt(Number(r.outputTokens) || 0, 0, 100_000_000);
+  const cacheReadTokens = clampInt(Number(r.cacheReadTokens) || 0, 0, inputTokens || 100_000_000);
+  const reasoningTokens = clampInt(Number(r.reasoningTokens) || 0, 0, 100_000_000);
+  const rawCost = r.estCostUsd;
+  const estCostUsd = typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0
+    ? Number(Math.min(1000, rawCost).toFixed(6))
+    : estimateUsageCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, reasoningTokens });
+  const reviewMs = clampInt(Number(r.reviewMs) || 0, 0, 4 * 3600 * 1000);
+  const verifyMs = clampInt(Number(r.verifyMs) || 0, 0, 4 * 3600 * 1000);
+  const diagramMs = clampInt(Number(r.diagramMs) || 0, 0, 4 * 3600 * 1000);
+  const findingFiles = sanitizeFindingFiles(r.findingFiles);
+  const aiAgent = String(r.aiAgent ?? '').trim().slice(0, 60);
 
   return {
     prTitle: String(r.prTitle ?? '').trim().slice(0, 300),
@@ -500,9 +878,19 @@ export function sanitizeReviewRoundMetrics(raw: unknown): ReviewRoundMetrics | n
     prevWithdrawn: clampInt(Number(r.prevWithdrawn) || 0, 0, 1000),
     verifyDropped: clampInt(Number(r.verifyDropped) || 0, 0, 1000),
     durationMs: clampInt(Number(r.durationMs) || 0, 0, 4 * 3600 * 1000),
-    model: String(r.model ?? '').trim().slice(0, 120),
+    model,
     ...(safeReviewUrl ? { reviewUrl: safeReviewUrl } : {}),
     ...(reviewedAt !== undefined ? { reviewedAt } : {}),
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    reasoningTokens,
+    estCostUsd,
+    reviewMs,
+    verifyMs,
+    diagramMs,
+    findingFiles,
+    ...(aiAgent ? { aiAgent } : {}),
   };
 }
 
@@ -599,6 +987,7 @@ export interface ParsedHistoricalReview {
   prevStillPresent: number;
   prevWithdrawn: number;
   model: string;
+  findingFiles: Record<string, FileFindingStats>;
 }
 
 /**
@@ -610,7 +999,7 @@ export function parseBotReviewBodyMetrics(args: {
   body: string;
   state?: string | null;
   commitOid?: string | null;
-  inlineComments?: ReadonlyArray<{ body?: string | null }>;
+  inlineComments?: ReadonlyArray<{ body?: string | null; path?: string | null }>;
 }): ParsedHistoricalReview {
   const body = String(args.body || '');
   const markerHead = body.match(/<!--\s*pr-review-bot:v1\b[^>]*\bhead=([a-f0-9]{7,64})\b/i)?.[1] || '';
@@ -643,6 +1032,7 @@ export function parseBotReviewBodyMetrics(args: {
   let p3Count = 0;
   let blockingCount = 0;
   let noteCount = 0;
+  const findingFiles: Record<string, FileFindingStats> = {};
 
   const comments = args.inlineComments || [];
   for (const c of comments) {
@@ -650,12 +1040,13 @@ export function parseBotReviewBodyMetrics(args: {
     const m = text.match(/\[P([0-3])\]/i);
     if (m) {
       const n = Number(m[1]);
-      if (n <= 1) { p1Count++; blockingCount++; }
-      else if (n === 2) { p2Count++; noteCount++; }
-      else { p3Count++; noteCount++; }
+      if (n <= 1) { p1Count++; blockingCount++; recordFileFinding(findingFiles, c?.path, 'blocking', 1); }
+      else if (n === 2) { p2Count++; noteCount++; recordFileFinding(findingFiles, c?.path, 'note', 2); }
+      else { p3Count++; noteCount++; recordFileFinding(findingFiles, c?.path, 'note', 3); }
     } else if (text.trim()) {
       p3Count++;
       noteCount++;
+      recordFileFinding(findingFiles, c?.path, 'note', 3);
     }
   }
 
@@ -668,9 +1059,11 @@ export function parseBotReviewBodyMetrics(args: {
     if (/^\s*(?:[-*]\s+(?:`[^`]*`\s+)?)?\*\*\[P([0-3])\]/i.test(line)) {
       const m = line.match(/\[P([0-3])\]/i);
       const n = Number(m?.[1] ?? 3);
-      if (n <= 1) { p1Count++; blockingCount++; }
-      else if (n === 2) { p2Count++; noteCount++; }
-      else { p3Count++; noteCount++; }
+      const locMatch = line.match(/^\s*[-*]\s+`([^`:]+)(?::\d+)?`/);
+      const locPath = locMatch?.[1] || '';
+      if (n <= 1) { p1Count++; blockingCount++; recordFileFinding(findingFiles, locPath, 'blocking', 1); }
+      else if (n === 2) { p2Count++; noteCount++; recordFileFinding(findingFiles, locPath, 'note', 2); }
+      else { p3Count++; noteCount++; recordFileFinding(findingFiles, locPath, 'note', 3); }
     }
   }
 
@@ -703,6 +1096,7 @@ export function parseBotReviewBodyMetrics(args: {
     prevStillPresent,
     prevWithdrawn,
     model,
+    findingFiles,
   };
 }
 
@@ -720,6 +1114,7 @@ export function serializeAnalyticsCsv(prs: readonly AnalyticsPrItem[]): string {
     'pr',
     'title',
     'author',
+    'ai_agent',
     'state',
     'rounds',
     'first_verdict',
@@ -738,6 +1133,14 @@ export function serializeAnalyticsCsv(prs: readonly AnalyticsPrItem[]): string {
     'fixed_count',
     'still_present_count',
     'withdrawn_count',
+    'input_tokens',
+    'output_tokens',
+    'cache_read_tokens',
+    'est_cost_usd',
+    'avg_duration_ms',
+    'avg_review_ms',
+    'avg_verify_ms',
+    'avg_diagram_ms',
     'quality_grade',
     'quality_score',
     'quality_reasons',
@@ -753,6 +1156,7 @@ export function serializeAnalyticsCsv(prs: readonly AnalyticsPrItem[]): string {
       p.pr,
       p.title,
       p.author,
+      p.aiAgent || 'Human',
       p.prState,
       p.rounds,
       p.firstVerdict,
@@ -771,6 +1175,14 @@ export function serializeAnalyticsCsv(prs: readonly AnalyticsPrItem[]): string {
       p.fixedCount,
       p.stillPresentCount,
       p.withdrawnCount,
+      p.totalInputTokens,
+      p.totalOutputTokens,
+      p.totalCacheReadTokens,
+      p.estCostUsd ?? '',
+      p.avgDurationMs,
+      p.avgReviewMs,
+      p.avgVerifyMs,
+      p.avgDiagramMs,
       p.qualityGrade,
       p.qualityScore,
       p.qualityReasons.join('; '),

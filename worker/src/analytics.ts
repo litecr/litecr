@@ -2,22 +2,32 @@
 // inside the Hub Durable Object's SQLite database.
 import {
   computePrQuality,
+  detectCodingAgent,
   estimateHeuristicComplexity,
+  estimateUsageCostUsd,
   FINDING_CATEGORIES,
+  isRateLimitDetail,
   normalizeCategory,
   normalizeComplexity,
   normalizePrState,
   normalizeVerdict,
   parseBotReviewBodyMetrics,
+  sanitizeFindingFiles,
   sanitizeReviewRoundMetrics,
   type AnalyticsGroupRow,
+  type AnalyticsHotspotRow,
+  type AnalyticsModelRow,
+  type AnalyticsOpsHealth,
   type AnalyticsPrItem,
+  type AnalyticsProviderHealthRow,
+  type AnalyticsRecentError,
   type AnalyticsResponse,
   type AnalyticsRoundItem,
   type AnalyticsSummary,
   type AnalyticsTrendPoint,
   type ComplexityLevel,
   type ComplexitySource,
+  type FileFindingStats,
   type FindingCategory,
   type PrLifecycleState,
   type QualityGrade,
@@ -71,6 +81,16 @@ type RoundRow = {
   model: string;
   review_url: string;
   source: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  reasoning_tokens: number;
+  est_cost_usd: number | null;
+  review_ms: number;
+  verify_ms: number;
+  diagram_ms: number;
+  finding_files_json: string;
+  ai_agent: string;
 };
 
 type PrMetricsRow = {
@@ -109,6 +129,29 @@ type PrMetricsRow = {
   categories_json: string;
   review_url: string;
   updated_at: number;
+  ai_agent: string;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_tokens: number;
+  total_reasoning_tokens: number;
+  est_cost_usd: number | null;
+  avg_review_ms: number;
+  avg_verify_ms: number;
+  avg_diagram_ms: number;
+  finding_files_json: string;
+};
+
+type TaskHealthRow = {
+  id: number;
+  repo: string;
+  pr: number;
+  trigger: string;
+  state: string;
+  provider: string | null;
+  attempts: number;
+  detail: string | null;
+  created_at: number;
+  updated_at: number;
 };
 
 type DistinctStringRow = { v: string };
@@ -127,7 +170,7 @@ interface BackfillReviewNode {
   body?: string | null;
   author?: { login?: string | null } | null;
   commit?: { oid?: string | null } | null;
-  comments?: { nodes?: Array<{ body?: string | null } | null> } | null;
+  comments?: { nodes?: Array<{ body?: string | null; path?: string | null } | null> } | null;
 }
 
 interface BackfillPrNode {
@@ -142,6 +185,7 @@ interface BackfillPrNode {
   changedFiles?: number | null;
   author?: { login?: string | null } | null;
   repository?: { nameWithOwner: string; isPrivate?: boolean } | null;
+  commits?: { nodes?: Array<{ commit?: { message?: string | null } | null } | null> } | null;
   reviews?: { nodes?: Array<BackfillReviewNode | null> } | null;
 }
 
@@ -168,6 +212,11 @@ const BACKFILL_QUERY = `query($q: String!, $after: String) {
         changedFiles
         author { login }
         repository { nameWithOwner isPrivate }
+        commits(last: 50) {
+          nodes {
+            commit { message }
+          }
+        }
         reviews(first: 100) {
           nodes {
             databaseId
@@ -177,13 +226,54 @@ const BACKFILL_QUERY = `query($q: String!, $after: String) {
             body
             author { login }
             commit { oid }
-            comments(first: 50) { nodes { body } }
+            comments(first: 50) { nodes { body path } }
           }
         }
       }
     }
   }
 }`;
+
+const ROUND_EXTRA_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['input_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['output_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['cache_read_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['reasoning_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['est_cost_usd', 'REAL'],
+  ['review_ms', 'INTEGER NOT NULL DEFAULT 0'],
+  ['verify_ms', 'INTEGER NOT NULL DEFAULT 0'],
+  ['diagram_ms', 'INTEGER NOT NULL DEFAULT 0'],
+  ['finding_files_json', `TEXT NOT NULL DEFAULT '{}'`],
+  ['ai_agent', `TEXT NOT NULL DEFAULT ''`],
+];
+
+const PR_EXTRA_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['ai_agent', `TEXT NOT NULL DEFAULT ''`],
+  ['total_input_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['total_output_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['total_cache_read_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['total_reasoning_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['est_cost_usd', 'REAL'],
+  ['avg_review_ms', 'INTEGER NOT NULL DEFAULT 0'],
+  ['avg_verify_ms', 'INTEGER NOT NULL DEFAULT 0'],
+  ['avg_diagram_ms', 'INTEGER NOT NULL DEFAULT 0'],
+  ['finding_files_json', `TEXT NOT NULL DEFAULT '{}'`],
+];
+
+function ensureColumns(
+  sql: AnalyticsSqlStorage,
+  table: 'review_rounds' | 'pr_metrics',
+  defs: ReadonlyArray<readonly [string, string]>,
+): void {
+  const existing = new Set(
+    sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map(r => r.name),
+  );
+  for (const [col, typeSql] of defs) {
+    if (!existing.has(col)) {
+      sql.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${typeSql}`);
+    }
+  }
+}
 
 export function initAnalyticsSchema(sql: AnalyticsSqlStorage): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS review_rounds (
@@ -213,8 +303,19 @@ export function initAnalyticsSchema(sql: AnalyticsSqlStorage): void {
     model TEXT NOT NULL DEFAULT '',
     review_url TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'live',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd REAL,
+    review_ms INTEGER NOT NULL DEFAULT 0,
+    verify_ms INTEGER NOT NULL DEFAULT 0,
+    diagram_ms INTEGER NOT NULL DEFAULT 0,
+    finding_files_json TEXT NOT NULL DEFAULT '{}',
+    ai_agent TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, pr, head_sha)
   )`);
+  ensureColumns(sql, 'review_rounds', ROUND_EXTRA_COLUMNS);
   sql.exec('CREATE INDEX IF NOT EXISTS review_rounds_reviewed_at ON review_rounds (reviewed_at DESC)');
   sql.exec(`CREATE TABLE IF NOT EXISTS pr_metrics (
     repo TEXT NOT NULL,
@@ -252,8 +353,19 @@ export function initAnalyticsSchema(sql: AnalyticsSqlStorage): void {
     categories_json TEXT NOT NULL DEFAULT '{}',
     review_url TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL,
+    ai_agent TEXT NOT NULL DEFAULT '',
+    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    total_reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd REAL,
+    avg_review_ms INTEGER NOT NULL DEFAULT 0,
+    avg_verify_ms INTEGER NOT NULL DEFAULT 0,
+    avg_diagram_ms INTEGER NOT NULL DEFAULT 0,
+    finding_files_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (repo, pr)
   )`);
+  ensureColumns(sql, 'pr_metrics', PR_EXTRA_COLUMNS);
   sql.exec('CREATE INDEX IF NOT EXISTS pr_metrics_last_reviewed ON pr_metrics (last_reviewed_at DESC)');
 }
 
@@ -287,6 +399,15 @@ function parseReasonsJson(raw: string | null | undefined): string[] {
     return Array.isArray(arr) ? arr.map(x => String(x)) : [];
   } catch {
     return [];
+  }
+}
+
+function parseFindingFilesJson(raw: string | null | undefined): Record<string, FileFindingStats> {
+  if (!raw) return {};
+  try {
+    return sanitizeFindingFiles(JSON.parse(raw));
+  } catch {
+    return {};
   }
 }
 
@@ -327,8 +448,10 @@ export function recordReviewRound(sql: AnalyticsSqlStorage, opts: UpsertRoundOpt
         files_changed, additions, deletions, directories_touched,
         blocking_count, note_count, p1_count, p2_count, p3_count, categories_json,
         prev_fixed, prev_still_present, prev_withdrawn, verify_dropped,
-        duration_ms, model, review_url, source
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        duration_ms, model, review_url, source,
+        input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, est_cost_usd,
+        review_ms, verify_ms, diagram_ms, finding_files_json, ai_agent
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
         reviewed_at = excluded.reviewed_at,
         verdict = excluded.verdict,
@@ -352,7 +475,17 @@ export function recordReviewRound(sql: AnalyticsSqlStorage, opts: UpsertRoundOpt
         duration_ms = excluded.duration_ms,
         model = excluded.model,
         review_url = excluded.review_url,
-        source = excluded.source`,
+        source = excluded.source,
+        input_tokens = excluded.input_tokens,
+        output_tokens = excluded.output_tokens,
+        cache_read_tokens = excluded.cache_read_tokens,
+        reasoning_tokens = excluded.reasoning_tokens,
+        est_cost_usd = excluded.est_cost_usd,
+        review_ms = excluded.review_ms,
+        verify_ms = excluded.verify_ms,
+        diagram_ms = excluded.diagram_ms,
+        finding_files_json = excluded.finding_files_json,
+        ai_agent = excluded.ai_agent`,
       opts.repo,
       opts.pr,
       clean.headSha,
@@ -379,12 +512,23 @@ export function recordReviewRound(sql: AnalyticsSqlStorage, opts: UpsertRoundOpt
       clean.model,
       clean.reviewUrl || '',
       source,
+      clean.inputTokens ?? 0,
+      clean.outputTokens ?? 0,
+      clean.cacheReadTokens ?? 0,
+      clean.reasoningTokens ?? 0,
+      clean.estCostUsd ?? null,
+      clean.reviewMs ?? 0,
+      clean.verifyMs ?? 0,
+      clean.diagramMs ?? 0,
+      JSON.stringify(clean.findingFiles ?? {}),
+      clean.aiAgent || '',
     );
   }
 
   recomputePrMetrics(sql, opts.repo, opts.pr, {
     title: clean.prTitle || undefined,
     author: clean.prAuthor || undefined,
+    aiAgent: clean.aiAgent || undefined,
     repoPrivate: opts.repoPrivate,
     prState: opts.prState,
     mergedAt: opts.mergedAt,
@@ -400,6 +544,7 @@ export function recomputePrMetrics(
   meta?: {
     title?: string;
     author?: string;
+    aiAgent?: string;
     repoPrivate?: boolean | null;
     prState?: PrLifecycleState;
     mergedAt?: number | null;
@@ -412,8 +557,8 @@ export function recomputePrMetrics(
   ).toArray();
   if (!rounds.length) return false;
 
-  const prev = sql.exec<Pick<PrMetricsRow, 'title' | 'author' | 'repo_private' | 'pr_state' | 'merged_at'>>(
-    'SELECT title, author, repo_private, pr_state, merged_at FROM pr_metrics WHERE repo = ? AND pr = ?',
+  const prev = sql.exec<Pick<PrMetricsRow, 'title' | 'author' | 'ai_agent' | 'repo_private' | 'pr_state' | 'merged_at'>>(
+    'SELECT title, author, ai_agent, repo_private, pr_state, merged_at FROM pr_metrics WHERE repo = ? AND pr = ?',
     repo,
     pr,
   ).toArray()[0];
@@ -434,7 +579,21 @@ export function recomputePrMetrics(
   let verifyDropped = 0;
   let durationSum = 0;
   let durationN = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalReasoningTokens = 0;
+  let costSum = 0;
+  let hasCost = false;
+  let reviewMsSum = 0;
+  let reviewMsN = 0;
+  let verifyMsSum = 0;
+  let verifyMsN = 0;
+  let diagramMsSum = 0;
+  let diagramMsN = 0;
+  let roundAiAgent = '';
   const categories: Partial<Record<FindingCategory, number>> = {};
+  const findingFiles: Record<string, FileFindingStats> = {};
 
   for (const r of rounds) {
     const c = normalizeComplexity(r.complexity) ?? 2;
@@ -453,6 +612,26 @@ export function recomputePrMetrics(
       durationSum += Number(r.duration_ms);
       durationN++;
     }
+    const inTok = Math.max(0, Number(r.input_tokens) || 0);
+    const outTok = Math.max(0, Number(r.output_tokens) || 0);
+    const cacheTok = Math.max(0, Number(r.cache_read_tokens) || 0);
+    const reasTok = Math.max(0, Number(r.reasoning_tokens) || 0);
+    totalInputTokens += inTok;
+    totalOutputTokens += outTok;
+    totalCacheReadTokens += cacheTok;
+    totalReasoningTokens += reasTok;
+    const rCost = r.est_cost_usd != null && Number.isFinite(Number(r.est_cost_usd))
+      ? Number(r.est_cost_usd)
+      : estimateUsageCostUsd(r.model || '', { inputTokens: inTok, outputTokens: outTok, cacheReadTokens: cacheTok, reasoningTokens: reasTok });
+    if (rCost !== null) {
+      costSum += rCost;
+      hasCost = true;
+    }
+    if (Number(r.review_ms) > 0) { reviewMsSum += Number(r.review_ms); reviewMsN++; }
+    if (Number(r.verify_ms) > 0) { verifyMsSum += Number(r.verify_ms); verifyMsN++; }
+    if (Number(r.diagram_ms) > 0) { diagramMsSum += Number(r.diagram_ms); diagramMsN++; }
+    if (r.ai_agent && String(r.ai_agent).trim()) roundAiAgent = String(r.ai_agent).trim();
+
     const cats = parseCategoriesJson(r.categories_json);
     for (const [k, v] of Object.entries(cats)) {
       if (v) {
@@ -460,10 +639,21 @@ export function recomputePrMetrics(
         categories[cat] = (categories[cat] || 0) + v;
       }
     }
+    const files = parseFindingFilesJson(r.finding_files_json);
+    for (const [fp, st] of Object.entries(files)) {
+      const acc = findingFiles[fp] || { blocking: 0, notes: 0, p1: 0, p2: 0, p3: 0 };
+      acc.blocking += st.blocking;
+      acc.notes += st.notes;
+      acc.p1 += st.p1;
+      acc.p2 += st.p2;
+      acc.p3 += st.p3;
+      findingFiles[fp] = acc;
+    }
   }
 
   const title = (meta?.title || prev?.title || '').slice(0, 300);
   const author = (meta?.author || prev?.author || '').toLowerCase().slice(0, 100);
+  const aiAgent = (roundAiAgent || meta?.aiAgent || prev?.ai_agent || '').slice(0, 60);
   const repoPrivate = typeof meta?.repoPrivate === 'boolean'
     ? (meta.repoPrivate ? 1 : 0)
     : (prev?.repo_private ?? null);
@@ -490,6 +680,16 @@ export function recomputePrMetrics(
   });
 
   const avgDurationMs = durationN ? Math.round(durationSum / durationN) : 0;
+  const avgReviewMs = reviewMsN ? Math.round(reviewMsSum / reviewMsN) : 0;
+  const avgVerifyMs = verifyMsN ? Math.round(verifyMsSum / verifyMsN) : 0;
+  const avgDiagramMs = diagramMsN ? Math.round(diagramMsSum / diagramMsN) : 0;
+  const estCostUsd = hasCost ? Number(costSum.toFixed(6)) : null;
+  const cappedFiles: Record<string, FileFindingStats> = {};
+  for (const [fp, st] of Object.entries(findingFiles)
+    .sort((a, b) => (b[1].blocking + b[1].notes) - (a[1].blocking + a[1].notes) || a[0].localeCompare(b[0]))
+    .slice(0, 50)) {
+    cappedFiles[fp] = st;
+  }
   const now = Date.now();
 
   sql.exec(
@@ -501,8 +701,10 @@ export function recomputePrMetrics(
       files_changed, additions, deletions, directories_touched,
       total_blocking, total_notes, p1_count, p2_count, p3_count,
       fixed_count, still_present_count, withdrawn_count, verify_dropped, avg_duration_ms,
-      quality_grade, quality_score, quality_reasons_json, categories_json, review_url, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      quality_grade, quality_score, quality_reasons_json, categories_json, review_url, updated_at,
+      ai_agent, total_input_tokens, total_output_tokens, total_cache_read_tokens, total_reasoning_tokens,
+      est_cost_usd, avg_review_ms, avg_verify_ms, avg_diagram_ms, finding_files_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(repo, pr) DO UPDATE SET
       title = excluded.title,
       author = excluded.author,
@@ -536,7 +738,17 @@ export function recomputePrMetrics(
       quality_reasons_json = excluded.quality_reasons_json,
       categories_json = excluded.categories_json,
       review_url = excluded.review_url,
-      updated_at = excluded.updated_at`,
+      updated_at = excluded.updated_at,
+      ai_agent = excluded.ai_agent,
+      total_input_tokens = excluded.total_input_tokens,
+      total_output_tokens = excluded.total_output_tokens,
+      total_cache_read_tokens = excluded.total_cache_read_tokens,
+      total_reasoning_tokens = excluded.total_reasoning_tokens,
+      est_cost_usd = excluded.est_cost_usd,
+      avg_review_ms = excluded.avg_review_ms,
+      avg_verify_ms = excluded.avg_verify_ms,
+      avg_diagram_ms = excluded.avg_diagram_ms,
+      finding_files_json = excluded.finding_files_json`,
     repo,
     pr,
     title,
@@ -572,6 +784,16 @@ export function recomputePrMetrics(
     JSON.stringify(categories),
     latest.review_url || '',
     now,
+    aiAgent,
+    totalInputTokens,
+    totalOutputTokens,
+    totalCacheReadTokens,
+    totalReasoningTokens,
+    estCostUsd,
+    avgReviewMs,
+    avgVerifyMs,
+    avgDiagramMs,
+    JSON.stringify(cappedFiles),
   );
   return true;
 }
@@ -602,6 +824,13 @@ function utcWeekKey(ts: number): string {
 }
 
 function roundToItem(r: RoundRow): AnalyticsRoundItem {
+  const inputTokens = Math.max(0, Number(r.input_tokens) || 0);
+  const outputTokens = Math.max(0, Number(r.output_tokens) || 0);
+  const cacheReadTokens = Math.max(0, Number(r.cache_read_tokens) || 0);
+  const reasoningTokens = Math.max(0, Number(r.reasoning_tokens) || 0);
+  const estCostUsd = r.est_cost_usd != null && Number.isFinite(Number(r.est_cost_usd))
+    ? Number(r.est_cost_usd)
+    : estimateUsageCostUsd(r.model || '', { inputTokens, outputTokens, cacheReadTokens, reasoningTokens });
   return {
     headSha: r.head_sha,
     reviewedAt: Number(r.reviewed_at) || 0,
@@ -626,6 +855,271 @@ function roundToItem(r: RoundRow): AnalyticsRoundItem {
     durationMs: Math.max(0, Number(r.duration_ms) || 0),
     model: r.model || '',
     reviewUrl: r.review_url || '',
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    reasoningTokens,
+    estCostUsd,
+    reviewMs: Math.max(0, Number(r.review_ms) || 0),
+    verifyMs: Math.max(0, Number(r.verify_ms) || 0),
+    diagramMs: Math.max(0, Number(r.diagram_ms) || 0),
+    findingFiles: parseFindingFilesJson(r.finding_files_json),
+    aiAgent: r.ai_agent || '',
+  };
+}
+
+function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
+  const map = new Map<string, {
+    rounds: number;
+    prKeys: Set<string>;
+    blockingRounds: number;
+    findings: number;
+    durationSum: number;
+    durationN: number;
+    inputTokens: number;
+    outputTokens: number;
+    costSum: number;
+    hasCost: boolean;
+    verifyDropped: number;
+    evaluatedPrev: number;
+    withdrawn: number;
+  }>();
+
+  for (const p of prs) {
+    const prKey = `${p.repo}#${p.pr}`;
+    for (const rd of p.roundDetails) {
+      const model = (rd.model || '').trim() || '(unknown)';
+      let acc = map.get(model);
+      if (!acc) {
+        acc = {
+          rounds: 0,
+          prKeys: new Set(),
+          blockingRounds: 0,
+          findings: 0,
+          durationSum: 0,
+          durationN: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costSum: 0,
+          hasCost: false,
+          verifyDropped: 0,
+          evaluatedPrev: 0,
+          withdrawn: 0,
+        };
+        map.set(model, acc);
+      }
+      acc.rounds++;
+      acc.prKeys.add(prKey);
+      if (rd.verdict === 'blocking') acc.blockingRounds++;
+      acc.findings += rd.blockingCount + rd.noteCount;
+      if (rd.durationMs > 0) {
+        acc.durationSum += rd.durationMs;
+        acc.durationN++;
+      }
+      acc.inputTokens += rd.inputTokens;
+      acc.outputTokens += rd.outputTokens;
+      if (rd.estCostUsd !== null) {
+        acc.costSum += rd.estCostUsd;
+        acc.hasCost = true;
+      }
+      acc.verifyDropped += rd.verifyDropped;
+      acc.evaluatedPrev += rd.prevFixed + rd.prevStillPresent + rd.prevWithdrawn;
+      acc.withdrawn += rd.prevWithdrawn;
+    }
+  }
+
+  return [...map.entries()]
+    .map(([model, a]): AnalyticsModelRow => {
+      const verifyTotal = a.findings + a.verifyDropped;
+      return {
+        model,
+        rounds: a.rounds,
+        prs: a.prKeys.size,
+        blockingRate: a.rounds ? Number((a.blockingRounds / a.rounds).toFixed(3)) : 0,
+        avgFindingsPerRound: a.rounds ? Number((a.findings / a.rounds).toFixed(2)) : 0,
+        avgDurationMs: a.durationN ? Math.round(a.durationSum / a.durationN) : 0,
+        totalInputTokens: a.inputTokens,
+        totalOutputTokens: a.outputTokens,
+        totalEstCostUsd: a.hasCost ? Number(a.costSum.toFixed(4)) : null,
+        verifyDropRate: verifyTotal ? Number((a.verifyDropped / verifyTotal).toFixed(3)) : null,
+        falsePositiveRate: a.evaluatedPrev ? Number((a.withdrawn / a.evaluatedPrev).toFixed(3)) : null,
+      };
+    })
+    .sort((a, b) => (b.rounds - a.rounds) || (b.prs - a.prs) || a.model.localeCompare(b.model));
+}
+
+function aggregateHotspots(prs: readonly AnalyticsPrItem[]): AnalyticsHotspotRow[] {
+  const map = new Map<string, {
+    repo: string;
+    path: string;
+    prKeys: Set<string>;
+    blocking: number;
+    notes: number;
+    p1: number;
+    p2: number;
+    p3: number;
+  }>();
+
+  for (const p of prs) {
+    const prKey = `${p.repo}#${p.pr}`;
+    for (const [filePath, st] of Object.entries(p.findingFiles || {})) {
+      const total = st.blocking + st.notes;
+      if (total <= 0) continue;
+      const key = `${p.repo}\0${filePath}`;
+      let acc = map.get(key);
+      if (!acc) {
+        acc = { repo: p.repo, path: filePath, prKeys: new Set(), blocking: 0, notes: 0, p1: 0, p2: 0, p3: 0 };
+        map.set(key, acc);
+      }
+      acc.prKeys.add(prKey);
+      acc.blocking += st.blocking;
+      acc.notes += st.notes;
+      acc.p1 += st.p1;
+      acc.p2 += st.p2;
+      acc.p3 += st.p3;
+    }
+  }
+
+  return [...map.values()]
+    .map((a): AnalyticsHotspotRow => ({
+      repo: a.repo,
+      path: a.path,
+      prs: a.prKeys.size,
+      findings: a.blocking + a.notes,
+      blocking: a.blocking,
+      notes: a.notes,
+      p1: a.p1,
+      p2: a.p2,
+      p3: a.p3,
+    }))
+    .sort((a, b) => (b.blocking - a.blocking) || (b.findings - a.findings) || (b.prs - a.prs) || a.path.localeCompare(b.path))
+    .slice(0, 30);
+}
+
+export function queryOpsHealth(
+  sql: AnalyticsSqlStorage,
+  opts: { days: number; repo: string; now: number },
+): AnalyticsOpsHealth {
+  const hasTasksTable = sql.exec<{ name: string }>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tasks'`,
+  ).toArray().length > 0;
+  if (!hasTasksTable) {
+    return {
+      available: false,
+      totalTasks: 0,
+      done: 0,
+      failed: 0,
+      skipped: 0,
+      inFlight: 0,
+      successRate: null,
+      retriedTasks: 0,
+      retryRate: null,
+      rateLimitErrors: 0,
+      byProvider: [],
+      recentErrors: [],
+    };
+  }
+
+  const where: string[] = [`trigger NOT IN ('pause', 'resume')`];
+  const params: AnalyticsSqlValue[] = [];
+  if (opts.days > 0) {
+    where.push('updated_at >= ?');
+    params.push(opts.now - opts.days * 24 * 3600 * 1000);
+  }
+  if (opts.repo) {
+    where.push('repo = ?');
+    params.push(opts.repo);
+  }
+
+  const rows = sql.exec<TaskHealthRow>(
+    `SELECT id, repo, pr, trigger, state, provider, attempts, detail, created_at, updated_at
+     FROM tasks WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT 2000`,
+    ...params,
+  ).toArray();
+
+  let done = 0;
+  let failed = 0;
+  let skipped = 0;
+  let inFlight = 0;
+  let retriedTasks = 0;
+  let rateLimitErrors = 0;
+  const provMap = new Map<string, {
+    total: number;
+    done: number;
+    failed: number;
+    inFlight: number;
+    retried: number;
+    rateLimitErrors: number;
+  }>();
+  const recentErrors: AnalyticsRecentError[] = [];
+
+  for (const r of rows) {
+    const state = String(r.state || '');
+    const attempts = Math.max(0, Number(r.attempts) || 0);
+    const detail = String(r.detail || '');
+    const rateLimited = isRateLimitDetail(detail);
+    const provKey = (r.provider || '').trim() || '(unassigned)';
+    let p = provMap.get(provKey);
+    if (!p) {
+      p = { total: 0, done: 0, failed: 0, inFlight: 0, retried: 0, rateLimitErrors: 0 };
+      provMap.set(provKey, p);
+    }
+    p.total++;
+    if (state === 'done') { done++; p.done++; }
+    else if (state === 'failed') { failed++; p.failed++; }
+    else if (state === 'skipped') { skipped++; }
+    else { inFlight++; p.inFlight++; }
+
+    if (attempts > 1) { retriedTasks++; p.retried++; }
+    if (rateLimited && (state === 'failed' || attempts > 1)) {
+      rateLimitErrors++;
+      p.rateLimitErrors++;
+    }
+    if (recentErrors.length < 10 && (state === 'failed' || (attempts > 1 && detail.trim() !== '' && state !== 'done'))) {
+      recentErrors.push({
+        id: Number(r.id),
+        repo: r.repo,
+        pr: Number(r.pr),
+        trigger: r.trigger,
+        provider: provKey,
+        attempts,
+        detail: detail.slice(0, 220),
+        updatedAt: Number(r.updated_at) || 0,
+        rateLimited,
+      });
+    }
+  }
+
+  const settled = done + failed;
+  const byProvider: AnalyticsProviderHealthRow[] = [...provMap.entries()]
+    .map(([provider, p]) => {
+      const ps = p.done + p.failed;
+      return {
+        provider,
+        total: p.total,
+        done: p.done,
+        failed: p.failed,
+        inFlight: p.inFlight,
+        retried: p.retried,
+        rateLimitErrors: p.rateLimitErrors,
+        successRate: ps ? Number((p.done / ps).toFixed(3)) : null,
+      };
+    })
+    .sort((a, b) => (b.total - a.total) || a.provider.localeCompare(b.provider));
+
+  return {
+    available: true,
+    totalTasks: rows.length,
+    done,
+    failed,
+    skipped,
+    inFlight,
+    successRate: settled ? Number((done / settled).toFixed(3)) : null,
+    retriedTasks,
+    retryRate: rows.length ? Number((retriedTasks / rows.length).toFixed(3)) : null,
+    rateLimitErrors,
+    byProvider,
+    recentErrors,
   };
 }
 
@@ -673,6 +1167,7 @@ export interface QueryAnalyticsOptions {
   days?: number; // 0 means all stored (up to 365d)
   repo?: string;
   author?: string;
+  agent?: string;
   /** Maximum number of per-PR detail rows returned in `prs` (default 500; 0 = unlimited, e.g. CSV export). Aggregates always cover all matching rows. */
   maxPrs?: number;
 }
@@ -682,6 +1177,7 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
   const days = Number.isFinite(rawDays) && rawDays >= 0 ? Math.min(365, Math.round(rawDays)) : 30;
   const repoFilter = String(opts.repo || '').trim();
   const authorFilter = String(opts.author || '').trim().toLowerCase();
+  const agentFilter = String(opts.agent || '').trim();
   const rawMax = opts.maxPrs === undefined ? 500 : Number(opts.maxPrs);
   const maxPrs = Number.isFinite(rawMax) && rawMax >= 0 ? Math.round(rawMax) : 500;
 
@@ -698,6 +1194,14 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
   if (authorFilter) {
     where.push('author = ?');
     params.push(authorFilter);
+  }
+  if (agentFilter) {
+    if (agentFilter === 'Human') {
+      where.push(`(ai_agent = '' OR ai_agent = 'Human')`);
+    } else {
+      where.push('ai_agent = ?');
+      params.push(agentFilter);
+    }
   }
 
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -771,6 +1275,16 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     categories: parseCategoriesJson(r.categories_json),
     reviewUrl: r.review_url || `https://github.com/${r.repo}/pull/${r.pr}`,
     roundDetails: roundsByKey.get(`${r.repo}#${r.pr}`) || [],
+    aiAgent: r.ai_agent || '',
+    totalInputTokens: Math.max(0, Number(r.total_input_tokens) || 0),
+    totalOutputTokens: Math.max(0, Number(r.total_output_tokens) || 0),
+    totalCacheReadTokens: Math.max(0, Number(r.total_cache_read_tokens) || 0),
+    totalReasoningTokens: Math.max(0, Number(r.total_reasoning_tokens) || 0),
+    estCostUsd: r.est_cost_usd != null && Number.isFinite(Number(r.est_cost_usd)) ? Number(r.est_cost_usd) : null,
+    avgReviewMs: Math.max(0, Number(r.avg_review_ms) || 0),
+    avgVerifyMs: Math.max(0, Number(r.avg_verify_ms) || 0),
+    avgDiagramMs: Math.max(0, Number(r.avg_diagram_ms) || 0),
+    findingFiles: parseFindingFilesJson(r.finding_files_json),
   }));
 
   const complexityDistribution: Record<ComplexityLevel, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
@@ -803,6 +1317,18 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
   let estMinSum = 0;
   let durationSum = 0;
   let durationCount = 0;
+  let reviewMsSum = 0;
+  let reviewMsCount = 0;
+  let verifyMsSum = 0;
+  let verifyMsCount = 0;
+  let diagramMsSum = 0;
+  let diagramMsCount = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalReasoningTokens = 0;
+  let costSum = 0;
+  let costRoundCount = 0;
   let mergeHoursSum = 0;
   let mergeHoursCount = 0;
   let scoreSum = 0;
@@ -868,6 +1394,17 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
         durationSum += rd.durationMs;
         durationCount++;
       }
+      if (rd.reviewMs > 0) { reviewMsSum += rd.reviewMs; reviewMsCount++; }
+      if (rd.verifyMs > 0) { verifyMsSum += rd.verifyMs; verifyMsCount++; }
+      if (rd.diagramMs > 0) { diagramMsSum += rd.diagramMs; diagramMsCount++; }
+      totalInputTokens += rd.inputTokens;
+      totalOutputTokens += rd.outputTokens;
+      totalCacheReadTokens += rd.cacheReadTokens;
+      totalReasoningTokens += rd.reasoningTokens;
+      if (rd.estCostUsd !== null) {
+        costSum += rd.estCostUsd;
+        costRoundCount++;
+      }
       const rb = ensureBucket(bucketKey(rd.reviewedAt || p.lastReviewedAt || now));
       rb.rounds++;
       if (rd.verdict === 'blocking') rb.blockingRounds++;
@@ -876,6 +1413,7 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
 
   const totalPrs = prs.length;
   const evaluatedPrev = fixedCount + stillPresentCount + withdrawnCount;
+  const totalEstCostUsd = costRoundCount > 0 ? Number(costSum.toFixed(4)) : null;
   const summary: AnalyticsSummary = {
     totalPrs,
     mergedPrs,
@@ -901,6 +1439,16 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     avgDurationMs: durationCount ? Math.round(durationSum / durationCount) : 0,
     avgMergeHours: mergeHoursCount ? Number((mergeHoursSum / mergeHoursCount).toFixed(1)) : null,
     avgQualityScore: totalPrs ? Math.round(scoreSum / totalPrs) : 0,
+    totalInputTokens,
+    totalOutputTokens,
+    totalCacheReadTokens,
+    totalReasoningTokens,
+    totalEstCostUsd,
+    avgCostPerRoundUsd: costRoundCount > 0 ? Number((costSum / costRoundCount).toFixed(4)) : null,
+    avgReviewMs: reviewMsCount ? Math.round(reviewMsSum / reviewMsCount) : 0,
+    avgVerifyMs: verifyMsCount ? Math.round(verifyMsSum / verifyMsCount) : 0,
+    avgDiagramMs: diagramMsCount ? Math.round(diagramMsSum / diagramMsCount) : 0,
+    cacheHitRate: totalInputTokens > 0 ? Number((Math.min(totalCacheReadTokens, totalInputTokens) / totalInputTokens).toFixed(3)) : null,
   };
 
   const categoryDistribution = FINDING_CATEGORIES
@@ -913,6 +1461,7 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
   // Filter dropdown options span all stored PRs so switching filters doesn't hide other options.
   const repos = sql.exec<DistinctStringRow>('SELECT DISTINCT repo AS v FROM pr_metrics ORDER BY repo ASC LIMIT 200').toArray().map(r => r.v).filter(Boolean);
   const authors = sql.exec<DistinctStringRow>(`SELECT DISTINCT author AS v FROM pr_metrics WHERE author != '' ORDER BY author ASC LIMIT 200`).toArray().map(r => r.v).filter(Boolean);
+  const rawAgents = sql.exec<DistinctStringRow>(`SELECT DISTINCT CASE WHEN ai_agent = '' THEN 'Human' ELSE ai_agent END AS v FROM pr_metrics ORDER BY v ASC LIMIT 50`).toArray().map(r => r.v).filter(Boolean);
 
   const returnedPrs = maxPrs > 0 && prs.length > maxPrs ? prs.slice(0, maxPrs) : prs;
   const prsTruncated = returnedPrs.length < prs.length;
@@ -921,6 +1470,7 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     days,
     repo: repoFilter,
     author: authorFilter,
+    agent: agentFilter,
     generatedAt: now,
     summary,
     complexityDistribution,
@@ -929,9 +1479,13 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     trend,
     byRepo: aggregateGroups(prs, p => p.repo),
     byAuthor: aggregateGroups(prs, p => p.author),
+    byAgent: aggregateGroups(prs, p => p.aiAgent || 'Human'),
+    byModel: aggregateModels(prs),
+    hotspots: aggregateHotspots(prs),
+    opsHealth: queryOpsHealth(sql, { days, repo: repoFilter, now }),
     prs: returnedPrs,
     prsTruncated,
-    filters: { repos, authors },
+    filters: { repos, authors, agents: rawAgents },
   };
 }
 
@@ -1014,13 +1568,18 @@ export async function backfillAnalyticsFromGitHub(
           const mergedTs = pr.mergedAt ? Date.parse(pr.mergedAt) : NaN;
           const mergedAt = prState === 'merged' && Number.isFinite(mergedTs) ? mergedTs : null;
 
+          const commitMsgs = (pr.commits?.nodes || [])
+            .map(c => c?.commit?.message || '')
+            .filter(Boolean);
+          const aiAgent = detectCodingAgent(commitMsgs, pr.author?.login || undefined);
+
           let prTouched = false;
           for (const rev of botReviews) {
             const parsed = parseBotReviewBodyMetrics({
               body: rev.body || '',
               state: rev.state,
               commitOid: rev.commit?.oid,
-              inlineComments: (rev.comments?.nodes || []).filter((c): c is { body?: string | null } => Boolean(c)),
+              inlineComments: (rev.comments?.nodes || []).filter((c): c is { body?: string | null; path?: string | null } => Boolean(c)),
             });
             const headSha = parsed.headSha || (rev.databaseId ? `rev-${rev.databaseId}` : '');
             if (!headSha) continue;
@@ -1059,6 +1618,8 @@ export async function backfillAnalyticsFromGitHub(
                 model: parsed.model,
                 reviewUrl: rev.url || pr.url || `https://github.com/${repo}/pull/${pr.number}`,
                 reviewedAt,
+                findingFiles: parsed.findingFiles,
+                aiAgent,
               },
             });
             if (res.insertedRound) roundsInserted++;

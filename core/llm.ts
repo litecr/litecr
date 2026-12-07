@@ -14,6 +14,7 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { RESULT_SCHEMA } from './prompt.ts';
+import { extractAiSdkUsage, type UsageStats } from './metrics.ts';
 
 export const DEFAULT_REVIEW_MODEL = 'anthropic:claude-sonnet-5-5';
 
@@ -153,19 +154,32 @@ export interface ReviewWithModelParams {
   schema?: Record<string, unknown>;
 }
 
-export async function reviewWithModel<T = unknown>({
+export interface ReviewWithModelResult<T = unknown> {
+  output: T;
+  usage: UsageStats;
+}
+
+export async function reviewWithModelWithUsage<T = unknown>({
   env,
   model,
   prompt,
   maxTokens = 8000,
   schema = RESULT_SCHEMA,
-}: ReviewWithModelParams): Promise<T> {
-  const { output } = await generateText({
+}: ReviewWithModelParams): Promise<ReviewWithModelResult<T>> {
+  const res = await generateText({
     model: languageModel(model, env),
     output: Output.object({ schema: jsonSchema<T>(schema as Parameters<typeof jsonSchema>[0]) }),
     prompt,
     maxOutputTokens: maxTokens,
     maxRetries: 2,
   });
+  return {
+    output: res.output,
+    usage: extractAiSdkUsage(res.totalUsage ?? res.usage),
+  };
+}
+
+export async function reviewWithModel<T = unknown>(params: ReviewWithModelParams): Promise<T> {
+  const { output } = await reviewWithModelWithUsage<T>(params);
   return output;
 }

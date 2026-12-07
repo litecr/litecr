@@ -1,5 +1,5 @@
 // Shared domain types for LiteCR (pure type definitions; zero runtime code or Node-only imports).
-import type { FindingCategory, ReviewRoundMetrics } from './metrics.ts';
+import type { FindingCategory, ReviewRoundMetrics, StageTimings, UsageStats } from './metrics.ts';
 
 export type LogFn = (...args: unknown[]) => void;
 
@@ -325,6 +325,10 @@ export interface ReviewProduceOutput extends ModelReviewOutput {
   diff: string;
   diagram?: DiagramBundle;
   verifyDropped?: number;
+  usage?: UsageStats;
+  estCostUsd?: number | null;
+  stages?: StageTimings;
+  aiAgent?: string;
 }
 
 export type ReviewProduceResult = ReviewProduceSkipped | ReviewProduceOutput;
