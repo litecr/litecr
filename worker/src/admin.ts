@@ -493,6 +493,24 @@ const ADMIN_CSS = `
   .an-err-detail { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; margin-top: 3px; word-break: break-word; }
   .an-hotspot-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
   .an-agent-tag { display: inline-block; margin-top: 3px; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; background: var(--surface2); border: 1px solid var(--border); color: var(--cyan); }
+  .an-signal-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+  @media (max-width: 640px) { .an-signal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .an-signal-stat { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface2); }
+  .an-signal-val { font-size: 16px; font-weight: 700; color: var(--fg); line-height: 1.25; }
+  .an-signal-lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .an-hint-list { display: flex; flex-direction: column; gap: 8px; }
+  .an-hint { padding: 10px 12px; border: 1px solid var(--border); border-left-width: 3px; border-radius: 8px; background: var(--surface2); }
+  .an-hint-warn { border-left-color: var(--danger); }
+  .an-hint-info { border-left-color: var(--warn); }
+  .an-hint-good { border-left-color: var(--ok); }
+  .an-hint-title { font-size: 12.5px; font-weight: 600; color: var(--fg); }
+  .an-hint-detail { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
+  .an-hint-code { margin: 7px 0 0; padding: 7px 9px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--cyan); overflow-x: auto; white-space: pre; }
+  .an-mwb-box { margin-top: 12px; padding: 10px 12px; border: 1px solid rgba(248,113,113,0.35); border-radius: 8px; background: rgba(248,113,113,0.08); }
+  .an-mwb-head { font-size: 12px; font-weight: 600; color: var(--danger); margin-bottom: 6px; }
+  .an-mwb-links { display: flex; flex-wrap: wrap; gap: 6px; }
+  .an-mwb-link { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface); border: 1px solid var(--border); color: var(--fg); text-decoration: none; }
+  .an-mwb-link:hover { border-color: var(--danger); color: var(--danger); }
   .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
   .an-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
   .an-grid-2 .card { margin-bottom: 0; }
@@ -1092,6 +1110,35 @@ function renderDashboardPage(payload: {
         </section>
       </div>
 
+      <div class="an-grid-2">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Review Signal &amp; Verifier Impact</h2>
+              <p class="sub">Noise filtered before posting and severity breakdown by finding category.</p>
+            </div>
+          </div>
+          <div class="an-signal-grid" id="an-signal-stats"></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Category</th><th>Total</th><th>Blocking</th><th>Notes</th><th>Block %</th><th>Avg Score</th></tr></thead>
+              <tbody id="an-signal-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Tuning Hints &amp; Merge Risks</h2>
+              <p class="sub">Actionable suggestions derived from false-positive rate, verifier filtering, and merge hygiene.</p>
+            </div>
+          </div>
+          <div class="an-hint-list" id="an-hints-list"></div>
+          <div id="an-mwb-wrap"></div>
+        </section>
+      </div>
+
       <section class="card">
         <div class="card-head">
           <div>
@@ -1100,6 +1147,7 @@ function renderDashboardPage(payload: {
           </div>
           <select id="an-sort" class="an-select" aria-label="Sort pull requests">
             <option value="recent">Most recent</option>
+            <option value="merged_blocking">Merged w/ blocking first</option>
             <option value="quality_asc">Lowest quality first</option>
             <option value="complexity_desc">Highest complexity</option>
             <option value="rounds_desc">Most review rounds</option>
@@ -2646,6 +2694,157 @@ function renderDashboardPage(payload: {
         }
       }
 
+      function renderAnalyticsSignalAndHints(data) {
+        var s = data.summary || {};
+        var statsEl = document.getElementById('an-signal-stats');
+        if (statsEl) {
+          clearChildren(statsEl);
+          var items = [
+            {
+              val: String(s.verifyDroppedTotal || 0),
+              lbl: s.verifyDropRate !== null && s.verifyDropRate !== undefined
+                ? ('Verifier dropped (' + fmtPct(s.verifyDropRate) + ')')
+                : 'Verifier dropped'
+            },
+            {
+              val: String(s.verifyDowngradedTotal || 0),
+              lbl: s.verifyDowngradeRate !== null && s.verifyDowngradeRate !== undefined
+                ? ('Downgraded (' + fmtPct(s.verifyDowngradeRate) + ')')
+                : 'Downgraded'
+            },
+            {
+              val: s.falsePositiveRate !== null && s.falsePositiveRate !== undefined ? fmtPct(s.falsePositiveRate) : '—',
+              lbl: 'Withdrawn FP (' + (s.withdrawnCount || 0) + ')'
+            },
+            {
+              val: String(s.mergedWithBlockingCount || 0),
+              lbl: s.mergedWithBlockingRate !== null && s.mergedWithBlockingRate !== undefined && s.mergedWithBlockingCount > 0
+                ? ('Merged w/ blocking (' + fmtPct(s.mergedWithBlockingRate) + ')')
+                : 'Merged w/ blocking'
+            }
+          ];
+          items.forEach(function (it, idx) {
+            var box = document.createElement('div');
+            box.className = 'an-signal-stat';
+            var v = document.createElement('div');
+            v.className = 'an-signal-val';
+            if (idx === 3 && (s.mergedWithBlockingCount || 0) > 0) v.style.color = 'var(--danger)';
+            if (idx === 0 && (s.verifyDroppedTotal || 0) > 0) v.style.color = 'var(--ok)';
+            v.textContent = it.val;
+            var l = document.createElement('div');
+            l.className = 'an-signal-lbl';
+            l.textContent = it.lbl;
+            box.appendChild(v);
+            box.appendChild(l);
+            statsEl.appendChild(box);
+          });
+        }
+
+        var sigBody = document.getElementById('an-signal-body');
+        if (sigBody) {
+          clearChildren(sigBody);
+          var rows = data.categorySignal || [];
+          if (!rows.length) {
+            var tr0 = document.createElement('tr');
+            var td0 = document.createElement('td');
+            td0.colSpan = 6;
+            td0.className = 'empty';
+            td0.textContent = 'Category signal populates as live AI reviews run.';
+            tr0.appendChild(td0);
+            sigBody.appendChild(tr0);
+          } else {
+            rows.forEach(function (r) {
+              var tr = document.createElement('tr');
+              var c1 = document.createElement('td'); c1.className = 'mono'; c1.textContent = r.category;
+              var c2 = document.createElement('td'); c2.textContent = String(r.total);
+              var c3 = document.createElement('td');
+              if (r.blocking > 0) {
+                var bp = document.createElement('span');
+                bp.className = 'pill pill-err';
+                bp.textContent = String(r.blocking);
+                c3.appendChild(bp);
+              } else {
+                c3.textContent = '0';
+              }
+              var c4 = document.createElement('td'); c4.textContent = String(r.notes);
+              var c5 = document.createElement('td');
+              c5.textContent = r.blockingShare !== null && r.blockingShare !== undefined ? fmtPct(r.blockingShare) : '—';
+              var c6 = document.createElement('td'); c6.textContent = String(r.avgQualityScore);
+              tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3);
+              tr.appendChild(c4); tr.appendChild(c5); tr.appendChild(c6);
+              sigBody.appendChild(tr);
+            });
+          }
+        }
+
+        var hintsEl = document.getElementById('an-hints-list');
+        if (hintsEl) {
+          clearChildren(hintsEl);
+          var hints = data.tuningHints || [];
+          if (!hints.length) {
+            var empty = document.createElement('div');
+            empty.className = 'kpi-sub';
+            empty.textContent = 'No tuning alerts right now. Suggestions appear automatically as review history accumulates.';
+            hintsEl.appendChild(empty);
+          } else {
+            hints.forEach(function (h) {
+              var item = document.createElement('div');
+              var lvl = h.level === 'warn' ? 'an-hint-warn' : (h.level === 'good' ? 'an-hint-good' : 'an-hint-info');
+              item.className = 'an-hint ' + lvl;
+              var title = document.createElement('div');
+              title.className = 'an-hint-title';
+              title.textContent = h.title || '';
+              var det = document.createElement('div');
+              det.className = 'an-hint-detail';
+              det.textContent = h.detail || '';
+              item.appendChild(title);
+              item.appendChild(det);
+              if (h.configSnippet) {
+                var pre = document.createElement('pre');
+                pre.className = 'an-hint-code';
+                pre.textContent = h.configSnippet;
+                item.appendChild(pre);
+              }
+              hintsEl.appendChild(item);
+            });
+          }
+        }
+
+        var mwbWrap = document.getElementById('an-mwb-wrap');
+        if (mwbWrap) {
+          clearChildren(mwbWrap);
+          var riskyPrs = Array.isArray(data.mergedWithBlockingPrs)
+            ? data.mergedWithBlockingPrs
+            : (data.prs || []).filter(function (p) { return Boolean(p.mergedWithBlocking); });
+          var totalRisky = (s.mergedWithBlockingCount || riskyPrs.length);
+          if (riskyPrs.length) {
+            var box = document.createElement('div');
+            box.className = 'an-mwb-box';
+            var head = document.createElement('div');
+            head.className = 'an-mwb-head';
+            head.textContent = 'Merged with unresolved blocking (' + totalRisky + ')';
+            box.appendChild(head);
+            var links = document.createElement('div');
+            links.className = 'an-mwb-links';
+            riskyPrs.slice(0, 12).forEach(function (p) {
+              var href = safeHttpsUrl(p.reviewUrl) || safeHttpsUrl('https://github.com/' + p.repo + '/pull/' + p.pr);
+              var el = document.createElement(href ? 'a' : 'span');
+              el.className = 'an-mwb-link';
+              if (href) {
+                el.href = href;
+                el.target = '_blank';
+                el.rel = 'noopener noreferrer';
+              }
+              el.title = p.title || '';
+              el.textContent = p.repo + '#' + p.pr;
+              links.appendChild(el);
+            });
+            box.appendChild(links);
+            mwbWrap.appendChild(box);
+          }
+        }
+      }
+
       function renderAnalyticsPrs(data) {
         var tbody = document.getElementById('an-prs-body');
         if (!tbody) return;
@@ -2674,6 +2873,7 @@ function renderDashboardPage(payload: {
         }
         var sort = analyticsState.sortBy;
         list.sort(function (a, b) {
+          if (sort === 'merged_blocking') return (Number(Boolean(b.mergedWithBlocking)) - Number(Boolean(a.mergedWithBlocking))) || (b.lastReviewedAt - a.lastReviewedAt);
           if (sort === 'quality_asc') return (a.qualityScore - b.qualityScore) || (b.lastReviewedAt - a.lastReviewedAt);
           if (sort === 'complexity_desc') return (b.maxComplexity - a.maxComplexity) || ((b.additions + b.deletions) - (a.additions + a.deletions));
           if (sort === 'rounds_desc') return (b.rounds - a.rounds) || (b.lastReviewedAt - a.lastReviewedAt);
@@ -2715,6 +2915,12 @@ function renderDashboardPage(payload: {
           stPill.className = p.prState === 'merged' ? 'pill pill-ok' : (p.prState === 'closed' ? 'pill' : 'pill pill-cyan');
           stPill.textContent = p.prState;
           metaEl.appendChild(stPill);
+          if (p.mergedWithBlocking) {
+            var riskPill = document.createElement('span');
+            riskPill.className = 'pill pill-err';
+            riskPill.textContent = 'merged w/ blocking';
+            metaEl.appendChild(riskPill);
+          }
           tdPr.appendChild(titleEl);
           tdPr.appendChild(metaEl);
 
@@ -2902,7 +3108,9 @@ function renderDashboardPage(payload: {
         var s = data.summary || {};
 
         document.getElementById('an-kpi-prs').textContent = String(s.totalPrs || 0);
-        document.getElementById('an-kpi-prs-sub').textContent = (s.mergedPrs || 0) + ' merged · ' + (s.openPrs || 0) + ' open';
+        var prBits = [(s.mergedPrs || 0) + ' merged', (s.openPrs || 0) + ' open'];
+        if (s.mergedWithBlockingCount > 0) prBits.push(s.mergedWithBlockingCount + ' merged w/ blocking');
+        document.getElementById('an-kpi-prs-sub').textContent = prBits.join(' · ');
         document.getElementById('an-kpi-rounds').textContent = s.totalPrs ? String(s.avgRoundsPerPr) : '—';
         document.getElementById('an-kpi-rounds-sub').textContent = (s.totalRounds || 0) + ' total rounds';
         document.getElementById('an-kpi-clean').textContent = s.totalPrs ? fmtPct(s.firstPassCleanRate) : '—';
@@ -2911,6 +3119,9 @@ function renderDashboardPage(payload: {
         var fixBits = ['P1:' + (s.totalP1 || 0) + ' P2:' + (s.totalP2 || 0) + ' P3:' + (s.totalP3 || 0)];
         if (s.resolutionRate !== null && s.resolutionRate !== undefined) {
           fixBits.push('Fix ' + fmtPct(s.resolutionRate) + ' · FP ' + fmtPct(s.falsePositiveRate));
+        }
+        if ((s.verifyDroppedTotal || 0) + (s.verifyDowngradedTotal || 0) > 0) {
+          fixBits.push('Verifier -' + (s.verifyDroppedTotal || 0) + ' / ↓' + (s.verifyDowngradedTotal || 0));
         }
         document.getElementById('an-kpi-findings-sub').textContent = fixBits.join(' · ');
         document.getElementById('an-kpi-complexity').textContent = s.totalPrs ? (s.avgComplexity + ' / 5') : '—';
@@ -2987,6 +3198,7 @@ function renderDashboardPage(payload: {
         renderAnalyticsGroups(data);
         renderAnalyticsHotspots(data);
         renderAnalyticsOpsAndStages(data);
+        renderAnalyticsSignalAndHints(data);
         renderAnalyticsPrs(data);
       }
 

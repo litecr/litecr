@@ -66,6 +66,11 @@ export interface FileFindingStats {
   p3: number;
 }
 
+export interface CategorySeverityStats {
+  blocking: number;
+  notes: number;
+}
+
 export interface ReviewRoundMetrics {
   prTitle: string;
   prAuthor: string;
@@ -84,10 +89,13 @@ export interface ReviewRoundMetrics {
   p2Count: number;
   p3Count: number;
   categories: Partial<Record<FindingCategory, number>>;
+  categoryBreakdown?: Partial<Record<FindingCategory, CategorySeverityStats>>;
   prevFixed: number;
   prevStillPresent: number;
   prevWithdrawn: number;
   verifyDropped: number;
+  verifyDowngraded?: number;
+  verifyChecked?: number;
   durationMs: number;
   model: string;
   reviewUrl?: string;
@@ -140,10 +148,13 @@ export interface AnalyticsRoundItem {
   p2Count: number;
   p3Count: number;
   categories: Partial<Record<FindingCategory, number>>;
+  categoryBreakdown?: Partial<Record<FindingCategory, CategorySeverityStats>>;
   prevFixed: number;
   prevStillPresent: number;
   prevWithdrawn: number;
   verifyDropped: number;
+  verifyDowngraded: number;
+  verifyChecked: number;
   durationMs: number;
   model: string;
   reviewUrl: string;
@@ -189,6 +200,9 @@ export interface AnalyticsPrItem {
   stillPresentCount: number;
   withdrawnCount: number;
   verifyDropped: number;
+  verifyDowngraded: number;
+  verifyChecked: number;
+  mergedWithBlocking: boolean;
   avgDurationMs: number;
   avgReviewMs: number;
   avgVerifyMs: number;
@@ -202,9 +216,36 @@ export interface AnalyticsPrItem {
   qualityScore: number;
   qualityReasons: string[];
   categories: Partial<Record<FindingCategory, number>>;
+  categoryBreakdown?: Partial<Record<FindingCategory, CategorySeverityStats>>;
   findingFiles?: Record<string, FileFindingStats>;
   reviewUrl: string;
   roundDetails: AnalyticsRoundItem[];
+}
+
+export interface AnalyticsCategorySignalRow {
+  category: FindingCategory;
+  total: number;
+  blocking: number;
+  notes: number;
+  blockingShare: number | null;
+  prs: number;
+  avgQualityScore: number;
+}
+
+export interface AnalyticsTuningHint {
+  level: 'good' | 'info' | 'warn';
+  title: string;
+  detail: string;
+  configSnippet?: string;
+}
+
+export interface AnalyticsMergedBlockingPr {
+  repo: string;
+  pr: number;
+  title: string;
+  author: string;
+  mergedAt: number | null;
+  reviewUrl: string;
 }
 
 export interface AnalyticsTrendPoint {
@@ -310,6 +351,12 @@ export interface AnalyticsSummary {
   resolutionRate: number | null; // fixed / (fixed + stillPresent + withdrawn)
   falsePositiveRate: number | null; // withdrawn / (fixed + stillPresent + withdrawn)
   verifyDroppedTotal: number;
+  verifyDowngradedTotal: number;
+  verifyCheckedTotal: number;
+  verifyDropRate: number | null;
+  verifyDowngradeRate: number | null;
+  mergedWithBlockingCount: number;
+  mergedWithBlockingRate: number | null;
   avgComplexity: number;
   avgEstReviewMinutes: number;
   totalEstReviewMinutes: number;
@@ -338,6 +385,9 @@ export interface AnalyticsResponse {
   complexityDistribution: Record<ComplexityLevel, number>;
   gradeDistribution: Record<QualityGrade, number>;
   categoryDistribution: Array<{ category: FindingCategory; count: number }>;
+  categorySignal: AnalyticsCategorySignalRow[];
+  tuningHints: AnalyticsTuningHint[];
+  mergedWithBlockingPrs: AnalyticsMergedBlockingPr[];
   trend: AnalyticsTrendPoint[];
   byRepo: AnalyticsGroupRow[];
   byAuthor: AnalyticsGroupRow[];
@@ -694,6 +744,120 @@ export function sanitizeFindingFiles(raw: unknown): Record<string, FileFindingSt
   return out;
 }
 
+export function sanitizeCategoryBreakdown(raw: unknown): Partial<Record<FindingCategory, CategorySeverityStats>> {
+  const out: Partial<Record<FindingCategory, CategorySeverityStats>> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const cat = normalizeCategory(k);
+    const o = v as Record<string, unknown>;
+    const blocking = clampInt(Number(o.blocking) || 0, 0, 1000);
+    const notes = clampInt(Number(o.notes) || 0, 0, 1000);
+    if (blocking + notes <= 0) continue;
+    const prev = out[cat];
+    if (prev) {
+      prev.blocking = Math.min(1000, prev.blocking + blocking);
+      prev.notes = Math.min(1000, prev.notes + notes);
+    } else {
+      out[cat] = { blocking, notes };
+    }
+  }
+  return out;
+}
+
+/** True when a merged PR still had unresolved blocking issues on its latest reviewed round. */
+export function isMergedWithBlocking(pr: {
+  prState: PrLifecycleState | string;
+  latestVerdict: ReviewVerdict | string;
+  roundDetails?: ReadonlyArray<Pick<AnalyticsRoundItem, 'verdict' | 'blockingCount'>>;
+}): boolean {
+  if (normalizePrState(pr.prState) !== 'merged') return false;
+  if (normalizeVerdict(pr.latestVerdict) === 'blocking') return true;
+  const lastRound = pr.roundDetails && pr.roundDetails.length ? pr.roundDetails[pr.roundDetails.length - 1] : null;
+  if (!lastRound) return false;
+  return lastRound.verdict === 'blocking' || lastRound.blockingCount > 0;
+}
+
+/** Deterministic, data-backed review quality & configuration tuning hints. */
+export function buildTuningHints(args: {
+  summary: AnalyticsSummary;
+  categorySignal: readonly AnalyticsCategorySignalRow[];
+  opsHealth: AnalyticsOpsHealth;
+}): AnalyticsTuningHint[] {
+  const hints: AnalyticsTuningHint[] = [];
+  const { summary, categorySignal, opsHealth } = args;
+
+  if (summary.mergedWithBlockingCount > 0) {
+    const pct = summary.mergedWithBlockingRate !== null ? ` (${Math.round(summary.mergedWithBlockingRate * 100)}% of merged PRs)` : '';
+    hints.push({
+      level: 'warn',
+      title: `${summary.mergedWithBlockingCount} PR${summary.mergedWithBlockingCount === 1 ? '' : 's'} merged with unresolved blocking findings`,
+      detail: `${summary.mergedWithBlockingCount} merged PR${summary.mergedWithBlockingCount === 1 ? '' : 's'}${pct} still had blocking issues on the latest review round. Enable GitHub branch protection requiring the pr-review-bot check to pass before merge.`,
+    });
+  }
+
+  if (summary.falsePositiveRate !== null && summary.falsePositiveRate >= 0.2 && summary.withdrawnCount >= 3) {
+    const pct = Math.round(summary.falsePositiveRate * 100);
+    hints.push({
+      level: 'warn',
+      title: `Elevated false-positive withdrawal rate (${pct}%)`,
+      detail: `${summary.withdrawnCount} finding${summary.withdrawnCount === 1 ? '' : 's'} were withdrawn on follow-up rounds. Enable full verifier cross-checking or add repo-specific boundaries in .github/review-bot.yml.`,
+      configSnippet: `verify: all\npath_instructions:\n  - path: "**"\n    instructions: |\n      Only flag high-confidence bugs and regressions; skip stylistic nits.`,
+    });
+  }
+
+  const totalP = summary.totalP1 + summary.totalP2 + summary.totalP3;
+  if (summary.totalP3 >= 10 && totalP > 0 && summary.totalP3 / totalP >= 0.65 && (summary.resolutionRate === null || summary.resolutionRate < 0.45)) {
+    const p3Pct = Math.round((summary.totalP3 / totalP) * 100);
+    hints.push({
+      level: 'info',
+      title: `Low-priority P3 notes dominate review output (${p3Pct}%)`,
+      detail: `${summary.totalP3} of ${totalP} findings are P3 notes while fix rate is ${summary.resolutionRate !== null ? Math.round(summary.resolutionRate * 100) + '%' : 'unmeasured'}. Tighten review noise by excluding generated or docs paths in .github/review-bot.yml.`,
+      configSnippet: `path_filters:\n  - "!**/*.md"\n  - "!**/fixtures/**"`,
+    });
+  }
+
+  const topNoisyCategory = categorySignal.find(c => c.total >= 8 && c.blockingShare !== null && c.blockingShare <= 0.15);
+  if (topNoisyCategory) {
+    hints.push({
+      level: 'info',
+      title: `Most "${topNoisyCategory.category}" findings are non-blocking (${topNoisyCategory.notes}/${topNoisyCategory.total})`,
+      detail: `Only ${Math.round((topNoisyCategory.blockingShare || 0) * 100)}% of ${topNoisyCategory.category} comments are blocking. If reviewers ignore them, consider narrowing ${topNoisyCategory.category} guidance in .github/review-bot.yml.`,
+    });
+  }
+
+  const prevented = summary.verifyDroppedTotal + summary.verifyDowngradedTotal;
+  if (prevented >= 2) {
+    const parts: string[] = [];
+    if (summary.verifyDroppedTotal > 0) parts.push(`${summary.verifyDroppedTotal} false positive${summary.verifyDroppedTotal === 1 ? '' : 's'} dropped`);
+    if (summary.verifyDowngradedTotal > 0) parts.push(`${summary.verifyDowngradedTotal} over-stated blocker${summary.verifyDowngradedTotal === 1 ? '' : 's'} downgraded`);
+    const checkedText = summary.verifyCheckedTotal > 0 ? ` across ${summary.verifyCheckedTotal} verified candidates` : '';
+    hints.push({
+      level: 'good',
+      title: `Verifier filtered ${prevented} noisy finding${prevented === 1 ? '' : 's'} before posting`,
+      detail: `Independent verification recorded ${parts.join(' and ')}${checkedText}, keeping low-confidence comments off GitHub PRs.`,
+    });
+  }
+
+  if (opsHealth.available && opsHealth.rateLimitErrors >= 2) {
+    hints.push({
+      level: 'warn',
+      title: `${opsHealth.rateLimitErrors} upstream 429 rate-limit errors in window`,
+      detail: `Review tasks hit provider throttling ${opsHealth.rateLimitErrors} times. Consider lowering runner concurrency or configuring a fallback model/provider.`,
+    });
+  }
+
+  if (!hints.length && summary.totalPrs >= 3 && summary.firstPassCleanRate >= 0.7 && (summary.falsePositiveRate === null || summary.falsePositiveRate < 0.1)) {
+    hints.push({
+      level: 'good',
+      title: 'Review signal looks healthy',
+      detail: `${Math.round(summary.firstPassCleanRate * 100)}% first-pass clean rate with low noise and zero merged-with-blocking PRs in this window.`,
+    });
+  }
+
+  return hints.slice(0, 5);
+}
+
 export interface BuildReviewRoundMetricsArgs {
   pr: Pick<GitHubPullRequest, 'title' | 'user'>;
   head: string;
@@ -703,6 +867,8 @@ export interface BuildReviewRoundMetricsArgs {
   previous?: readonly PreviousStatusEntry[];
   verdict: ReviewVerdict;
   verifyDropped?: number;
+  verifyDowngraded?: number;
+  verifyChecked?: number;
   durationMs?: number;
   model?: string;
   reviewUrl?: string;
@@ -728,6 +894,7 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
   let p2Count = 0;
   let p3Count = 0;
   const categories: Partial<Record<FindingCategory, number>> = {};
+  const categoryBreakdown: Partial<Record<FindingCategory, CategorySeverityStats>> = {};
   const findingFiles: Record<string, FileFindingStats> = {};
 
   for (const c of args.comments) {
@@ -740,6 +907,10 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
     else p3Count++;
     const cat = normalizeCategory(c.category);
     categories[cat] = (categories[cat] || 0) + 1;
+    const cb = categoryBreakdown[cat] || { blocking: 0, notes: 0 };
+    if (sev === 'blocking') cb.blocking++;
+    else cb.notes++;
+    categoryBreakdown[cat] = cb;
     if (c.path) recordFileFinding(findingFiles, c.path, sev, prio);
   }
 
@@ -767,6 +938,13 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
   const diagramMs = clampInt(Number(args.stages?.diagramMs) || 0, 0, 4 * 3600 * 1000);
   const aiAgent = String(args.aiAgent || '').trim().slice(0, 60);
 
+  const verifyDropped = clampInt(args.verifyDropped || 0, 0, 1000);
+  const verifyDowngraded = clampInt(args.verifyDowngraded || 0, 0, 1000);
+  const rawVerifyChecked = clampInt(args.verifyChecked || 0, 0, 2000);
+  const verifyChecked = rawVerifyChecked > 0
+    ? Math.max(rawVerifyChecked, verifyDropped + verifyDowngraded)
+    : 0;
+
   return {
     prTitle: String(args.pr?.title || '').trim().slice(0, 300),
     prAuthor: String(args.pr?.user?.login || '').trim().toLowerCase().slice(0, 100),
@@ -785,10 +963,13 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
     p2Count,
     p3Count,
     categories,
+    categoryBreakdown,
     prevFixed,
     prevStillPresent,
     prevWithdrawn,
-    verifyDropped: clampInt(args.verifyDropped || 0, 0, 1000),
+    verifyDropped,
+    verifyDowngraded,
+    verifyChecked,
     durationMs: clampInt(args.durationMs || 0, 0, 4 * 3600 * 1000),
     model,
     ...(args.reviewUrl ? { reviewUrl: String(args.reviewUrl).slice(0, 300) } : {}),
@@ -853,7 +1034,14 @@ export function sanitizeReviewRoundMetrics(raw: unknown): ReviewRoundMetrics | n
   const verifyMs = clampInt(Number(r.verifyMs) || 0, 0, 4 * 3600 * 1000);
   const diagramMs = clampInt(Number(r.diagramMs) || 0, 0, 4 * 3600 * 1000);
   const findingFiles = sanitizeFindingFiles(r.findingFiles);
+  const categoryBreakdown = sanitizeCategoryBreakdown(r.categoryBreakdown);
   const aiAgent = String(r.aiAgent ?? '').trim().slice(0, 60);
+  const verifyDropped = clampInt(Number(r.verifyDropped) || 0, 0, 1000);
+  const verifyDowngraded = clampInt(Number(r.verifyDowngraded) || 0, 0, 1000);
+  const rawVerifyChecked = clampInt(Number(r.verifyChecked) || 0, 0, 2000);
+  const verifyChecked = rawVerifyChecked > 0
+    ? Math.max(rawVerifyChecked, verifyDropped + verifyDowngraded)
+    : 0;
 
   return {
     prTitle: String(r.prTitle ?? '').trim().slice(0, 300),
@@ -873,10 +1061,13 @@ export function sanitizeReviewRoundMetrics(raw: unknown): ReviewRoundMetrics | n
     p2Count: clampInt(Number(r.p2Count) || 0, 0, 1000),
     p3Count: clampInt(Number(r.p3Count) || 0, 0, 1000),
     categories,
+    categoryBreakdown,
     prevFixed: clampInt(Number(r.prevFixed) || 0, 0, 1000),
     prevStillPresent: clampInt(Number(r.prevStillPresent) || 0, 0, 1000),
     prevWithdrawn: clampInt(Number(r.prevWithdrawn) || 0, 0, 1000),
-    verifyDropped: clampInt(Number(r.verifyDropped) || 0, 0, 1000),
+    verifyDropped,
+    verifyDowngraded,
+    verifyChecked,
     durationMs: clampInt(Number(r.durationMs) || 0, 0, 4 * 3600 * 1000),
     model,
     ...(safeReviewUrl ? { reviewUrl: safeReviewUrl } : {}),
@@ -1133,6 +1324,10 @@ export function serializeAnalyticsCsv(prs: readonly AnalyticsPrItem[]): string {
     'fixed_count',
     'still_present_count',
     'withdrawn_count',
+    'verify_dropped',
+    'verify_downgraded',
+    'verify_checked',
+    'merged_with_blocking',
     'input_tokens',
     'output_tokens',
     'cache_read_tokens',
@@ -1175,6 +1370,10 @@ export function serializeAnalyticsCsv(prs: readonly AnalyticsPrItem[]): string {
       p.fixedCount,
       p.stillPresentCount,
       p.withdrawnCount,
+      p.verifyDropped,
+      p.verifyDowngraded,
+      p.verifyChecked,
+      p.mergedWithBlocking ? 'true' : 'false',
       p.totalInputTokens,
       p.totalOutputTokens,
       p.totalCacheReadTokens,
