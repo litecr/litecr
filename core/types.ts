@@ -325,6 +325,8 @@ export interface ReviewProduceOutput extends ModelReviewOutput {
   diff: string;
   diagram?: DiagramBundle;
   verifyDropped?: number;
+  verifyDowngraded?: number;
+  verifyChecked?: number;
   usage?: UsageStats;
   estCostUsd?: number | null;
   stages?: StageTimings;

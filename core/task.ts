@@ -210,6 +210,8 @@ export async function runReviewTask(
     previous: result.previous,
     verdict,
     verifyDropped: produced.verifyDropped,
+    verifyDowngraded: produced.verifyDowngraded,
+    verifyChecked: produced.verifyChecked,
     durationMs: Date.now() - startedAt,
     model: config.model,
     reviewUrl: posted.html_url,

@@ -265,6 +265,8 @@ function review(
     const parsed = parseResult<ModelReviewOutput>(mainRun.output);
     let finalResult = parsed;
     let verifyDropped = 0;
+    let verifyDowngraded = 0;
+    let verifyChecked = 0;
     let verifyMs = 0;
 
     const verifyMode = resolveVerifyMode(config, repoConfig);
@@ -295,6 +297,8 @@ function review(
             || (previous?.unlistedOpen || 0) > 0;
           const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates, { hasOpenPrevious });
           verifyDropped = stats.dropped;
+          verifyDowngraded = stats.downgraded;
+          verifyChecked = stats.checked;
           log(
             `verifier (${verifyMode}): checked ${stats.checked}, kept ${stats.kept}, downgraded ${stats.downgraded}, dropped ${stats.dropped}`
             + (stats.strippedSuggestions ? `, stripped ${stats.strippedSuggestions} suggestion(s)` : ''),
@@ -403,6 +407,8 @@ function review(
       ...finalResult,
       ...(diagram ? { diagram } : {}),
       ...(verifyDropped ? { verifyDropped } : {}),
+      ...(verifyDowngraded ? { verifyDowngraded } : {}),
+      ...(verifyChecked ? { verifyChecked } : {}),
       usage: totalUsage,
       estCostUsd: hasStageCost ? Number(stageCostSum.toFixed(6)) : null,
       stages: { reviewMs, verifyMs, diagramMs },
