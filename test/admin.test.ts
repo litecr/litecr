@@ -91,6 +91,7 @@ function sampleHubState(
         ADMIN_USERS: eff.adminUsers.join(', '),
         PROVIDER: eff.provider,
         NOTIFY_WEBHOOK: eff.notifyWebhook,
+        WEEKLY_DIGEST: eff.weeklyDigest,
         ANTHROPIC_BASE_URL: overrides.ANTHROPIC_BASE_URL ?? defaults.ANTHROPIC_BASE_URL,
         OPENAI_BASE_URL: overrides.OPENAI_BASE_URL ?? defaults.OPENAI_BASE_URL,
         GOOGLE_BASE_URL: overrides.GOOGLE_BASE_URL ?? defaults.GOOGLE_BASE_URL,

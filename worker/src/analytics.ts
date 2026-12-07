@@ -1,6 +1,7 @@
 // Persistent PR review analytics storage, aggregation, and 30-day GitHub GraphQL backfill
 // inside the Hub Durable Object's SQLite database.
 import {
+  buildRuleSuggestions,
   buildTuningHints,
   classifyPrSizeBucket,
   computePercentile,
@@ -1811,8 +1812,17 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     .sort((a, b) => b.count - a.count);
 
   const categorySignal = aggregateCategorySignal(prs);
+  const hotspots = aggregateHotspots(prs);
   const opsHealth = queryOpsHealth(sql, { days, repo: repoFilter, now });
   const tuningHints = buildTuningHints({ summary, categorySignal, opsHealth, byPrSize });
+  const ruleSuggestions = buildRuleSuggestions({
+    days,
+    repo: repoFilter,
+    summary,
+    hotspots,
+    categorySignal,
+    byPrSize,
+  });
   const mergedWithBlockingPrs: AnalyticsMergedBlockingPr[] = prs
     .filter(p => p.mergedWithBlocking)
     .slice(0, 20)
@@ -1847,6 +1857,7 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     categoryDistribution,
     categorySignal,
     tuningHints,
+    ruleSuggestions,
     mergedWithBlockingPrs,
     cycleTime,
     byPrSize,
@@ -1855,7 +1866,7 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     byAuthor: aggregateGroups(prs, p => p.author),
     byAgent: aggregateGroups(prs, p => p.aiAgent || 'Human'),
     byModel: aggregateModels(prs),
-    hotspots: aggregateHotspots(prs),
+    hotspots,
     opsHealth,
     prs: returnedPrs,
     prsTruncated,

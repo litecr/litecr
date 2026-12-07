@@ -22,6 +22,7 @@ export interface WorkerEnvVars {
   GITHUB_OAUTH_CLIENT_SECRET?: string;
   SETUP_ENABLED?: string;
   NOTIFY_WEBHOOK?: string;
+  WEEKLY_DIGEST?: string;
   ANTHROPIC_API_KEY?: string;
   ANTHROPIC_BASE_URL?: string;
   GOOGLE_GENERATIVE_AI_API_KEY?: string;
@@ -114,6 +115,7 @@ export interface WorkerSettings {
   diagrams: boolean;
   diagramBranch: string;
   notifyWebhook: string;
+  weeklyDigest: string;
 }
 
 export interface RuntimeSettingsOverrides {
@@ -125,6 +127,7 @@ export interface RuntimeSettingsOverrides {
   DIAGRAM_BRANCH?: string;
   PROVIDER?: string;
   NOTIFY_WEBHOOK?: string;
+  WEEKLY_DIGEST?: string;
   ANTHROPIC_BASE_URL?: string;
   OPENAI_BASE_URL?: string;
   GOOGLE_BASE_URL?: string;
@@ -140,6 +143,7 @@ export interface EffectiveAdminSettings {
   DIAGRAM_BRANCH: string;
   PROVIDER: string;
   NOTIFY_WEBHOOK: string;
+  WEEKLY_DIGEST: string;
   ANTHROPIC_BASE_URL: string;
   OPENAI_BASE_URL: string;
   GOOGLE_BASE_URL: string;
@@ -155,6 +159,7 @@ export const OVERRIDE_KEYS = [
   'DIAGRAM_BRANCH',
   'PROVIDER',
   'NOTIFY_WEBHOOK',
+  'WEEKLY_DIGEST',
   'ANTHROPIC_BASE_URL',
   'OPENAI_BASE_URL',
   'GOOGLE_BASE_URL',
@@ -380,6 +385,62 @@ export function validateNotifyWebhook(raw: unknown): string {
   return validateHttpsEndpoint('NOTIFY_WEBHOOK', raw);
 }
 
+const WEEKLY_DIGEST_DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
+const WEEKLY_DIGEST_RE = /^(sun|mon|tue|wed|thu|fri|sat)-([01]\d|2[0-3])$/i;
+export const WEEKLY_DIGEST_GRACE_MS = 6 * 3600 * 1000;
+
+export function validateWeeklyDigest(raw: unknown): string {
+  const trimmed = String(raw ?? '').trim().toLowerCase();
+  if (!trimmed || trimmed === 'off') return 'off';
+  const m = WEEKLY_DIGEST_RE.exec(trimmed);
+  if (!m) {
+    throw new Error('WEEKLY_DIGEST must be "off" or "<day>-<HH>" in UTC (e.g. "mon-09", "fri-16")');
+  }
+  return `${m[1]!.toLowerCase()}-${m[2]!}`;
+}
+
+export function parseWeeklyDigestSchedule(spec: unknown): { day: number; hour: number; dayName: string } | null {
+  const trimmed = String(spec ?? '').trim().toLowerCase();
+  const m = WEEKLY_DIGEST_RE.exec(trimmed);
+  if (!m) return null;
+  const dayName = m[1]!.toLowerCase();
+  const day = WEEKLY_DIGEST_DAYS.indexOf(dayName as (typeof WEEKLY_DIGEST_DAYS)[number]);
+  const hour = Number(m[2]);
+  if (day < 0 || !Number.isInteger(hour) || hour < 0 || hour > 23) return null;
+  return { day, hour, dayName };
+}
+
+export interface WeeklyDigestSlotEval {
+  due: boolean;
+  slotKey: string;
+  slotMs: number;
+  elapsedMs: number;
+}
+
+/**
+ * Evaluates whether a configured UTC weekly digest schedule (`<day>-<HH>`) should fire at `nowMs`.
+ * Uses the most recent slot occurrence <= `nowMs` with a 6-hour catch-up window and UTC slot-key
+ * deduplication so cron jitter/restarts never double-send and mid-week enablement never surprise-fires.
+ */
+export function evaluateWeeklyDigestSlot(
+  spec: unknown,
+  nowMs: number,
+  lastSentSlotKey?: string | null,
+  graceMs = WEEKLY_DIGEST_GRACE_MS,
+): WeeklyDigestSlotEval | null {
+  const parsed = parseWeeklyDigestSchedule(spec);
+  if (!parsed || !Number.isFinite(nowMs)) return null;
+  const d = new Date(nowMs);
+  const todaySlotMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), parsed.hour, 0, 0, 0);
+  const dayDiff = (d.getUTCDay() - parsed.day + 7) % 7;
+  let slotMs = todaySlotMs - dayDiff * 86_400_000;
+  if (slotMs > nowMs) slotMs -= 7 * 86_400_000;
+  const elapsedMs = nowMs - slotMs;
+  const slotKey = new Date(slotMs).toISOString().slice(0, 13) + 'Z';
+  const due = elapsedMs >= 0 && elapsedMs < graceMs && String(lastSentSlotKey || '') !== slotKey;
+  return { due, slotKey, slotMs, elapsedMs };
+}
+
 export function validateAiBaseUrl(field: AiBaseUrlKey, raw: unknown): string {
   return validateHttpsEndpoint(field, raw);
 }
@@ -499,6 +560,8 @@ export function envDefaultsSnapshot(env: WorkerEnvVars): EffectiveAdminSettings 
   let allowedOwners = '';
   try { allowedOwners = validateAllowedOwners(env.ALLOWED_OWNERS); }
   catch { allowedOwners = String(env.ALLOWED_OWNERS || '').trim(); }
+  let weeklyDigest = 'off';
+  try { weeklyDigest = validateWeeklyDigest(env.WEEKLY_DIGEST); } catch {}
   return {
     CHECK: check,
     REVIEW_AUTHORS: logins(env.REVIEW_AUTHORS).join(', '),
@@ -508,6 +571,7 @@ export function envDefaultsSnapshot(env: WorkerEnvVars): EffectiveAdminSettings 
     DIAGRAM_BRANCH: diagramBranch,
     PROVIDER: normalizeProviderForCompare(env.PROVIDER || '{"type":"worker"}'),
     NOTIFY_WEBHOOK: String(env.NOTIFY_WEBHOOK || '').trim(),
+    WEEKLY_DIGEST: weeklyDigest,
     ANTHROPIC_BASE_URL: String(env.ANTHROPIC_BASE_URL || '').trim(),
     OPENAI_BASE_URL: String(env.OPENAI_BASE_URL || '').trim(),
     GOOGLE_BASE_URL: String(env.GOOGLE_BASE_URL || '').trim(),
@@ -543,6 +607,9 @@ export function sanitizeStoredOverrides(raw: unknown): RuntimeSettingsOverrides 
   }
   if (typeof obj.NOTIFY_WEBHOOK === 'string') {
     try { out.NOTIFY_WEBHOOK = validateNotifyWebhook(obj.NOTIFY_WEBHOOK); } catch {}
+  }
+  if (typeof obj.WEEKLY_DIGEST === 'string') {
+    try { out.WEEKLY_DIGEST = validateWeeklyDigest(obj.WEEKLY_DIGEST); } catch {}
   }
   for (const key of AI_BASE_URL_KEYS) {
     if (typeof obj[key] === 'string') {
@@ -665,6 +732,15 @@ export function mergeValidatedOverrides(
     }
   }
 
+  if ('WEEKLY_DIGEST' in patch) {
+    if (patch.WEEKLY_DIGEST === null) delete next.WEEKLY_DIGEST;
+    else {
+      const v = validateWeeklyDigest(patch.WEEKLY_DIGEST);
+      if (v === defaults.WEEKLY_DIGEST) delete next.WEEKLY_DIGEST;
+      else next.WEEKLY_DIGEST = v;
+    }
+  }
+
   for (const key of AI_BASE_URL_KEYS) {
     if (!(key in patch)) continue;
     if (patch[key] === null) delete next[key];
@@ -687,6 +763,8 @@ export function settings(env: WorkerEnvVars, overrides?: RuntimeSettingsOverride
   if (!eff.BOT_SLUG) throw new Error('BOT_SLUG is not set');
   const diagrams = parseDiagramFlag(eff.DIAGRAMS);
   const diagramBranch = validateDiagramBranch(eff.DIAGRAM_BRANCH || DEFAULT_DIAGRAM_BRANCH);
+  let weeklyDigest = 'off';
+  try { weeklyDigest = validateWeeklyDigest(eff.WEEKLY_DIGEST); } catch {}
   return {
     bot: eff.BOT_SLUG,
     command: `@${eff.BOT_SLUG} review`,
@@ -700,6 +778,7 @@ export function settings(env: WorkerEnvVars, overrides?: RuntimeSettingsOverride
     diagrams,
     diagramBranch,
     notifyWebhook: String(eff.NOTIFY_WEBHOOK || '').trim(),
+    weeklyDigest,
   };
 }
 

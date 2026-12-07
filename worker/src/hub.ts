@@ -14,6 +14,7 @@ import {
   AI_BASE_URL_KEYS,
   AI_SECRET_KEYS,
   envDefaultsSnapshot,
+  evaluateWeeklyDigestSlot,
   graphqlAuthorAllowed,
   isAppOwnerCacheFresh,
   isOwnerAllowed,
@@ -59,7 +60,13 @@ import {
   recordReviewRound,
 } from './analytics.ts';
 import type { PrLifecycleEvent } from './events.ts';
-import { detectCodingAgent, normalizeVerdict, sanitizeReviewRoundMetrics } from '../../core/metrics.ts';
+import {
+  buildWeeklyDigest,
+  detectCodingAgent,
+  normalizeVerdict,
+  sanitizeReviewRoundMetrics,
+  type AnalyticsDigestReport,
+} from '../../core/metrics.ts';
 import { github } from '../../core/github.ts';
 import { runReviewTask, runControlTask } from '../../core/task.ts';
 import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.ts';
@@ -515,6 +522,7 @@ export class Hub extends DurableObject<WorkerEnv> {
         DIAGRAM_BRANCH: this.cfg.diagramBranch,
         PROVIDER: this.cfg.provider,
         NOTIFY_WEBHOOK: this.cfg.notifyWebhook,
+        WEEKLY_DIGEST: this.cfg.weeklyDigest,
         ANTHROPIC_BASE_URL: this.overrides.ANTHROPIC_BASE_URL ?? defaults.ANTHROPIC_BASE_URL,
         OPENAI_BASE_URL: this.overrides.OPENAI_BASE_URL ?? defaults.OPENAI_BASE_URL,
         GOOGLE_BASE_URL: this.overrides.GOOGLE_BASE_URL ?? defaults.GOOGLE_BASE_URL,
@@ -736,6 +744,9 @@ export class Hub extends DurableObject<WorkerEnv> {
       return updated ? new Response('updated', { status: 202 }) : new Response(null, { status: 204 });
     }
     if (p === '/reconcile') { const n = await this.reconcile(); return Response.json({ created: n }); }
+    if (p === '/digest/tick' && req.method === 'POST') {
+      return Response.json(await this.maybeSendWeeklyDigest());
+    }
     if (p === '/admin/analytics' && req.method === 'GET') {
       const daysParam = url.searchParams.get('days');
       const days = daysParam !== null && daysParam !== '' ? Number(daysParam) : 30;
@@ -745,6 +756,57 @@ export class Hub extends DurableObject<WorkerEnv> {
       const limitParam = url.searchParams.get('limit');
       const maxPrs = limitParam !== null && limitParam !== '' ? Number(limitParam) : undefined;
       return Response.json(queryAnalytics(this.sql, { days, repo, author, agent, maxPrs }));
+    }
+    if (p === '/admin/analytics/digest' && req.method === 'GET') {
+      const daysParam = url.searchParams.get('days');
+      const rawDays = daysParam !== null && daysParam !== '' ? Number(daysParam) : 7;
+      const days = Number.isFinite(rawDays) ? Math.max(0, Math.min(365, Math.round(rawDays))) : 7;
+      const repo = (url.searchParams.get('repo') || '').trim();
+      const dashboardUrl = (url.searchParams.get('dashboardUrl') || '').trim();
+      const analytics = queryAnalytics(this.sql, { days, repo, maxPrs: 1 });
+      const digest = buildWeeklyDigest(analytics, {
+        botName: this.cfg.bot,
+        ...(dashboardUrl ? { dashboardUrl } : {}),
+      });
+      const lastSentAtRaw = Number(this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'weekly_digest_last_sent_at'`).toArray()[0]?.v || 0);
+      const lastSentSlot = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'weekly_digest_last_slot'`).toArray()[0]?.v || '';
+      return Response.json({
+        digest,
+        schedule: this.cfg.weeklyDigest,
+        webhookConfigured: Boolean(this.cfg.notifyWebhook),
+        lastSentAt: lastSentAtRaw > 0 ? lastSentAtRaw : null,
+        lastSentSlot: lastSentSlot || null,
+      });
+    }
+    if (p === '/admin/analytics/digest' && req.method === 'POST') {
+      let body: { days?: number; repo?: string; dashboardUrl?: string } = {};
+      try { body = await req.json<{ days?: number; repo?: string; dashboardUrl?: string }>(); } catch {}
+      if (!this.cfg.notifyWebhook) {
+        return Response.json({ error: 'NOTIFY_WEBHOOK is not configured. Add a webhook URL in Settings first.' }, { status: 400 });
+      }
+      const rawDays = body?.days !== undefined ? Number(body.days) : 7;
+      const days = Number.isFinite(rawDays) ? Math.max(0, Math.min(365, Math.round(rawDays))) : 7;
+      const repo = typeof body?.repo === 'string' ? body.repo.trim() : '';
+      const dashboardUrl = typeof body?.dashboardUrl === 'string' ? body.dashboardUrl.trim() : '';
+      const analytics = queryAnalytics(this.sql, { days, repo, maxPrs: 1 });
+      const digest = buildWeeklyDigest(analytics, {
+        botName: this.cfg.bot,
+        ...(dashboardUrl ? { dashboardUrl } : {}),
+      });
+      try {
+        const res = await fetch(this.cfg.notifyWebhook, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: digest.text }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) {
+          return Response.json({ error: `Webhook returned HTTP ${res.status}` }, { status: 502 });
+        }
+        return Response.json({ ok: true, status: res.status, digest });
+      } catch (err) {
+        return Response.json({ error: `Webhook request failed: ${err instanceof Error ? err.message : String(err)}` }, { status: 502 });
+      }
     }
     if (p === '/admin/analytics/backfill' && req.method === 'POST') {
       let body: { days?: number } = {};
@@ -1763,7 +1825,50 @@ export class Hub extends DurableObject<WorkerEnv> {
     };
   }
 
-  // ---------- notifications ----------
+  // ---------- notifications & weekly digest ----------
+  /** Sends the scheduled 7-day analytics digest over NOTIFY_WEBHOOK once per UTC weekly slot. */
+  async maybeSendWeeklyDigest(nowMs = Date.now()): Promise<{
+    sent: boolean;
+    reason: string;
+    slotKey?: string;
+    status?: number;
+    digest?: AnalyticsDigestReport;
+  }> {
+    if (!this.cfg.weeklyDigest || this.cfg.weeklyDigest === 'off') {
+      return { sent: false, reason: 'disabled' };
+    }
+    if (!this.cfg.notifyWebhook) {
+      return { sent: false, reason: 'no_webhook' };
+    }
+    const lastSlot = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'weekly_digest_last_slot'`).toArray()[0]?.v || '';
+    const slot = evaluateWeeklyDigestSlot(this.cfg.weeklyDigest, nowMs, lastSlot);
+    if (!slot || !slot.due) {
+      return { sent: false, reason: 'not_due', ...(slot ? { slotKey: slot.slotKey } : {}) };
+    }
+    const analytics = queryAnalytics(this.sql, { days: 7, maxPrs: 1 }, nowMs);
+    if (analytics.summary.totalPrs === 0) {
+      this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('weekly_digest_last_slot', ?)`, slot.slotKey);
+      return { sent: false, reason: 'no_activity', slotKey: slot.slotKey };
+    }
+    const digest = buildWeeklyDigest(analytics, { botName: this.cfg.bot });
+    try {
+      const res = await fetch(this.cfg.notifyWebhook, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: digest.text }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) {
+        return { sent: false, reason: 'webhook_error', status: res.status, slotKey: slot.slotKey };
+      }
+      this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('weekly_digest_last_slot', ?)`, slot.slotKey);
+      this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('weekly_digest_last_sent_at', ?)`, String(nowMs));
+      return { sent: true, reason: 'sent', slotKey: slot.slotKey, status: res.status, digest };
+    } catch {
+      return { sent: false, reason: 'webhook_error', slotKey: slot.slotKey };
+    }
+  }
+
   /** With a key, the same problem is reported at most once an hour. */
   notify(text: string, key?: string): void {
     if (key) {
