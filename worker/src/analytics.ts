@@ -1277,6 +1277,7 @@ function aggregateCycleTime(prs: readonly AnalyticsPrItem[]): {
   medianTtfrMinutes: number | null;
 } {
   const ttfrMs: number[] = [];
+  const ttfrMergedMs: number[] = [];
   const reviewReworkMs: number[] = [];
   const fixMs: number[] = [];
   const waitToMergeMs: number[] = [];
@@ -1290,6 +1291,9 @@ function aggregateCycleTime(prs: readonly AnalyticsPrItem[]): {
       fixMs.push(p.fixHours * 3_600_000);
     }
     if (p.prState === 'merged' && p.mergedAt !== null && p.mergedAt > 0) {
+      if (p.prCreatedAt !== null && p.prCreatedAt > 0 && p.firstReviewedAt >= p.prCreatedAt) {
+        ttfrMergedMs.push(p.firstReviewedAt - p.prCreatedAt);
+      }
       if (p.firstReviewedAt > 0 && p.lastReviewedAt >= p.firstReviewedAt) {
         reviewReworkMs.push(p.lastReviewedAt - p.firstReviewedAt);
       }
@@ -1309,6 +1313,7 @@ function aggregateCycleTime(prs: readonly AnalyticsPrItem[]): {
   return {
     breakdown: {
       ttfr: summarizeStageHours(ttfrMs),
+      ttfrMerged: summarizeStageHours(ttfrMergedMs),
       reviewRework: summarizeStageHours(reviewReworkMs),
       timeToFix: summarizeStageHours(fixMs),
       waitToMerge: summarizeStageHours(waitToMergeMs),

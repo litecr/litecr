@@ -2913,6 +2913,7 @@ function renderDashboardPage(payload: {
         var s = data.summary || {};
         var ct = data.cycleTime || {};
         var ttfr = ct.ttfr || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
+        var ttfrMerged = ct.ttfrMerged || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
         var rework = ct.reviewRework || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
         var fix = ct.timeToFix || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
         var wait = ct.waitToMerge || { count: 0, avgHours: null, p50Hours: null, p90Hours: null };
@@ -2922,7 +2923,7 @@ function renderDashboardPage(payload: {
         if (barWrap) {
           clearChildren(barWrap);
           var segs = [
-            { label: 'Open → 1st Review', val: ttfr.avgHours, cls: 'an-cycle-ttfr', dot: 'var(--accent)' },
+            { label: 'Open → 1st Review', val: ttfrMerged.avgHours, cls: 'an-cycle-ttfr', dot: 'var(--accent)' },
             { label: 'Review & Rework', val: rework.avgHours, cls: 'an-cycle-rework', dot: 'var(--warn)' },
             { label: 'Wait to Merge', val: wait.avgHours, cls: 'an-cycle-wait', dot: 'var(--ok)' }
           ];
