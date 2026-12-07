@@ -59,7 +59,7 @@ import {
   recordReviewRound,
 } from './analytics.ts';
 import type { PrLifecycleEvent } from './events.ts';
-import { normalizeVerdict, sanitizeReviewRoundMetrics } from '../../core/metrics.ts';
+import { detectCodingAgent, normalizeVerdict, sanitizeReviewRoundMetrics } from '../../core/metrics.ts';
 import { github } from '../../core/github.ts';
 import { runReviewTask, runControlTask } from '../../core/task.ts';
 import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.ts';
@@ -1332,6 +1332,7 @@ export class Hub extends DurableObject<WorkerEnv> {
                 sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null,
               });
               const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
+              const commitsPromise = gh<Array<{ commit?: { message?: string } }>>('GET', `/repos/${t.repo}/pulls/${t.pr}/commits?per_page=100`).catch(() => null);
               const reviewStart = Date.now();
               const { output: out, usage } = await reviewWithModelWithUsage<ModelReviewOutput>({
                 env: this.modelEnv(),
@@ -1350,7 +1351,12 @@ export class Hub extends DurableObject<WorkerEnv> {
                 }),
               });
               const reviewMs = Date.now() - reviewStart;
-              return { diff, ...out, usage, stages: { reviewMs, verifyMs: 0, diagramMs: 0 } };
+              const commits = await commitsPromise;
+              const commitMessages = Array.isArray(commits)
+                ? commits.map(c => c?.commit?.message || '').filter(Boolean)
+                : [];
+              const aiAgent = detectCodingAgent(commitMessages, pr.user?.login);
+              return { diff, ...out, usage, stages: { reviewMs, verifyMs: 0, diagramMs: 0 }, aiAgent };
             },
           });
         }

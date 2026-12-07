@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { github } from './github.ts';
 import { runAgentWithUsage, type RunAgentResult } from './agent.ts';
-import { addUsageStats, detectCodingAgent, emptyUsageStats } from './metrics.ts';
+import { addUsageStats, detectCodingAgent, emptyUsageStats, estimateUsageCostUsd, type UsageStats } from './metrics.ts';
 import { buildPrompt, buildThreadPrompt, buildVerifyPrompt, RESULT_SCHEMA, THREAD_SCHEMA, VERIFY_SCHEMA, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.ts';
 import { runReviewTask, runControlTask, parseResult, previousStatus } from './task.ts';
 import { runThreadTask, threadText } from './thread.ts';
@@ -248,10 +248,20 @@ function review(
       pathInstructions, linkedIssues: linkedIssuesText, excludedFiles: filtered.excludedFiles.length,
     });
     let totalUsage = emptyUsageStats();
+    let stageCostSum = 0;
+    let hasStageCost = false;
+    const addStageCost = (stageModel: string, stageUsage: UsageStats | undefined): void => {
+      const cost = estimateUsageCostUsd(stageModel, stageUsage);
+      if (cost !== null) {
+        stageCostSum += cost;
+        hasStageCost = true;
+      }
+    };
     const reviewStart = Date.now();
     const mainRun = await runModel(run, prompt, config);
     const reviewMs = Date.now() - reviewStart;
     totalUsage = addUsageStats(totalUsage, mainRun.usage);
+    addStageCost(config.model, mainRun.usage);
     const parsed = parseResult<ModelReviewOutput>(mainRun.output);
     let finalResult = parsed;
     let verifyDropped = 0;
@@ -266,16 +276,18 @@ function review(
       } else {
         const verifyStart = Date.now();
         try {
+          const verifyModel = config.verifyModel || config.model;
           const verifyPrompt = buildVerifyPrompt({
             bot: config.bot, repo, pr, base, head,
             candidatesText: formatVerifyCandidates(candidates),
             pathInstructions, linkedIssues: linkedIssuesText,
           });
           const verifyRun = await runModel(run, verifyPrompt, config, VERIFY_SCHEMA, {
-            model: config.verifyModel || config.model,
+            model: verifyModel,
             timeoutMs: verifyTimeoutMs,
           });
           totalUsage = addUsageStats(totalUsage, verifyRun.usage);
+          addStageCost(verifyModel, verifyRun.usage);
           const verifyParsed = validateVerifyResult(parseResult<unknown>(verifyRun.output));
           const prevStatuses = previousStatus(previous, parsed.previous);
           const hasOpenPrevious = prevStatuses.some(p => p.status === 'still_present' || p.status === 'unchecked')
@@ -337,6 +349,7 @@ function review(
                 timeoutMs: budgetMs,
               });
               totalUsage = addUsageStats(totalUsage, diagramRun.usage);
+              addStageCost(diagramModel, diagramRun.usage);
               const diagramParsed = parseResult<RawDiagramModelOutput>(diagramRun.output);
               try {
                 const rendered = await renderDiagramBundle(diagramParsed, {
@@ -391,6 +404,7 @@ function review(
       ...(diagram ? { diagram } : {}),
       ...(verifyDropped ? { verifyDropped } : {}),
       usage: totalUsage,
+      estCostUsd: hasStageCost ? Number(stageCostSum.toFixed(6)) : null,
       stages: { reviewMs, verifyMs, diagramMs },
       aiAgent,
     };

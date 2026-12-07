@@ -802,7 +802,54 @@ test('Phase 2 helpers: usage extraction, USD cost estimation, coding agent detec
   assert.equal(estimateUsageCostUsd('unknown-local-model', total), null);
   assert.equal(estimateUsageCostUsd('claude-sonnet-5-5', { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 }), null);
 
+  // Claude Opus pricing: 4.0 / 4.1 use legacy $15/$75/$1.5; 4.5+ / 5.x use $5/$25/$0.5
+  const opusUsage = { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 };
+  assert.equal(estimateUsageCostUsd('claude-opus-4', opusUsage), 15);
+  assert.equal(estimateUsageCostUsd('claude-opus-4-0', opusUsage), 15);
+  assert.equal(estimateUsageCostUsd('claude-opus-4-1', opusUsage), 15);
+  assert.equal(estimateUsageCostUsd('claude-opus-4-1-20250805', opusUsage), 15);
+  assert.equal(estimateUsageCostUsd('claude-opus-4-20250514', opusUsage), 15);
+  assert.equal(estimateUsageCostUsd('claude-opus-4-5', opusUsage), 5);
+  assert.equal(estimateUsageCostUsd('claude-opus-4-5-20251101', opusUsage), 5);
+  assert.equal(estimateUsageCostUsd('claude-opus-4.5', opusUsage), 5);
+  assert.equal(estimateUsageCostUsd('claude-opus-4-6', opusUsage), 5);
+  assert.equal(estimateUsageCostUsd('claude-opus-4-10', opusUsage), 5);
+  assert.equal(estimateUsageCostUsd('claude-opus-5-5', opusUsage), 5);
+
+  // Per-stage cost override: main (Opus $5/M) + verifier (Haiku $1/M) summed per stage
+  const mainCost = estimateUsageCostUsd('claude-opus-4-5', { inputTokens: 100_000, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 })!;
+  const verifyCost = estimateUsageCostUsd('claude-haiku-4-5', { inputTokens: 200_000, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 })!;
+  const mixedRound = buildReviewRoundMetrics({
+    pr: { title: 'Mixed models', user: { login: 'alice' } },
+    head: 'abc1234',
+    diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n',
+    produced: { complexity: 2, review_minutes: 5 },
+    comments: [],
+    verdict: 'clean',
+    model: 'claude-opus-4-5',
+    usage: { inputTokens: 300_000, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 },
+    estCostUsd: mainCost + verifyCost,
+  });
+  // 100k Opus ($0.5) + 200k Haiku ($0.2) = $0.7 (not 300k Opus = $1.5)
+  assert.equal(mixedRound.estCostUsd, 0.7);
+
+  // Unknown main model still keeps known verifier cost when passed via estCostUsd
+  const unknownMainRound = buildReviewRoundMetrics({
+    pr: { title: 'Unknown main', user: { login: 'alice' } },
+    head: 'def5678',
+    diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n',
+    produced: { complexity: 2, review_minutes: 5 },
+    comments: [],
+    verdict: 'clean',
+    model: 'custom-local-model',
+    usage: { inputTokens: 200_000, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 },
+    estCostUsd: verifyCost,
+  });
+  assert.equal(unknownMainRound.estCostUsd, 0.2);
+
   assert.equal(detectCodingAgent('feat: x\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'), 'GitHub Copilot');
+  assert.equal(detectCodingAgent(['feat: worker commit\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], 'alice'), 'GitHub Copilot');
+  assert.equal(detectCodingAgent([], 'Copilot'), 'GitHub Copilot');
   assert.equal(detectCodingAgent('fix: y\n\nCo-Authored-By: Claude <noreply@anthropic.com>'), 'Claude Code');
   assert.equal(detectCodingAgent('refactor: z\n\nCo-authored-by: Codex <noreply@openai.com>'), 'Codex');
   assert.equal(detectCodingAgent('', 'dependabot[bot]'), 'Dependency Bot');
@@ -905,17 +952,22 @@ test('Phase 2 SQLite: v1-to-v2 schema migration, byAgent/byModel/hotspots, agent
     source: 'live',
   });
 
-  // Seed tasks rows for opsHealth (including retries + 429 rate-limit failure)
+  // Seed tasks rows for opsHealth (including retries + 429 failure + reopened old task + stale old task)
+  const dayMs = 24 * 3600_000;
   sql.exec(
     `INSERT INTO tasks (repo, pr, trigger, state, provider, attempts, detail, created_at, updated_at)
      VALUES ('acme/app', 1, 'opened', 'done', 'self-hosted', 1, '', ?, ?),
             ('acme/app', 2, 'opened', 'done', 'self-hosted', 2, 'recovered after retry', ?, ?),
             ('acme/app', 3, 'opened', 'failed', 'self-hosted', 3, 'AI_APICallError: Too Many Requests', ?, ?),
-            ('acme/app', 4, 'opened', 'done', 'worker', 1, '', ?, ?)`,
+            ('acme/app', 4, 'opened', 'done', 'worker', 1, '', ?, ?),
+            ('acme/app', 5, 'reopened', 'failed', 'self-hosted', 2, 'HTTP 429 rate limited on reopen', ?, ?),
+            ('acme/app', 6, 'opened', 'failed', 'self-hosted', 1, 'old stale failure', ?, ?)`,
     now - 3600_000, now - 3500_000,
     now - 2400_000, now - 2300_000,
     now - 1200_000, now - 1100_000,
     now - 600_000, now - 500_000,
+    now - 40 * dayMs, now - 300_000, // created 40d ago, reopened & failed 5m ago -> MUST be included
+    now - 45 * dayMs, now - 40 * dayMs, // stale 40d ago -> MUST be excluded from 30d window
   );
 
   const report = queryAnalytics(sql, { days: 30 }, now);
@@ -945,17 +997,20 @@ test('Phase 2 SQLite: v1-to-v2 schema migration, byAgent/byModel/hotspots, agent
   assert.equal(report.hotspots[0]!.blocking, 1);
   assert.equal(report.hotspots[0]!.p1, 1);
 
-  // Ops health
+  // Ops health (includes reopened PR #5 with old created_at, excludes stale PR #6)
   assert.equal(report.opsHealth.available, true);
-  assert.equal(report.opsHealth.totalTasks, 4);
+  assert.equal(report.opsHealth.totalTasks, 5);
   assert.equal(report.opsHealth.done, 3);
-  assert.equal(report.opsHealth.failed, 1);
-  assert.equal(report.opsHealth.successRate, 0.75);
-  assert.equal(report.opsHealth.retriedTasks, 2);
-  assert.equal(report.opsHealth.rateLimitErrors, 1);
+  assert.equal(report.opsHealth.failed, 2);
+  assert.equal(report.opsHealth.successRate, 0.6);
+  assert.equal(report.opsHealth.retriedTasks, 3);
+  assert.equal(report.opsHealth.rateLimitErrors, 2);
   assert.equal(report.opsHealth.byProvider.length, 2);
-  assert.equal(report.opsHealth.recentErrors.length, 1);
+  assert.equal(report.opsHealth.recentErrors.length, 2);
+  assert.equal(report.opsHealth.recentErrors[0]!.pr, 5);
   assert.equal(report.opsHealth.recentErrors[0]!.rateLimited, true);
+  assert.equal(report.opsHealth.recentErrors[1]!.pr, 3);
+  assert.equal(report.opsHealth.recentErrors[1]!.rateLimited, true);
 
   // Filter by coding agent
   const claudeOnly = queryAnalytics(sql, { days: 30, agent: 'Claude Code' }, now);

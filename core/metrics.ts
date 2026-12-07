@@ -538,8 +538,8 @@ interface ModelPricing {
 }
 
 const MODEL_PRICING_RULES: ReadonlyArray<{ pattern: RegExp; pricing: ModelPricing }> = [
-  // Anthropic Claude
-  { pattern: /claude-opus-4(?:[.-][01]\b|\b)/i, pricing: { inputPerM: 15, outputPerM: 75, cacheReadPerM: 1.5 } },
+  // Anthropic Claude (Opus 4.0/4.1 vs 4.5+ / 5.x)
+  { pattern: /claude-opus-4(?:[.-][01](?!\d))?(?!\.\d|-[2-9]\b|-1\d)/i, pricing: { inputPerM: 15, outputPerM: 75, cacheReadPerM: 1.5 } },
   { pattern: /claude-opus/i, pricing: { inputPerM: 5, outputPerM: 25, cacheReadPerM: 0.5 } },
   { pattern: /claude-sonnet/i, pricing: { inputPerM: 3, outputPerM: 15, cacheReadPerM: 0.3 } },
   { pattern: /claude-haiku/i, pricing: { inputPerM: 1, outputPerM: 5, cacheReadPerM: 0.1 } },
@@ -708,6 +708,7 @@ export interface BuildReviewRoundMetricsArgs {
   reviewUrl?: string;
   reviewedAt?: number;
   usage?: Partial<UsageStats>;
+  estCostUsd?: number | null;
   stages?: Partial<StageTimings>;
   aiAgent?: string;
 }
@@ -756,7 +757,11 @@ export function buildReviewRoundMetrics(args: BuildReviewRoundMetricsArgs): Revi
   const outputTokens = clampInt(Number(args.usage?.outputTokens) || 0, 0, 100_000_000);
   const cacheReadTokens = clampInt(Number(args.usage?.cacheReadTokens) || 0, 0, inputTokens || 100_000_000);
   const reasoningTokens = clampInt(Number(args.usage?.reasoningTokens) || 0, 0, 100_000_000);
-  const estCostUsd = estimateUsageCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, reasoningTokens });
+  const estCostUsd = args.estCostUsd !== undefined
+    ? (typeof args.estCostUsd === 'number' && Number.isFinite(args.estCostUsd) && args.estCostUsd >= 0
+      ? Number(Math.min(1000, args.estCostUsd).toFixed(6))
+      : null)
+    : estimateUsageCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, reasoningTokens });
   const reviewMs = clampInt(Number(args.stages?.reviewMs) || 0, 0, 4 * 3600 * 1000);
   const verifyMs = clampInt(Number(args.stages?.verifyMs) || 0, 0, 4 * 3600 * 1000);
   const diagramMs = clampInt(Number(args.stages?.diagramMs) || 0, 0, 4 * 3600 * 1000);

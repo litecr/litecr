@@ -1023,7 +1023,7 @@ export function queryOpsHealth(
   const where: string[] = [`trigger NOT IN ('pause', 'resume')`];
   const params: AnalyticsSqlValue[] = [];
   if (opts.days > 0) {
-    where.push('created_at >= ?');
+    where.push('updated_at >= ?');
     params.push(opts.now - opts.days * 24 * 3600 * 1000);
   }
   if (opts.repo) {
