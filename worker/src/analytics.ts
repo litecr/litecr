@@ -944,8 +944,10 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
     outputTokens: number;
     costSum: number;
     hasCost: boolean;
-    verifyDropped: number;
+    droppedChecked: number;
     verifyChecked: number;
+    legacyFindings: number;
+    legacyDropped: number;
     evaluatedPrev: number;
     withdrawn: number;
   }>();
@@ -967,8 +969,10 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
           outputTokens: 0,
           costSum: 0,
           hasCost: false,
-          verifyDropped: 0,
+          droppedChecked: 0,
           verifyChecked: 0,
+          legacyFindings: 0,
+          legacyDropped: 0,
           evaluatedPrev: 0,
           withdrawn: 0,
         };
@@ -977,7 +981,8 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
       acc.rounds++;
       acc.prKeys.add(prKey);
       if (rd.verdict === 'blocking') acc.blockingRounds++;
-      acc.findings += rd.blockingCount + rd.noteCount;
+      const roundFindings = rd.blockingCount + rd.noteCount;
+      acc.findings += roundFindings;
       if (rd.durationMs > 0) {
         acc.durationSum += rd.durationMs;
         acc.durationN++;
@@ -988,8 +993,13 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
         acc.costSum += rd.estCostUsd;
         acc.hasCost = true;
       }
-      acc.verifyDropped += rd.verifyDropped;
-      acc.verifyChecked += rd.verifyChecked;
+      if (rd.verifyChecked > 0) {
+        acc.droppedChecked += rd.verifyDropped;
+        acc.verifyChecked += rd.verifyChecked;
+      } else {
+        acc.legacyFindings += roundFindings;
+        acc.legacyDropped += rd.verifyDropped;
+      }
       acc.evaluatedPrev += rd.prevFixed + rd.prevStillPresent + rd.prevWithdrawn;
       acc.withdrawn += rd.prevWithdrawn;
     }
@@ -997,7 +1007,8 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
 
   return [...map.entries()]
     .map(([model, a]): AnalyticsModelRow => {
-      const verifyDenom = a.verifyChecked > 0 ? a.verifyChecked : (a.findings + a.verifyDropped);
+      const verifyNum = a.droppedChecked + a.legacyDropped;
+      const verifyDenom = a.verifyChecked + a.legacyFindings + a.legacyDropped;
       return {
         model,
         rounds: a.rounds,
@@ -1008,7 +1019,7 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
         totalInputTokens: a.inputTokens,
         totalOutputTokens: a.outputTokens,
         totalEstCostUsd: a.hasCost ? Number(a.costSum.toFixed(4)) : null,
-        verifyDropRate: verifyDenom ? Number((a.verifyDropped / verifyDenom).toFixed(3)) : null,
+        verifyDropRate: verifyDenom ? Number((Math.min(verifyNum, verifyDenom) / verifyDenom).toFixed(3)) : null,
         falsePositiveRate: a.evaluatedPrev ? Number((a.withdrawn / a.evaluatedPrev).toFixed(3)) : null,
       };
     })
@@ -1455,6 +1466,9 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
   let totalReasoningTokens = 0;
   let costSum = 0;
   let costRoundCount = 0;
+  let verifyDroppedCheckedTotal = 0;
+  let verifyDowngradedCheckedTotal = 0;
+  let verifyCheckedFromRounds = 0;
   let mergeHoursSum = 0;
   let mergeHoursCount = 0;
   let scoreSum = 0;
@@ -1534,6 +1548,11 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
         costSum += rd.estCostUsd;
         costRoundCount++;
       }
+      if (rd.verifyChecked > 0) {
+        verifyCheckedFromRounds += rd.verifyChecked;
+        verifyDroppedCheckedTotal += rd.verifyDropped;
+        verifyDowngradedCheckedTotal += rd.verifyDowngraded;
+      }
       const rb = ensureBucket(bucketKey(rd.reviewedAt || p.lastReviewedAt || now));
       rb.rounds++;
       if (rd.verdict === 'blocking') rb.blockingRounds++;
@@ -1564,8 +1583,12 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
     verifyDroppedTotal,
     verifyDowngradedTotal,
     verifyCheckedTotal,
-    verifyDropRate: verifyCheckedTotal > 0 ? Number((verifyDroppedTotal / verifyCheckedTotal).toFixed(3)) : null,
-    verifyDowngradeRate: verifyCheckedTotal > 0 ? Number((verifyDowngradedTotal / verifyCheckedTotal).toFixed(3)) : null,
+    verifyDropRate: verifyCheckedFromRounds > 0
+      ? Number((Math.min(verifyDroppedCheckedTotal, verifyCheckedFromRounds) / verifyCheckedFromRounds).toFixed(3))
+      : null,
+    verifyDowngradeRate: verifyCheckedFromRounds > 0
+      ? Number((Math.min(verifyDowngradedCheckedTotal, verifyCheckedFromRounds) / verifyCheckedFromRounds).toFixed(3))
+      : null,
     mergedWithBlockingCount,
     mergedWithBlockingRate: mergedPrs > 0 ? Number((mergedWithBlockingCount / mergedPrs).toFixed(3)) : null,
     avgComplexity: totalPrs ? Number((complexitySum / totalPrs).toFixed(2)) : 0,

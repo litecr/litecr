@@ -769,13 +769,13 @@ export function sanitizeCategoryBreakdown(raw: unknown): Partial<Record<FindingC
 export function isMergedWithBlocking(pr: {
   prState: PrLifecycleState | string;
   latestVerdict: ReviewVerdict | string;
-  roundDetails?: ReadonlyArray<Pick<AnalyticsRoundItem, 'verdict' | 'blockingCount' | 'prevStillPresent'>>;
+  roundDetails?: ReadonlyArray<Pick<AnalyticsRoundItem, 'verdict' | 'blockingCount'>>;
 }): boolean {
   if (normalizePrState(pr.prState) !== 'merged') return false;
   if (normalizeVerdict(pr.latestVerdict) === 'blocking') return true;
   const lastRound = pr.roundDetails && pr.roundDetails.length ? pr.roundDetails[pr.roundDetails.length - 1] : null;
   if (!lastRound) return false;
-  return lastRound.verdict === 'blocking' || lastRound.blockingCount > 0 || lastRound.prevStillPresent > 0;
+  return lastRound.verdict === 'blocking' || lastRound.blockingCount > 0;
 }
 
 /** Deterministic, data-backed review quality & configuration tuning hints. */
@@ -801,8 +801,8 @@ export function buildTuningHints(args: {
     hints.push({
       level: 'warn',
       title: `Elevated false-positive withdrawal rate (${pct}%)`,
-      detail: `${summary.withdrawnCount} finding${summary.withdrawnCount === 1 ? '' : 's'} were withdrawn on follow-up rounds. Enable full verifier cross-checking or add repo-specific boundaries in .litecr.yml.`,
-      configSnippet: `verify: all\nreview:\n  instructions: |\n    Only flag high-confidence bugs and regressions; skip stylistic nits.`,
+      detail: `${summary.withdrawnCount} finding${summary.withdrawnCount === 1 ? '' : 's'} were withdrawn on follow-up rounds. Enable full verifier cross-checking or add repo-specific boundaries in .github/review-bot.yml.`,
+      configSnippet: `verify: all\npath_instructions:\n  - path: "**"\n    instructions: |\n      Only flag high-confidence bugs and regressions; skip stylistic nits.`,
     });
   }
 
@@ -812,8 +812,8 @@ export function buildTuningHints(args: {
     hints.push({
       level: 'info',
       title: `Low-priority P3 notes dominate review output (${p3Pct}%)`,
-      detail: `${summary.totalP3} of ${totalP} findings are P3 notes while fix rate is ${summary.resolutionRate !== null ? Math.round(summary.resolutionRate * 100) + '%' : 'unmeasured'}. Tighten review noise by raising severity focus or excluding generated/docs paths.`,
-      configSnippet: `ignore:\n  - "**/*.md"\n  - "**/fixtures/**"`,
+      detail: `${summary.totalP3} of ${totalP} findings are P3 notes while fix rate is ${summary.resolutionRate !== null ? Math.round(summary.resolutionRate * 100) + '%' : 'unmeasured'}. Tighten review noise by excluding generated or docs paths in .github/review-bot.yml.`,
+      configSnippet: `path_filters:\n  - "!**/*.md"\n  - "!**/fixtures/**"`,
     });
   }
 
@@ -822,7 +822,7 @@ export function buildTuningHints(args: {
     hints.push({
       level: 'info',
       title: `Most "${topNoisyCategory.category}" findings are non-blocking (${topNoisyCategory.notes}/${topNoisyCategory.total})`,
-      detail: `Only ${Math.round((topNoisyCategory.blockingShare || 0) * 100)}% of ${topNoisyCategory.category} comments are blocking. If reviewers ignore them, consider narrowing ${topNoisyCategory.category} guidance in .litecr.yml.`,
+      detail: `Only ${Math.round((topNoisyCategory.blockingShare || 0) * 100)}% of ${topNoisyCategory.category} comments are blocking. If reviewers ignore them, consider narrowing ${topNoisyCategory.category} guidance in .github/review-bot.yml.`,
     });
   }
 

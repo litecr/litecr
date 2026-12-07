@@ -4,6 +4,7 @@ import {
   addUsageStats,
   analyzeUnifiedDiff,
   buildReviewRoundMetrics,
+  buildTuningHints,
   computePrQuality,
   detectCodingAgent,
   estimateHeuristicComplexity,
@@ -11,6 +12,7 @@ import {
   extractAiSdkUsage,
   extractPriorityFromBody,
   formatCsvCell,
+  isMergedWithBlocking,
   isRateLimitDetail,
   parseBotReviewBodyMetrics,
   sanitizeReviewRoundMetrics,
@@ -18,6 +20,7 @@ import {
   type AnalyticsResponse,
   type ReviewRoundMetrics,
 } from '../core/metrics.ts';
+import { parseRepoConfig } from '../core/repo-config.ts';
 import { eventPrLifecycle } from '../worker/src/events.ts';
 import {
   createOAuthSessionCookieValue,
@@ -1212,5 +1215,116 @@ test('Batch 2: verifier impact, category signal, merged-with-blocking tracking, 
   const csv = serializeAnalyticsCsv(report.prs);
   assert.ok(csv.includes('verify_dropped,verify_downgraded,verify_checked,merged_with_blocking'));
   assert.ok(csv.includes(',2,1,8,true,'));
+
+  // Tuning hints reference .github/review-bot.yml and emit valid parseRepoConfig YAML
+  for (const h of report.tuningHints) {
+    assert.ok(!h.detail.includes('.litecr.yml'), `unexpected .litecr.yml mention in ${h.title}`);
+  }
+  const fpAndP3Hints = buildTuningHints({
+    summary: {
+      ...report.summary,
+      falsePositiveRate: 0.35,
+      withdrawnCount: 5,
+      totalP1: 1,
+      totalP2: 2,
+      totalP3: 15,
+      resolutionRate: 0.2,
+    },
+    categorySignal: report.categorySignal,
+    opsHealth: report.opsHealth,
+  });
+  const fpHint = fpAndP3Hints.find(h => /false-positive withdrawal/i.test(h.title));
+  assert.ok(fpHint?.configSnippet);
+  const parsedFp = parseRepoConfig(fpHint!.configSnippet!);
+  assert.equal(parsedFp.verify, 'all');
+  assert.ok(parsedFp.path_instructions.length > 0);
+
+  const p3Hint = fpAndP3Hints.find(h => /P3 notes dominate/i.test(h.title));
+  assert.ok(p3Hint?.configSnippet);
+  const parsedP3 = parseRepoConfig(p3Hint!.configSnippet!);
+  assert.ok(parsedP3.path_filters.length > 0);
+});
+
+test('Batch 2 edge cases: notes-only merged PR is not mergedWithBlocking and mixed legacy/new verifier rates stay <= 1', () => {
+  // Merged notes-only PR with an open P3 note (prevStillPresent > 0) must NOT be flagged mergedWithBlocking
+  assert.equal(
+    isMergedWithBlocking({
+      prState: 'merged',
+      latestVerdict: 'notes',
+      roundDetails: [{ verdict: 'notes', blockingCount: 0 }],
+    }),
+    false,
+  );
+
+  const sql = makeMockSqlStorage();
+  initAnalyticsSchema(sql);
+  const now = 1_760_100_000_000;
+
+  // Legacy round: verifyDropped=5, verifyChecked=0 (recorded before verify_checked column existed)
+  const legacyRound = buildReviewRoundMetrics({
+    pr: { title: 'Legacy PR', user: { login: 'alice' } },
+    head: '111aaaa',
+    diff: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,1 +1,2 @@\n-a\n+b\n',
+    produced: { complexity: 2, review_minutes: 8 },
+    verdict: 'notes',
+    comments: [
+      { path: 'src/a.ts', severity: 'note', category: 'style', body: '**[P3] Minor naming** Rename' },
+    ],
+    previous: [
+      { ref: 1, path: 'src/a.ts', line: 5, title: 'Minor nit', status: 'still_present', note: 'Still open P3 note' },
+    ],
+    verifyDropped: 5,
+    verifyChecked: 0,
+    durationMs: 10_000,
+    model: 'claude-opus-5-5',
+    reviewedAt: now - 7200_000,
+  });
+  recordReviewRound(sql, {
+    repo: 'acme/app',
+    pr: 20,
+    prState: 'merged',
+    mergedAt: now - 3600_000,
+    metrics: legacyRound,
+    source: 'live',
+  });
+
+  // New round: verifyChecked=4, verifyDropped=0, verifyDowngraded=1
+  const newRound = buildReviewRoundMetrics({
+    pr: { title: 'New PR', user: { login: 'bob' } },
+    head: '222bbbb',
+    diff: 'diff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1,1 +1,2 @@\n-x\n+y\n',
+    produced: { complexity: 2, review_minutes: 8 },
+    verdict: 'clean',
+    comments: [],
+    verifyDropped: 0,
+    verifyDowngraded: 1,
+    verifyChecked: 4,
+    durationMs: 11_000,
+    model: 'claude-opus-5-5',
+    reviewedAt: now - 1800_000,
+  });
+  recordReviewRound(sql, {
+    repo: 'acme/app',
+    pr: 21,
+    prState: 'merged',
+    mergedAt: now - 900_000,
+    metrics: newRound,
+    source: 'live',
+  });
+
+  const report = queryAnalytics(sql, { days: 30 }, now);
+  // PR #20 was notes-only with prevStillPresent=1; must NOT count as mergedWithBlocking
+  assert.equal(report.summary.mergedWithBlockingCount, 0);
+  assert.equal(report.prs.find(p => p.pr === 20)!.mergedWithBlocking, false);
+
+  // Summary drop rate only uses rounds with verifyChecked > 0 (0 / 4 = 0, never 5 / 4 = 1.25)
+  assert.equal(report.summary.verifyDroppedTotal, 5);
+  assert.equal(report.summary.verifyCheckedTotal, 4);
+  assert.equal(report.summary.verifyDropRate, 0);
+  assert.equal(report.summary.verifyDowngradeRate, 0.25);
+
+  // Model drop rate combines checked & legacy denominators cleanly: (0 + 5) / (4 + 1 + 5) = 0.5 <= 1
+  assert.equal(report.byModel[0]!.verifyDropRate, 0.5);
+  assert.ok((report.byModel[0]!.verifyDropRate ?? 0) <= 1);
 });
 
