@@ -3,6 +3,7 @@
 // Stateless: whether a head or a command was handled is read from GitHub itself.
 import { loadPrevious } from './history.ts';
 import { loadLinkedIssues } from './issues.ts';
+import { buildReviewRoundMetrics } from './metrics.ts';
 import {
   loadRepoConfig, autoReviewSkipReason, parseCommand,
   pauseMarker, lastPauseMarker, lastPauseMarkerInfo, controlHandledInComments, isControlSuperseded,
@@ -86,6 +87,7 @@ export async function runReviewTask(
   task: TaskPayload,
   { gh, config, log = () => {}, produce, attempt = '' }: RunReviewTaskOptions,
 ): Promise<TaskExecutionResult> {
+  const startedAt = Date.now();
   const pr = await gh<GitHubPullRequest>('GET', `/repos/${task.repo}/pulls/${task.pr}`);
   const head = pr.head.sha;
   if (pr.state !== 'open') return { status: 'skipped', reason: 'closed', head };
@@ -198,6 +200,21 @@ export async function runReviewTask(
     const f = previous?.findings.find(x => x.ref === p.ref);
     if (f?.threadId && !f.resolved) resolve.push(f.threadId);
   }
+  const verdict = verdictOf(result);
+  const metrics = buildReviewRoundMetrics({
+    pr,
+    head,
+    diff: produced.diff,
+    produced,
+    comments: [...result.comments, ...result.loose],
+    previous: result.previous,
+    verdict,
+    verifyDropped: produced.verifyDropped,
+    durationMs: Date.now() - startedAt,
+    model: config.model,
+    reviewUrl: posted.html_url,
+    reviewedAt: Date.now(),
+  });
   return {
     status: 'done',
     reviewId: posted.id,
@@ -205,7 +222,8 @@ export async function runReviewTask(
     head,
     findings: result.comments.length + result.loose.length,
     resolve,
-    verdict: verdictOf(result),
+    verdict,
+    metrics,
     ...(produced.diagram ? { diagram: produced.diagram } : {}),
   };
 }
@@ -511,6 +529,7 @@ export function anchor(
         suggestion,
         agentPrompt,
         severity,
+        ...(c.category ? { category: String(c.category) } : {}),
       };
       inline.push(entry);
     } else {

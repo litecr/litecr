@@ -1,4 +1,5 @@
 // Shared domain types for LiteCR (pure type definitions; zero runtime code or Node-only imports).
+import type { FindingCategory, ReviewRoundMetrics } from './metrics.ts';
 
 export type LogFn = (...args: unknown[]) => void;
 
@@ -202,6 +203,7 @@ export interface ModelComment {
   start_line?: number | string | null;
   line?: number | string | null;
   severity?: string;
+  category?: FindingCategory | string | null;
   body?: string;
   suggestion?: string | null;
   agent_prompt?: string | null;
@@ -218,6 +220,8 @@ export interface ModelReviewOutput {
   comments?: ModelComment[];
   previous?: ModelPreviousAnswer[];
   validation?: string;
+  complexity?: number | null;
+  review_minutes?: number | null;
 }
 
 export interface AnchoredComment {
@@ -231,6 +235,7 @@ export interface AnchoredComment {
   suggestion: string | null;
   agentPrompt: string | null;
   severity: FindingSeverity;
+  category?: string;
 }
 
 export type AnchoredInlineComment = AnchoredComment;
@@ -319,6 +324,7 @@ export interface ReviewProduceOutput extends ModelReviewOutput {
   skipped?: undefined;
   diff: string;
   diagram?: DiagramBundle;
+  verifyDropped?: number;
 }
 
 export type ReviewProduceResult = ReviewProduceSkipped | ReviewProduceOutput;
@@ -393,6 +399,7 @@ export interface TaskExecutionResult {
   verdict?: ReviewVerdict;
   paused?: boolean;
   diagram?: DiagramBundle;
+  metrics?: ReviewRoundMetrics;
 }
 
 export interface ThreadReplyItem {

@@ -245,6 +245,7 @@ function review(
     });
     const parsed = parseResult<ModelReviewOutput>(await runModel(run, prompt, config));
     let finalResult = parsed;
+    let verifyDropped = 0;
 
     const verifyMode = resolveVerifyMode(config, repoConfig);
     const candidates = selectVerifyCandidates(parsed.comments, verifyMode);
@@ -269,6 +270,7 @@ function review(
             || (previous?.overflow?.length || 0) > 0
             || (previous?.unlistedOpen || 0) > 0;
           const { result: verified, stats } = applyVerifyDecisions(parsed, verifyParsed, candidates, { hasOpenPrevious });
+          verifyDropped = stats.dropped;
           log(
             `verifier (${verifyMode}): checked ${stats.checked}, kept ${stats.kept}, downgraded ${stats.downgraded}, dropped ${stats.dropped}`
             + (stats.strippedSuggestions ? `, stripped ${stats.strippedSuggestions} suggestion(s)` : ''),
@@ -363,7 +365,12 @@ function review(
       }
     }
 
-    return { diff: filtered.diff, ...finalResult, ...(diagram ? { diagram } : {}) };
+    return {
+      diff: filtered.diff,
+      ...finalResult,
+      ...(diagram ? { diagram } : {}),
+      ...(verifyDropped ? { verifyDropped } : {}),
+    };
   });
 }
 

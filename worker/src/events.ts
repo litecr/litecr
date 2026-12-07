@@ -19,12 +19,27 @@ export interface WebhookTask {
   delivery?: string;
 }
 
+export interface PrLifecycleEvent {
+  repo: string;
+  pr: number;
+  state: 'open' | 'merged' | 'closed';
+  mergedAt: number | null;
+  title?: string;
+  author?: string;
+  repoPrivate?: boolean;
+  installationId?: number;
+}
+
 export interface GitHubWebhookPayload {
   action?: string;
   pull_request?: {
     number: number;
+    title?: string;
     draft?: boolean;
     state?: string;
+    merged?: boolean;
+    merged_at?: string | null;
+    closed_at?: string | null;
     user?: { login?: string };
     head: { sha: string };
   };
@@ -47,6 +62,28 @@ export interface GitHubWebhookPayload {
   issue?: {
     number: number;
     pull_request?: unknown;
+  };
+}
+
+/** Lightweight PR lifecycle metadata update (closed/merged/reopened) for analytics. */
+export function eventPrLifecycle(event: string, p: GitHubWebhookPayload): PrLifecycleEvent | null {
+  if (event !== 'pull_request' || !p.pull_request || !p.repository) return null;
+  if (p.action !== 'closed' && p.action !== 'reopened') return null;
+  const pr = p.pull_request;
+  const merged = p.action === 'closed' && Boolean(pr.merged || pr.merged_at);
+  const state: 'open' | 'merged' | 'closed' = p.action === 'reopened' ? 'open' : (merged ? 'merged' : 'closed');
+  const parsedMergedAt = merged && pr.merged_at ? Date.parse(pr.merged_at) : NaN;
+  const mergedAt = merged ? (Number.isFinite(parsedMergedAt) ? parsedMergedAt : Date.now()) : null;
+  const repoPrivate = typeof p.repository.private === 'boolean' ? p.repository.private : undefined;
+  return {
+    repo: p.repository.full_name,
+    pr: pr.number,
+    state,
+    mergedAt,
+    ...(pr.title ? { title: String(pr.title).slice(0, 300) } : {}),
+    ...(pr.user?.login ? { author: String(pr.user.login).toLowerCase().slice(0, 100) } : {}),
+    ...(repoPrivate !== undefined ? { repoPrivate } : {}),
+    installationId: p.installation?.id,
   };
 }
 

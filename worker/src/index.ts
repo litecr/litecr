@@ -2,8 +2,8 @@
 import { hmacHex, safeEqual, settings, type WorkerEnvVars } from './util.ts';
 import { handleSetup, isSetupEnabled } from './setup.ts';
 import { canRouteAdmin, handleAdmin } from './admin.ts';
-import { eventTask, type GitHubWebhookPayload, type WebhookTask } from './events.ts';
-export { eventTask, type GitHubWebhookPayload, type WebhookTask } from './events.ts';
+import { eventPrLifecycle, eventTask, type GitHubWebhookPayload, type PrLifecycleEvent, type WebhookTask } from './events.ts';
+export { eventPrLifecycle, eventTask, type GitHubWebhookPayload, type PrLifecycleEvent, type WebhookTask } from './events.ts';
 export { Hub, type WorkerEnv } from './hub.ts';
 import type { WorkerEnv } from './hub.ts';
 
@@ -22,8 +22,15 @@ export default {
       if (event === 'ping') return new Response('pong');
       let payload: GitHubWebhookPayload;
       try { payload = JSON.parse(new TextDecoder().decode(body)) as GitHubWebhookPayload; } catch { return new Response('bad json', { status: 400 }); }
+      const lifecycle = eventPrLifecycle(event, payload);
       const task = eventTask(event, payload, settings(env), { deferAuthorFilter: true });
-      if (!task) return new Response(null, { status: 204 });
+      if (!task) {
+        if (!lifecycle) return new Response(null, { status: 204 });
+        return hub(env).fetch('https://hub/pr-lifecycle', { method: 'POST', body: JSON.stringify(lifecycle) });
+      }
+      if (lifecycle) {
+        await hub(env).fetch('https://hub/pr-lifecycle', { method: 'POST', body: JSON.stringify(lifecycle) }).catch(() => {});
+      }
       task.delivery = req.headers.get('x-github-delivery') || '';
       return hub(env).fetch('https://hub/event', { method: 'POST', body: JSON.stringify(task) });
     }
