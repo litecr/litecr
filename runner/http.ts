@@ -16,6 +16,50 @@ import type { LogFn, RunnerConfig } from '../core/types.ts';
 const MAX_BODY_BYTES = 16 * 1024;
 const DEFAULT_HEARTBEAT_MS = 15_000;
 
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (h.includes(':')) {
+    if (h === '::' || h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80') || h.startsWith('::ffff:')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateDynamicWorkerUrl(raw: unknown, allowInsecure = false): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) throw new Error('workerUrl is required when runner WORKER_URL is not configured');
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('workerUrl must be a valid URL');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('workerUrl must not include credentials, query parameters, or fragments');
+  }
+  if (!allowInsecure) {
+    if (parsed.protocol !== 'https:') throw new Error('workerUrl must use https://');
+    if (isPrivateOrBlockedHost(parsed.hostname)) throw new Error('workerUrl cannot target a private or loopback host');
+  } else if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('workerUrl must use http:// or https://');
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
 function timingSafeBearerMatch(header: string | undefined, expectedToken: string): boolean {
   if (!header || !expectedToken) return false;
   const prefix = 'Bearer ';
@@ -55,13 +99,14 @@ function writeJson(res: http.ServerResponse, status: number, body: Record<string
 }
 
 export interface HttpRunnerServerOptions {
-  workerUrl: string;
+  workerUrl?: string;
   runnerToken: string;
   config: RunnerConfig;
   explicitKeys?: ReadonlySet<string>;
   capacity?: number;
   via?: string;
   heartbeatIntervalMs?: number;
+  allowInsecureWorkerUrl?: boolean;
   log?: LogFn;
   fetchImpl?: typeof fetch;
   runTaskImpl?: typeof runTask;
@@ -75,17 +120,19 @@ export interface HttpRunnerServerHandle {
 }
 
 export function createHttpRunnerServer({
-  workerUrl,
+  workerUrl = '',
   runnerToken,
   config,
   explicitKeys = getExplicitEnvKeys(config),
   capacity = 1,
   via = 'http',
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_MS,
+  allowInsecureWorkerUrl = false,
   log = console.log,
   fetchImpl = fetch,
   runTaskImpl,
 }: HttpRunnerServerOptions): HttpRunnerServerHandle {
+  const pinnedWorkerUrl = workerUrl.trim().replace(/\/+$/, '');
   const maxCapacity = Math.max(1, Math.min(32, Math.floor(Number(capacity) || 1)));
   const hbMs = Math.max(100, Math.floor(Number(heartbeatIntervalMs) || DEFAULT_HEARTBEAT_MS));
   const active = new Map<number, Promise<void>>();
@@ -119,7 +166,8 @@ export function createHttpRunnerServer({
         mode: 'http',
         busy: active.size,
         capacity: maxCapacity,
-        workerUrlConfigured: Boolean(workerUrl),
+        workerUrlConfigured: Boolean(pinnedWorkerUrl),
+        dynamicWorkerUrl: !pinnedWorkerUrl,
       });
       return;
     }
@@ -140,6 +188,24 @@ export function createHttpRunnerServer({
       if (!Number.isInteger(taskId) || taskId <= 0) {
         writeJson(res, 400, { error: 'taskId must be a positive integer' });
         return;
+      }
+      let effectiveWorkerUrl = pinnedWorkerUrl;
+      if (!effectiveWorkerUrl) {
+        try {
+          effectiveWorkerUrl = validateDynamicWorkerUrl(body.workerUrl, allowInsecureWorkerUrl);
+        } catch (err) {
+          writeJson(res, 400, { error: err instanceof Error ? err.message : 'invalid workerUrl' });
+          return;
+        }
+      }
+      let effectiveCallbackToken = runnerToken;
+      if (body.callbackToken !== undefined && body.callbackToken !== '') {
+        const cb = typeof body.callbackToken === 'string' ? body.callbackToken.trim() : '';
+        if (cb.length < 8 || cb.length > 512 || /[\s\x00-\x1f\x7f]/.test(cb)) {
+          writeJson(res, 400, { error: 'invalid callbackToken' });
+          return;
+        }
+        effectiveCallbackToken = cb;
       }
       if (shuttingDown) {
         writeJson(res, 503, { error: 'runner shutting down', busy: active.size, capacity: maxCapacity });
@@ -175,8 +241,8 @@ export function createHttpRunnerServer({
       const taskPromise = (async () => {
         try {
           const outcome = await claimAndRunTask({
-            workerUrl,
-            runnerToken,
+            workerUrl: effectiveWorkerUrl,
+            runnerToken: effectiveCallbackToken,
             taskId,
             baseConfig: config,
             explicitKeys,

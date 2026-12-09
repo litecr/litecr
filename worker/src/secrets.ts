@@ -139,7 +139,7 @@ function isMasterKeyId(v: unknown): v is MasterKeyId {
   return MASTER_KEY_SOURCES.some(([id]) => id === v);
 }
 
-async function deriveAesKey(material: string, keyName: AiSecretKey, usage: 'encrypt' | 'decrypt') {
+async function deriveAesKey(material: string, keyName: string, usage: 'encrypt' | 'decrypt') {
   const baseKey = await crypto.subtle.importKey('raw', enc.encode(material), 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
     {
@@ -155,14 +155,14 @@ async function deriveAesKey(material: string, keyName: AiSecretKey, usage: 'encr
   );
 }
 
-export async function encryptAiSecret(
+export async function encryptSecret(
   env: WorkerEnvVars,
-  keyName: AiSecretKey,
+  keyName: string,
   plaintext: string,
 ): Promise<EncryptedSecretEnvelope> {
   const master = pickMasterKey(env);
   if (!master) {
-    throw new Error('Cannot encrypt AI provider key: no Worker root secret is configured.');
+    throw new Error('Cannot encrypt secret: no Worker root secret is configured.');
   }
   const aesKey = await deriveAesKey(master.material, keyName, 'encrypt');
   const iv = new Uint8Array(new ArrayBuffer(12));
@@ -181,9 +181,9 @@ export async function encryptAiSecret(
   };
 }
 
-export async function decryptAiSecret(
+export async function decryptSecret(
   env: WorkerEnvVars,
-  keyName: AiSecretKey,
+  keyName: string,
   envelope: EncryptedSecretEnvelope,
 ): Promise<string | null> {
   if (!envelope || envelope.v !== 1 || !isMasterKeyId(envelope.kid)) return null;
@@ -206,16 +206,36 @@ export async function decryptAiSecret(
   }
 }
 
+export function sanitizeEncryptedSecretEnvelope(raw: unknown): EncryptedSecretEnvelope | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const e = raw as Record<string, unknown>;
+  if (e.v !== 1 || !isMasterKeyId(e.kid) || typeof e.iv !== 'string' || typeof e.ct !== 'string') return null;
+  return { v: 1, kid: e.kid, iv: e.iv, ct: e.ct };
+}
+
+export async function encryptAiSecret(
+  env: WorkerEnvVars,
+  keyName: AiSecretKey,
+  plaintext: string,
+): Promise<EncryptedSecretEnvelope> {
+  return encryptSecret(env, keyName, plaintext);
+}
+
+export async function decryptAiSecret(
+  env: WorkerEnvVars,
+  keyName: AiSecretKey,
+  envelope: EncryptedSecretEnvelope,
+): Promise<string | null> {
+  return decryptSecret(env, keyName, envelope);
+}
+
 export function sanitizeEncryptedAiSecretsMap(raw: unknown): EncryptedAiSecretsMap {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
   const out: EncryptedAiSecretsMap = {};
   for (const key of AI_SECRET_KEYS) {
-    const item = obj[key];
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const e = item as Record<string, unknown>;
-    if (e.v !== 1 || !isMasterKeyId(e.kid) || typeof e.iv !== 'string' || typeof e.ct !== 'string') continue;
-    out[key] = { v: 1, kid: e.kid, iv: e.iv, ct: e.ct };
+    const envelope = sanitizeEncryptedSecretEnvelope(obj[key]);
+    if (envelope) out[key] = envelope;
   }
   return out;
 }

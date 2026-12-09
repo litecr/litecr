@@ -23,10 +23,10 @@ const cmd = rawCmd === 'auto' ? (process.env.PORT ? 'serve' : 'runner') : rawCmd
 const explicitKeys = detectExplicitEnvKeys(process.env);
 const config = loadConfig(process.env, { requireBot: false });
 const notify = makeNotify(process.env, log);
-const workerUrl = need('WORKER_URL').replace(/\/$/, '');
 const runnerToken = need('RUNNER_TOKEN');
 
 if (cmd === 'runner') {
+  const workerUrl = need('WORKER_URL').replace(/\/$/, '');
   checkGitVersion();
   const idleTimeoutSec = Number(process.env.RUNNER_IDLE_TIMEOUT_SEC || 0);
   const maxRuntimeSec = Number(process.env.RUNNER_MAX_RUNTIME_SEC || 0);
@@ -53,25 +53,28 @@ if (cmd === 'runner') {
   }
 } else if (cmd === 'serve') {
   checkGitVersion();
+  const workerUrl = (process.env.WORKER_URL || '').trim().replace(/\/$/, '');
   const port = Number(process.env.PORT || 8080);
   const host = process.env.HOST || '0.0.0.0';
   const hbMs = Number(process.env.HEARTBEAT_INTERVAL_MS || 15_000);
+  const capacity = Number(process.env.RUNNER_CAPACITY || 2);
   const srv = createHttpRunnerServer({
     workerUrl,
     runnerToken,
     config,
     explicitKeys,
-    capacity: Number(process.env.RUNNER_CAPACITY || 1),
+    capacity,
     via: process.env.RUNNER_VIA || 'http',
     heartbeatIntervalMs: Number.isFinite(hbMs) && hbMs > 0 ? hbMs : 15_000,
     log,
   });
   const addr = await srv.listen(port, host);
-  log(`http runner listening on ${addr.address}:${addr.port} (capacity ${Math.max(1, Number(process.env.RUNNER_CAPACITY || 1))})`);
+  log(`http runner listening on ${addr.address}:${addr.port} (capacity ${Math.max(1, capacity)}, worker ${workerUrl || 'dynamic'})`);
   for (const s of ['SIGINT', 'SIGTERM'] as const) {
     process.on(s, async () => { log('stopping http runner'); await srv.stop(); process.exit(0); });
   }
 } else if (cmd === 'run-task' && arg) {
+  const workerUrl = need('WORKER_URL').replace(/\/$/, '');
   checkGitVersion();
   const taskId = Number(arg);
   if (!Number.isInteger(taskId) || taskId <= 0) {

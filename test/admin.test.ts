@@ -2488,6 +2488,104 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
   assert.deepEqual(getEl('runner-ai-creds').children.map(c => c.getAttribute('data-ai-provider')), ['openai']);
 });
 
+test('POST /admin/api/http-pairing, status polling, and settings pairing-field forwarding enforce auth and CSRF', async () => {
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.pairing',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-pairing',
+    ADMIN_USERS: 'stkevintan',
+    RUNNER_TOKEN: 'worker-runner-secret-1234',
+  };
+  const hubCalls: Array<{ path: string; method: string; body?: Record<string, unknown> }> = [];
+  const fakeHub: AdminHubBinding = {
+    async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      const method = init?.method || 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      hubCalls.push({ path: u.pathname + u.search, method, body });
+      if (u.pathname === '/admin/http-pairing') {
+        return new Response(JSON.stringify({
+          ok: true,
+          id: 'p-0123456789abcdef0123456789abcdef',
+          deployUrl: `https://deploy.cloud.run/?git_repo=${body?.workerOrigin}/deploy/cloudrun/p-0123456789abcdef0123456789abcdef.git`,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.pathname === '/admin/http-pairing/status') {
+        return new Response(JSON.stringify({
+          ok: true,
+          status: 'verified',
+          serviceUrl: 'https://litecr-runner-abc.run.app',
+          capacity: 2,
+          latencyMs: 42,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.pathname === '/admin/settings') {
+        return new Response(JSON.stringify({ ok: true, config: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  };
+
+  // Unauthenticated requests are rejected
+  const unauthCreate = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com' },
+  }), env, fakeHub);
+  assert.equal(unauthCreate.status, 401);
+
+  const unauthStatus = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing/status?id=p-0123456789abcdef0123456789abcdef'), env, fakeHub);
+  assert.equal(unauthStatus.status, 401);
+
+  const { cookie, csrf } = await makeOAuthSession(env);
+
+  // Missing CSRF rejected
+  const noCsrf = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie },
+  }), env, fakeHub);
+  assert.equal(noCsrf.status, 403);
+
+  // Valid pairing creation passes workerOrigin
+  const createRes = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+    body: '{}',
+  }), env, fakeHub);
+  assert.equal(createRes.status, 200);
+  const createData = await createRes.json() as { ok: boolean; deployUrl: string };
+  assert.equal(createData.ok, true);
+  assert.match(createData.deployUrl, /https:\/\/bot\.example\.com\/deploy\/cloudrun\/p-0123456789abcdef0123456789abcdef\.git/);
+
+  // Status polling forwards id
+  const statusRes = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing/status?id=p-0123456789abcdef0123456789abcdef', {
+    headers: { cookie },
+  }), env, fakeHub);
+  assert.equal(statusRes.status, 200);
+  const statusData = await statusRes.json() as { status: string; serviceUrl: string };
+  assert.equal(statusData.status, 'verified');
+  assert.equal(statusData.serviceUrl, 'https://litecr-runner-abc.run.app');
+
+  // Settings strips httpPairingId/httpRunnerToken out of patch and forwards them top-level with workerOrigin
+  const saveRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      PROVIDER: JSON.stringify({ type: 'http', url: 'https://litecr-runner-abc.run.app' }),
+      httpPairingId: 'p-0123456789abcdef0123456789abcdef',
+    }),
+  }), env, fakeHub);
+  assert.equal(saveRes.status, 200);
+  const settingsCall = hubCalls.find(c => c.path === '/admin/settings');
+  assert.ok(settingsCall?.body);
+  assert.equal(settingsCall!.body!.workerOrigin, 'https://bot.example.com');
+  assert.equal(settingsCall!.body!.httpPairingId, 'p-0123456789abcdef0123456789abcdef');
+  assert.deepEqual(settingsCall!.body!.patch, {
+    PROVIDER: JSON.stringify({ type: 'http', url: 'https://litecr-runner-abc.run.app' }),
+  });
+});
+
 
 
 

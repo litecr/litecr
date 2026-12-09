@@ -1,10 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
-import { createHttpRunnerServer } from '../runner/http.ts';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+import { createHttpRunnerServer, validateDynamicWorkerUrl } from '../runner/http.ts';
 import { loadConfig } from '../core/config.ts';
+import {
+  CLOUD_RUN_APP_JSON,
+  CLOUD_RUN_PAIR_SCRIPT,
+  serveCloudRunGitRepo,
+} from '../worker/src/git-deploy.ts';
+import {
+  createTaskCallbackToken,
+  parseHttpRunnerEndpointInput,
+  verifyTaskCallbackToken,
+} from '../worker/src/util.ts';
+import { decryptSecret, encryptSecret } from '../worker/src/secrets.ts';
 
 test('HTTP runner server handles healthz, verify auth, NDJSON streaming, duplicate 409, and capacity 503', async () => {
   const reports: Array<{ id: number; body: Record<string, unknown> }> = [];
@@ -224,5 +240,207 @@ test('app.json strictly conforms to GoogleCloudPlatform/cloud-run-button schema'
       assert.equal(k, 'commands', `unexpected app.json hooks.${hookName} key: ${k}`);
     }
     assert.ok(Array.isArray(def.commands));
+  }
+
+  // Zero-prompt guarantee: RUNNER_TOKEN uses generator="secret" and no other required prompt exists.
+  assert.equal(env.RUNNER_TOKEN?.generator, 'secret');
+  assert.deepEqual(Object.keys(env), ['RUNNER_TOKEN']);
+
+  // Synthetic Cloud Run git repo app.json must obey the exact same schema.
+  const synthApp = CLOUD_RUN_APP_JSON as Record<string, unknown>;
+  for (const k of Object.keys(synthApp)) {
+    assert.ok(allowedTop.has(k), `unexpected synthetic app.json key: ${k}`);
+  }
+  const synthEnv = (synthApp.env || {}) as Record<string, Record<string, unknown>>;
+  assert.equal(synthEnv.RUNNER_TOKEN?.generator, 'secret');
+  assert.deepEqual(Object.keys(synthEnv), ['RUNNER_TOKEN']);
+
+  // scripts/cloud-run-postcreate.sh must stay in sync with worker/src/git-deploy.ts CLOUD_RUN_PAIR_SCRIPT.
+  const repoScript = fs.readFileSync(
+    path.join(import.meta.dirname, '..', 'scripts', 'cloud-run-postcreate.sh'),
+    'utf8',
+  ).replace(/\r\n/g, '\n');
+  assert.equal(repoScript, CLOUD_RUN_PAIR_SCRIPT);
+});
+
+test('serveCloudRunGitRepo serves a real Dumb HTTP Git repository clonable by git', async () => {
+  const srv = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const m = reqUrl.pathname.match(/^\/deploy\/cloudrun\/(p-[a-f0-9]{32})\.git(\/.*)$/);
+    if (!m) {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    const resp = await serveCloudRunGitRepo(m[2]!);
+    res.writeHead(resp.status, Object.fromEntries(resp.headers.entries()));
+    res.end(Buffer.from(await resp.arrayBuffer()));
+  });
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'litecr-git-deploy-'));
+  const cloneDir = path.join(tmpDir, 'repo');
+  const pairId = 'p-0123456789abcdef0123456789abcdef';
+  const cloneUrl = `http://127.0.0.1:${port}/deploy/cloudrun/${pairId}.git`;
+
+  try {
+    await execFileAsync('git', ['clone', '--quiet', cloneUrl, cloneDir]);
+    const dockerfile = fs.readFileSync(path.join(cloneDir, 'Dockerfile'), 'utf8').replace(/\r\n/g, '\n');
+    const appJson = fs.readFileSync(path.join(cloneDir, 'app.json'), 'utf8').replace(/\r\n/g, '\n');
+    const pairSh = fs.readFileSync(path.join(cloneDir, 'pair.sh'), 'utf8').replace(/\r\n/g, '\n');
+    assert.match(dockerfile, /^FROM ghcr\.io\/litecr\/litecr:latest/m);
+    assert.equal(appJson, `${JSON.stringify(CLOUD_RUN_APP_JSON, null, 2)}\n`);
+    assert.equal(pairSh, CLOUD_RUN_PAIR_SCRIPT);
+
+    const { stdout: originOut } = await execFileAsync('git', ['-C', cloneDir, 'config', '--get', 'remote.origin.url'], {
+      encoding: 'utf8',
+    });
+    assert.equal(originOut.trim(), cloneUrl);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await new Promise<void>(resolve => {
+      srv.close(() => resolve());
+      srv.closeIdleConnections?.();
+    });
+  }
+});
+
+test('task callback HMAC tokens validate taskId, expiration, and secret binding', async () => {
+  const nowSec = 1_700_000_000;
+  const tok = await createTaskCallbackToken('master-secret-123456', 42, 600, nowSec);
+  assert.equal(await verifyTaskCallbackToken(tok, 'master-secret-123456', 42, nowSec + 10), true);
+  assert.equal(await verifyTaskCallbackToken(tok, 'master-secret-123456', 43, nowSec + 10), false);
+  assert.equal(await verifyTaskCallbackToken(tok, 'other-secret-123456', 42, nowSec + 10), false);
+  assert.equal(await verifyTaskCallbackToken(tok, 'master-secret-123456', 42, nowSec + 601), false);
+  assert.equal(await verifyTaskCallbackToken(`${tok}a`, 'master-secret-123456', 42, nowSec + 10), false);
+});
+
+test('parseHttpRunnerEndpointInput parses plain HTTPS URLs and URL#token fallback format', () => {
+  const plain = parseHttpRunnerEndpointInput('https://litecr-runner-abc.run.app/');
+  assert.deepEqual(plain, { url: 'https://litecr-runner-abc.run.app' });
+
+  const withTok = parseHttpRunnerEndpointInput('https://litecr-runner-abc.run.app/#my-secret-token-12345678');
+  assert.deepEqual(withTok, {
+    url: 'https://litecr-runner-abc.run.app',
+    token: 'my-secret-token-12345678',
+  });
+
+  assert.throws(() => parseHttpRunnerEndpointInput('http://litecr-runner-abc.run.app'));
+  assert.throws(() => parseHttpRunnerEndpointInput('https://127.0.0.1/#secret-token-12345678'));
+  assert.throws(() => parseHttpRunnerEndpointInput('https://litecr-runner-abc.run.app/#short'));
+});
+
+test('encryptSecret and decryptSecret round-trip HTTP runner token with HKDF-AES-GCM', async () => {
+  const env = { GITHUB_APP_PRIVATE_KEY: 'test-root-secret-material' };
+  const envelope = await encryptSecret(env, 'HTTP_RUNNER_TOKEN', 'runner-secret-xyz');
+  assert.equal(envelope.v, 1);
+  assert.notEqual(envelope.ct, 'runner-secret-xyz');
+  const plain = await decryptSecret(env, 'HTTP_RUNNER_TOKEN', envelope);
+  assert.equal(plain, 'runner-secret-xyz');
+  assert.equal(await decryptSecret(env, 'OTHER_KEY', envelope), null);
+});
+
+test('HTTP runner without static WORKER_URL accepts dynamic workerUrl + callbackToken and enforces SSRF checks', async () => {
+  // SSRF validation on validateDynamicWorkerUrl
+  assert.equal(validateDynamicWorkerUrl('https://litecr.divcat.net/'), 'https://litecr.divcat.net');
+  assert.throws(() => validateDynamicWorkerUrl('http://litecr.divcat.net'));
+  assert.throws(() => validateDynamicWorkerUrl('https://127.0.0.1:8787'));
+  assert.throws(() => validateDynamicWorkerUrl('https://169.254.169.254'));
+  assert.throws(() => validateDynamicWorkerUrl('https://10.0.0.1'));
+  assert.throws(() => validateDynamicWorkerUrl('https://localhost'));
+
+  const seenAuthHeaders: Array<{ path: string; auth: string }> = [];
+  const workerServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      seenAuthHeaders.push({ path: req.url || '', auth: String(req.headers.authorization || '') });
+      if (req.url === '/tasks/501/claim') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          task: { repo: 'acme/app', pr: 7, trigger: 'auto', headSha: 'deadbeef' },
+          token: 'ghs_tok',
+          attempt: 1,
+          runtimeConfig: {
+            bot: 'sayu-bot',
+            model: 'google:gemini-2.5-pro',
+            modelEnv: { GOOGLE_GENERATIVE_AI_API_KEY: 'sk-goog' },
+          },
+        }));
+        return;
+      }
+      if (req.url === '/tasks/501/result') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>(resolve => workerServer.listen(0, '127.0.0.1', resolve));
+  const workerPort = (workerServer.address() as { port: number }).port;
+  const workerUrl = `http://127.0.0.1:${workerPort}`;
+
+  const srv = createHttpRunnerServer({
+    runnerToken: 'cloud-run-generated-token-1234',
+    allowInsecureWorkerUrl: true,
+    config: loadConfig({}, { requireBot: false }),
+    explicitKeys: new Set<string>(),
+    capacity: 2,
+    log: () => {},
+    runTaskImpl: async () => ({ status: 'done', reason: 'ok', verdict: 'clean' }),
+  });
+  const addr = await srv.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const ver = await fetch(`${base}/verify`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer cloud-run-generated-token-1234' },
+    });
+    assert.equal(ver.status, 200);
+    const verJson = await ver.json() as { ok: boolean; dynamicWorkerUrl: boolean };
+    assert.equal(verJson.ok, true);
+    assert.equal(verJson.dynamicWorkerUrl, true);
+
+    // Missing workerUrl when static WORKER_URL is unset -> 400
+    const missingUrl = await fetch(`${base}/run`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer cloud-run-generated-token-1234',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ taskId: 501 }),
+    });
+    assert.equal(missingUrl.status, 400);
+
+    // Valid dynamic workerUrl + task-scoped callbackToken -> runner authenticates back with callbackToken
+    const runRes = await fetch(`${base}/run`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer cloud-run-generated-token-1234',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        taskId: 501,
+        workerUrl,
+        callbackToken: 't1.501.9999999999.deadbeef',
+      }),
+    });
+    assert.equal(runRes.status, 200);
+    const lines = (await runRes.text()).trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>);
+    assert.equal(lines.at(-1)?.type, 'done');
+    assert.equal(lines.at(-1)?.status, 'done');
+    assert.deepEqual(seenAuthHeaders, [
+      { path: '/tasks/501/claim', auth: 'Bearer t1.501.9999999999.deadbeef' },
+      { path: '/tasks/501/result', auth: 'Bearer t1.501.9999999999.deadbeef' },
+    ]);
+  } finally {
+    await srv.stop();
+    await new Promise<void>(resolve => {
+      workerServer.close(() => resolve());
+      workerServer.closeIdleConnections?.();
+    });
   }
 });
