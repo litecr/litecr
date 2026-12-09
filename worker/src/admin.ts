@@ -4356,11 +4356,20 @@ function renderDashboardPage(payload: {
         return true;
       }
 
+      var CLOUD_RUN_FALLBACK_DEPLOY_URL = 'https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr';
+
       function stopPairingPoll() {
         if (httpPairingPollTimer) {
           clearInterval(httpPairingPollTimer);
           httpPairingPollTimer = null;
         }
+      }
+
+      function clearCloudRunPairingState() {
+        stopPairingPoll();
+        httpPairing = null;
+        var btn = document.getElementById('btn-deploy-cloudrun');
+        if (btn) btn.href = CLOUD_RUN_FALLBACK_DEPLOY_URL;
       }
 
       async function pollCloudRunPairingOnce() {
@@ -4374,7 +4383,7 @@ function renderDashboardPage(payload: {
           var data = await res.json();
           if (!httpPairing || httpPairing.id !== pairId) return;
           if (data.status === 'verified' && data.serviceUrl) {
-            stopPairingPoll();
+            clearCloudRunPairingState();
             var urlInput = document.getElementById('http-url');
             if (urlInput) urlInput.value = data.serviceUrl;
             pendingHttpPairingId = pairId;
@@ -4394,11 +4403,10 @@ function renderDashboardPage(payload: {
               verifyBox.textContent = '✓ ' + bits.join(' · ');
             }
           } else if (data.status === 'failed') {
-            stopPairingPoll();
-            setPairingBanner('✗ Auto-pairing verification failed: ' + (data.error || 'unknown error') + ' — you can paste the fallback URL#token printed in Cloud Shell below.', 'danger', true);
+            clearCloudRunPairingState();
+            setPairingBanner('✗ Auto-pairing verification failed: ' + (data.error || 'unknown error') + ' — click "New deploy link" to retry or paste the fallback URL#token printed in Cloud Shell below.', 'danger', true);
           } else if (data.status === 'expired') {
-            stopPairingPoll();
-            httpPairing = null;
+            clearCloudRunPairingState();
             setPairingBanner('Deploy link expired. Click "New deploy link" before starting a new deployment.', 'danger', true);
           } else if (data.status === 'verifying') {
             setPairingBanner('Verifying your new Cloud Run runner…', 'muted', false);
@@ -4418,7 +4426,7 @@ function renderDashboardPage(payload: {
         var btn = document.getElementById('btn-deploy-cloudrun');
         if (!btn) return null;
         if (!window.location || window.location.protocol !== 'https:') {
-          btn.href = 'https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr';
+          btn.href = CLOUD_RUN_FALLBACK_DEPLOY_URL;
           return null;
         }
         if (!forceNew && httpPairing && httpPairing.expiresAt > Date.now() + 60000) {
@@ -4734,7 +4742,7 @@ function renderDashboardPage(payload: {
               pendingHttpPairingId = '';
               pendingHttpPairingUrl = '';
               pendingHttpRunnerToken = null;
-              httpPairing = null;
+              clearCloudRunPairingState();
               setPairingBanner('', 'muted', false);
             }
             analyticsState.loaded = false;
@@ -4764,8 +4772,7 @@ function renderDashboardPage(payload: {
           pendingHttpPairingId = '';
           pendingHttpPairingUrl = '';
           pendingHttpRunnerToken = null;
-          httpPairing = null;
-          stopPairingPoll();
+          clearCloudRunPairingState();
           setPairingBanner('', 'muted', false);
           renderConfigForm();
           renderAiProviders();
