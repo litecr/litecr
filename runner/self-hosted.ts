@@ -1,7 +1,9 @@
 // Self-hosted provider: a long-running process that holds a WebSocket to the Worker and reviews the
 // tasks it is handed, up to RUNNER_CAPACITY at a time. Needs outbound HTTPS only.
+import { mergeRunnerRuntimeConfig, validateRunnerEffectiveConfig } from '../core/config.ts';
 import { runTask } from '../core/review.ts';
-import type { LogFn, RunnerConfig, TaskExecutionResult, TaskPayload } from '../core/types.ts';
+import { collectRuntimeSecrets, maskGitHubSecrets } from './runtime.ts';
+import type { LogFn, RunnerConfig, RunnerRuntimeConfig, TaskExecutionResult, TaskPayload } from '../core/types.ts';
 import type { NotifyFn } from './notify.ts';
 
 // Cloudflare Durable Object WebSockets cap individual messages at 1 MiB; results larger than this
@@ -14,11 +16,12 @@ interface WorkerTaskMessage {
   attempt: number;
   token: string;
   task: TaskPayload;
+  runtimeConfig?: RunnerRuntimeConfig;
 }
 
 type WorkerInboundMessage =
   | { type: 'pong' }
-  | { type: 'ready'; runnerId?: string }
+  | { type: 'ready'; runnerId?: string; runtimeConfig?: RunnerRuntimeConfig }
   | { type: 'notify'; text: string }
   | { type: 'drain'; reason?: string }
   | { type: 'drain_ack' }
@@ -37,6 +40,7 @@ export interface StartSelfHostedOptions {
   jobDeadlineMs?: number;
   drainAckTimeoutMs?: number;
   config: RunnerConfig;
+  explicitKeys?: ReadonlySet<string>;
   notify: NotifyFn;
   log?: LogFn;
   wsResultMaxBytes?: number;
@@ -80,6 +84,7 @@ export function startSelfHosted({
   jobDeadlineMs = 0,
   drainAckTimeoutMs = 5000,
   config,
+  explicitKeys = new Set<string>(),
   notify,
   log = console.log,
   wsResultMaxBytes = WS_RESULT_MAX_BYTES,
@@ -88,6 +93,7 @@ export function startSelfHosted({
   const url = baseUrl.replace(/^http/, 'ws') + '/connect';
   let sock: WebSocket | null = null;
   let runnerId = '';
+  let latestRuntimeConfig: RunnerRuntimeConfig | undefined;
   let lastPong = 0;
   let backoff = 1000;
   let stopped = false;
@@ -182,22 +188,31 @@ export function startSelfHosted({
   async function work(m: WorkerTaskMessage): Promise<void> {
     if (running.has(m.id)) return;
     lastActiveAt = Date.now();
+    const pushed = m.runtimeConfig ?? latestRuntimeConfig;
+    maskGitHubSecrets(collectRuntimeSecrets(m.token, pushed));
+    const effective = mergeRunnerRuntimeConfig(config, explicitKeys, pushed);
     const p = (async () => {
       let res: TaskExecutionResult;
-      try {
-        res = await runTask(
-          { ...m.task, id: m.id },
-          {
-            token: m.token,
-            config: { ...config, via },
-            log,
-            attempt: `${m.id}.${m.attempt}`,
-          },
-        );
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        res = { status: 'failed', reason: msg };
-        void notify(`review of ${m.task.repo}#${m.task.pr} failed: ${msg}`);
+      const configErr = validateRunnerEffectiveConfig(effective);
+      if (configErr) {
+        res = { status: 'failed', reason: configErr };
+        void notify(`review of ${m.task.repo}#${m.task.pr} failed: ${configErr}`);
+      } else {
+        try {
+          res = await runTask(
+            { ...m.task, id: m.id },
+            {
+              token: m.token,
+              config: { ...effective, via },
+              log,
+              attempt: `${m.id}.${m.attempt}`,
+            },
+          );
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          res = { status: 'failed', reason: msg };
+          void notify(`review of ${m.task.repo}#${m.task.pr} failed: ${msg}`);
+        }
       }
       log('task', m.id, res.status, res.reason || res.reviewId || '');
       // If the socket is down, the Worker reassigns the task after reconnecting; the review core
@@ -234,6 +249,10 @@ export function startSelfHosted({
       if (m.type === 'pong') { lastPong = Date.now(); return; }
       if (m.type === 'ready') {
         runnerId = String(m.runnerId || '');
+        if (m.runtimeConfig) {
+          latestRuntimeConfig = m.runtimeConfig;
+          maskGitHubSecrets(collectRuntimeSecrets(undefined, m.runtimeConfig));
+        }
         lastPong = Date.now();
         if (!everConnected) { everConnected = true; lastActiveAt = Date.now(); }
         backoff = 1000;

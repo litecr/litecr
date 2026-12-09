@@ -69,6 +69,46 @@ function isLegacyClaudeCodeAlias(id: string): boolean {
   return LEGACY_CLAUDE_CODE_ALIASES.has(lower) || /\[[^\]]+\]$/.test(lower);
 }
 
+const PROVIDER_ENV_PAIRS: Record<string, readonly [keyof ModelEnv, keyof ModelEnv]> = {
+  anthropic: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL'],
+  google: ['GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_BASE_URL'],
+  openai: ['OPENAI_API_KEY', 'OPENAI_BASE_URL'],
+  compatible: ['MODEL_API_KEY', 'MODEL_BASE_URL'],
+};
+
+export function validateModelSpec(spec: unknown): string | null {
+  const raw = String(spec || '').trim();
+  if (!raw) return 'model spec is empty';
+  if (raw.length > 128) return 'model spec is too long (max 128 characters)';
+  if (/[\r\n\t\s\u0000-\u001f\u007f]/.test(raw)) return 'model spec must not contain whitespace or control characters';
+  const { provider, id } = parseModel(raw);
+  if (!id) return `invalid model "${raw}" (expected "<provider>:<model id>" or "<anthropic model id>")`;
+  if (!Object.prototype.hasOwnProperty.call(PROVIDER_ENV_PAIRS, provider)) {
+    return `unknown model provider "${provider}" (use anthropic:, google:, openai: or compatible:)`;
+  }
+  if (provider === 'anthropic' && isLegacyClaudeCodeAlias(id)) {
+    return `legacy Claude Code alias "${id}" is not a valid API model id; specify a full model id such as "${DEFAULT_REVIEW_MODEL}"`;
+  }
+  return null;
+}
+
+/** Return only the model credentials and base URLs required by the given model specs (least privilege). */
+export function scopeModelEnv(specs: ReadonlyArray<string | undefined | null>, env: ModelEnv): ModelEnv {
+  const out: ModelEnv = {};
+  const seen = new Set<string>();
+  for (const spec of specs) {
+    if (!spec || !String(spec).trim()) continue;
+    const { provider } = parseModel(spec);
+    const pair = PROVIDER_ENV_PAIRS[provider];
+    if (!pair || seen.has(provider)) continue;
+    seen.add(provider);
+    const [keyName, urlName] = pair;
+    if (env[keyName]) out[keyName] = env[keyName];
+    if (env[urlName]) out[urlName] = env[urlName];
+  }
+  return out;
+}
+
 /** The env keys a model needs; returns null when required credentials are missing. */
 export function modelKeys(spec: unknown, env: ModelEnv): Record<string, never> | null {
   const { provider, id } = parseModel(spec);

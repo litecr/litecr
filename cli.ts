@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // pr-review-bot runner CLI.
-//   runner            self-hosted provider: connect to the Worker and review the tasks it pushes
-//   run-task <id>     one task (the GitHub Actions provider): claim it from the Worker, review, report
-import { loadConfig } from './core/config.ts';
-import { missingModelKeyMessage } from './core/llm.ts';
-import { runTask, checkGitVersion } from './core/review.ts';
+//   runner            self-hosted provider: connect to the Worker via WebSocket and review pushed tasks
+//   serve             HTTP serverless provider (Cloud Run, Fly.io, Render): listen on $PORT for POST /run
+//   auto              container default: run `serve` when $PORT is set, otherwise `runner`
+//   run-task <id>     one task (GitHub Actions provider): claim it from the Worker, review, report
+import { detectExplicitEnvKeys, loadConfig } from './core/config.ts';
+import { checkGitVersion } from './core/review.ts';
 import { startSelfHosted } from './runner/self-hosted.ts';
+import { createHttpRunnerServer } from './runner/http.ts';
+import { claimAndRunTask } from './runner/runtime.ts';
 import { makeNotify } from './runner/notify.ts';
-import type { TaskExecutionResult, TaskPayload } from './core/types.ts';
 
 const log = (...a: unknown[]): void => console.log(new Date().toISOString(), ...a);
 const need = (k: string): string => {
@@ -16,34 +18,16 @@ const need = (k: string): string => {
   return v;
 };
 
-function checkModelCredentials(config: ReturnType<typeof loadConfig>): void {
-  const checks: Array<[string, string]> = [['REVIEW_MODEL', config.model]];
-  if (config.verify !== 'off' && config.verifyModel) checks.push(['REVIEW_VERIFY_MODEL', config.verifyModel]);
-  if (config.diagram !== 'off' && config.diagramModel) checks.push(['REVIEW_DIAGRAM_MODEL', config.diagramModel]);
-  for (const [label, spec] of checks) {
-    const err = missingModelKeyMessage(spec, config.modelEnv);
-    if (err) {
-      console.error(`${label}: ${err}`);
-      process.exit(2);
-    }
-  }
-}
-
-interface ClaimResponse {
-  task: TaskPayload;
-  token: string;
-  attempt: number;
-}
-
-const [cmd, arg] = process.argv.slice(2);
-const config = loadConfig();
+const [rawCmd, arg] = process.argv.slice(2);
+const cmd = rawCmd === 'auto' ? (process.env.PORT ? 'serve' : 'runner') : rawCmd;
+const explicitKeys = detectExplicitEnvKeys(process.env);
+const config = loadConfig(process.env, { requireBot: false });
 const notify = makeNotify(process.env, log);
 const workerUrl = need('WORKER_URL').replace(/\/$/, '');
 const runnerToken = need('RUNNER_TOKEN');
 
 if (cmd === 'runner') {
   checkGitVersion();
-  checkModelCredentials(config);
   const idleTimeoutSec = Number(process.env.RUNNER_IDLE_TIMEOUT_SEC || 0);
   const maxRuntimeSec = Number(process.env.RUNNER_MAX_RUNTIME_SEC || 0);
   const jobDeadlineSec = Number(process.env.RUNNER_JOB_DEADLINE_SEC || 0);
@@ -51,6 +35,7 @@ if (cmd === 'runner') {
     workerUrl,
     runnerToken,
     config,
+    explicitKeys,
     notify,
     log,
     capacity: Number(process.env.RUNNER_CAPACITY || 1),
@@ -66,37 +51,44 @@ if (cmd === 'runner') {
   for (const s of ['SIGINT', 'SIGTERM'] as const) {
     process.on(s, async () => { log('stopping'); await r.stop(); process.exit(0); });
   }
+} else if (cmd === 'serve') {
+  checkGitVersion();
+  const port = Number(process.env.PORT || 8080);
+  const host = process.env.HOST || '0.0.0.0';
+  const hbMs = Number(process.env.HEARTBEAT_INTERVAL_MS || 15_000);
+  const srv = createHttpRunnerServer({
+    workerUrl,
+    runnerToken,
+    config,
+    explicitKeys,
+    capacity: Number(process.env.RUNNER_CAPACITY || 1),
+    via: process.env.RUNNER_VIA || 'http',
+    heartbeatIntervalMs: Number.isFinite(hbMs) && hbMs > 0 ? hbMs : 15_000,
+    log,
+  });
+  const addr = await srv.listen(port, host);
+  log(`http runner listening on ${addr.address}:${addr.port} (capacity ${Math.max(1, Number(process.env.RUNNER_CAPACITY || 1))})`);
+  for (const s of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(s, async () => { log('stopping http runner'); await srv.stop(); process.exit(0); });
+  }
 } else if (cmd === 'run-task' && arg) {
   checkGitVersion();
-  checkModelCredentials(config);
-  const call = async <T = Record<string, unknown>>(reqPath: string, body?: Record<string, unknown>): Promise<T> => {
-    const res = await fetch(workerUrl + reqPath, {
-      method: 'POST',
-      headers: { authorization: 'Bearer ' + runnerToken, 'content-type': 'application/json' },
-      body: JSON.stringify(body || {}),
-    });
-    const text = await res.text();
-    if (!res.ok) throw new Error(`${reqPath} -> ${res.status}: ${text.slice(0, 200)}`);
-    return (text ? JSON.parse(text) : {}) as T;
-  };
-  let claim: ClaimResponse;
-  try { claim = await call<ClaimResponse>(`/tasks/${arg}/claim`); }
-  catch (e) { log('claim failed:', e instanceof Error ? e.message : String(e)); process.exit(1); }
-  log('task', arg, claim.task.trigger, `${claim.task.repo}#${claim.task.pr}`);
-  let res: TaskExecutionResult;
-  try {
-    res = await runTask(
-      { ...claim.task, id: Number(arg) },
-      { token: claim.token, config: { ...config, via: 'github-actions' }, log, attempt: `${arg}.${claim.attempt}` },
-    );
-  } catch (e) {
-    res = { status: 'failed', reason: e instanceof Error ? e.message : String(e) };
+  const taskId = Number(arg);
+  if (!Number.isInteger(taskId) || taskId <= 0) {
+    console.error(`invalid task id "${arg}"`);
+    process.exit(2);
   }
-  log('result', res.status, res.reason || res.reviewId || '');
-  await call(`/tasks/${arg}/result`, { ...res, attempt: claim.attempt })
-    .catch(e => log('report failed:', e instanceof Error ? e.message : String(e)));
-  process.exit(res.status === 'failed' ? 1 : 0);
+  const outcome = await claimAndRunTask({
+    workerUrl,
+    runnerToken,
+    taskId,
+    baseConfig: config,
+    explicitKeys,
+    via: 'github-actions',
+    log,
+  });
+  process.exit(!outcome.claimed || outcome.result.status === 'failed' ? 1 : 0);
 } else {
-  console.error('usage: pr-review-bot runner | pr-review-bot run-task <task-id>');
+  console.error('usage: pr-review-bot runner | serve | auto | run-task <task-id>');
   process.exit(2);
 }

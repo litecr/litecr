@@ -6,6 +6,7 @@ import {
   buildProvider,
   GitHubActions,
   type CascadeStage,
+  type HttpRunner,
   type InWorker,
   type ProviderNode,
   type SchedulableTask,
@@ -29,6 +30,7 @@ import {
   settings,
   validateAiBaseUrl,
   validateAiSecretValue,
+  validateHttpRunnerUrl,
   type AiBaseUrlKey,
   type AiSecretKey,
   type AppOwnerInfo,
@@ -50,6 +52,8 @@ import {
   type EncryptedSecretEnvelope,
 } from './secrets.ts';
 import { reviewWithModel, reviewWithModelWithUsage, type ModelEnv } from './llm.ts';
+import { DEFAULT_REVIEW_MODEL, scopeModelEnv } from '../../core/llm.ts';
+import type { RunnerRuntimeConfig } from '../../core/types.ts';
 import { publishDiagram } from './assets.ts';
 import {
   backfillAnalyticsFromGitHub,
@@ -415,6 +419,36 @@ export class Hub extends DurableObject<WorkerEnv> {
     return buildEffectiveModelEnv(this.env, this.overrides, this.aiSecretValues);
   }
 
+  /**
+   * Builds the runtime configuration pushed to authenticated external runners (GitHub Actions,
+   * HTTP / Cloud Run, Self-Hosted). Least-privilege: only includes credentials for the provider(s)
+   * actually referenced by the configured runner models.
+   */
+  runnerRuntimeConfig(): RunnerRuntimeConfig {
+    const mainModel = this.cfg.reviewModel || DEFAULT_REVIEW_MODEL;
+    const activeModels: string[] = [mainModel];
+    if (this.cfg.reviewVerify !== 'off' && this.cfg.reviewVerifyModel) {
+      activeModels.push(this.cfg.reviewVerifyModel);
+    }
+    if (this.cfg.reviewDiagram !== 'off' && this.cfg.reviewDiagramModel) {
+      activeModels.push(this.cfg.reviewDiagramModel);
+    }
+    const scopedEnv = scopeModelEnv(activeModels, this.modelEnv());
+    const out: RunnerRuntimeConfig = {
+      bot: this.cfg.bot,
+      authors: [...this.cfg.authors],
+      api: this.cfg.api,
+      verify: this.cfg.reviewVerify,
+      diagram: this.cfg.reviewDiagram,
+    };
+    if (this.cfg.reviewModel) out.model = this.cfg.reviewModel;
+    if (this.cfg.reviewVerifyModel) out.verifyModel = this.cfg.reviewVerifyModel;
+    if (this.cfg.reviewDiagramModel) out.diagramModel = this.cfg.reviewDiagramModel;
+    if (this.cfg.reviewMaxSteps > 0) out.maxSteps = this.cfg.reviewMaxSteps;
+    if (Object.keys(scopedEnv).length > 0) out.modelEnv = scopedEnv;
+    return out;
+  }
+
   loadOverrides(): RuntimeSettingsOverrides {
     const raw = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'admin_settings'`).toArray()[0]?.v;
     if (!raw) return {};
@@ -516,6 +550,12 @@ export class Hub extends DurableObject<WorkerEnv> {
       effective: {
         CHECK: this.cfg.check,
         REVIEW_AUTHORS: this.cfg.authors.join(', '),
+        REVIEW_MODEL: this.cfg.reviewModel,
+        REVIEW_VERIFY: this.cfg.reviewVerify,
+        REVIEW_VERIFY_MODEL: this.cfg.reviewVerifyModel,
+        REVIEW_DIAGRAM: this.cfg.reviewDiagram,
+        REVIEW_DIAGRAM_MODEL: this.cfg.reviewDiagramModel,
+        REVIEW_MAX_STEPS: this.cfg.reviewMaxSteps ? String(this.cfg.reviewMaxSteps) : '',
         ALLOWED_OWNERS: this.overrides.ALLOWED_OWNERS !== undefined ? this.overrides.ALLOWED_OWNERS : defaults.ALLOWED_OWNERS,
         ADMIN_USERS: this.cfg.adminUsers.join(', '),
         DIAGRAMS: this.cfg.diagrams ? 'on' : 'off',
@@ -892,13 +932,74 @@ export class Hub extends DurableObject<WorkerEnv> {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
       }
     }
+    if (p === '/admin/verify-http-runner' && req.method === 'POST') {
+      let body: { url?: unknown };
+      try {
+        body = await req.json<{ url?: unknown }>();
+      } catch {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      let cleanUrl: string;
+      try {
+        cleanUrl = validateHttpRunnerUrl(body?.url);
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+      const token = String(this.env.RUNNER_TOKEN || '').trim();
+      if (!token) {
+        return Response.json({
+          ok: false,
+          error: 'RUNNER_TOKEN is not configured on this Worker. Set RUNNER_TOKEN via wrangler secret put RUNNER_TOKEN first.',
+        }, { status: 400 });
+      }
+      const started = Date.now();
+      try {
+        const res = await fetch(`${cleanUrl}/verify`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: '{}',
+          redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
+        });
+        const latencyMs = Date.now() - started;
+        const text = await res.text();
+        let data: Record<string, unknown> | null = null;
+        try { data = text ? JSON.parse(text) as Record<string, unknown> : null; } catch {}
+        if (!res.ok) {
+          const hint = res.status === 401 || res.status === 403
+            ? 'RUNNER_TOKEN mismatch: the runner rejected this Worker\'s RUNNER_TOKEN.'
+            : res.status === 404
+              ? 'Endpoint returned 404 on POST /verify. Make sure the service is running LiteCR HTTP runner (`serve`).'
+              : `Runner returned HTTP ${res.status}${data?.error ? `: ${String(data.error)}` : ''}`;
+          return Response.json({ ok: false, status: res.status, latencyMs, error: hint });
+        }
+        return Response.json({
+          ok: Boolean(data?.ok !== false),
+          status: res.status,
+          latencyMs,
+          runner: {
+            mode: typeof data?.mode === 'string' ? data.mode : 'http',
+            busy: typeof data?.busy === 'number' ? data.busy : 0,
+            capacity: typeof data?.capacity === 'number' ? data.capacity : 1,
+            workerUrlConfigured: Boolean(data?.workerUrlConfigured),
+          },
+        });
+      } catch (err) {
+        const latencyMs = Date.now() - started;
+        return Response.json({
+          ok: false,
+          latencyMs,
+          error: `Could not reach ${cleanUrl}/verify: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
     let m: RegExpMatchArray | null;
     if ((m = p.match(/^\/tasks\/(\d+)\/claim$/))) return this.claim(Number(m[1]));
     if ((m = p.match(/^\/tasks\/(\d+)\/result$/))) {
       const body = await req.json<ResultPayload>();
       const ok = await this.result(Number(m[1]), body, row => {
         const kind = row.provider && this.kindOf(row.provider);
-        if (kind === 'github-actions' && !row.runner) return true;
+        if ((kind === 'github-actions' || kind === 'http') && !row.runner) return true;
         return (kind === 'self-hosted' || (kind === 'github-actions' && !!row.runner))
           && typeof body.runnerId === 'string' && body.runnerId.length > 0
           && (row.runner === body.runnerId || row.orphan_at != null);
@@ -1116,7 +1217,14 @@ export class Hub extends DurableObject<WorkerEnv> {
     const token = await this.tokenFor(t);
     const now = Date.now();
     this.save(t, { state: 'assigned', provider: path, runner: runner.st.id, assigned_at: now, claimed_at: now, orphan_at: null });
-    runner.ws.send(JSON.stringify({ type: 'task', id: t.id, attempt: t.attempts, task: this.taskBody(t), token }));
+    runner.ws.send(JSON.stringify({
+      type: 'task',
+      id: t.id,
+      attempt: t.attempts,
+      task: this.taskBody(t),
+      token,
+      runtimeConfig: this.runnerRuntimeConfig(),
+    }));
   }
 
   accept(): Response {
@@ -1154,7 +1262,7 @@ export class Hub extends DurableObject<WorkerEnv> {
         draining: Boolean(m.draining),
       };
       ws.serializeAttachment(att);
-      ws.send(JSON.stringify({ type: 'ready', runnerId: id }));
+      ws.send(JSON.stringify({ type: 'ready', runnerId: id, runtimeConfig: this.runnerRuntimeConfig() }));
       if (att.draining) ws.send(JSON.stringify({ type: 'drain_ack' }));
       // Tasks this runner was already working on before a reconnect stay with it.
       for (const tid of Array.isArray(m.running) ? m.running : []) {
@@ -1202,6 +1310,71 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   override async webSocketError(ws: WebSocket): Promise<void> {
     return this.webSocketClose(ws);
+  }
+
+  // ---------- HTTP Serverless Runner (Cloud Run, Fly.io, Render, …) ----------
+  async dispatchHttp(t: LoadedTask, path: string, p: HttpRunner): Promise<'assigned' | 'wait'> {
+    const runnerToken = String(this.env.RUNNER_TOKEN || '').trim();
+    if (!runnerToken) throw new Error('RUNNER_TOKEN is required for http provider');
+    const cleanUrl = validateHttpRunnerUrl(p.url);
+    const assignedAt = Date.now();
+    this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: assignedAt, claimed_at: null, orphan_at: null });
+
+    const revertIfUnclaimed = (): void => {
+      const fresh = this.load(this.row(t.id));
+      if (fresh && fresh.state === 'assigned' && fresh.provider === path && !fresh.claimed_at && fresh.assigned_at === assignedAt) {
+        this.save(fresh, { state: 'pending', provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });
+      }
+    };
+
+    const ac = new AbortController();
+    const connectTimer = setTimeout(() => ac.abort(), 30_000);
+    let res: Response;
+    try {
+      res = await fetch(`${cleanUrl}/run`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${runnerToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ taskId: t.id }),
+        redirect: 'error',
+        signal: ac.signal,
+      });
+    } catch (err) {
+      clearTimeout(connectTimer);
+      revertIfUnclaimed();
+      throw err;
+    }
+    clearTimeout(connectTimer);
+
+    if (res.status === 503 || res.status === 429) {
+      await res.body?.cancel().catch(() => {});
+      revertIfUnclaimed();
+      return 'wait';
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      revertIfUnclaimed();
+      throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`);
+    }
+
+    // Drain the NDJSON heartbeat stream in the background so Cloudflare keeps the connection open
+    // (preserving Cloud Run request-based CPU allocation) while avoiding idle timeouts.
+    if (res.body) {
+      const body = res.body;
+      this.ctx.waitUntil((async () => {
+        const reader = body.getReader();
+        try {
+          for (;;) {
+            const { done } = await reader.read();
+            if (done) break;
+          }
+        } catch {
+          // Disconnects are benign once the runner has claimed the task; lease recovery handles crashes.
+        } finally {
+          reader.releaseLock();
+        }
+      })());
+    }
+    return 'assigned';
   }
 
   // ---------- GitHub Actions ----------
@@ -1280,11 +1453,17 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   async claim(id: number): Promise<Response> {
     const t = this.load(this.row(id));
-    if (!t || t.state !== 'assigned' || this.kindOf(t.provider) !== 'github-actions' || t.runner) return new Response('no such task', { status: 404 });
+    const kind = t ? this.kindOf(t.provider) : null;
+    if (!t || t.state !== 'assigned' || (kind !== 'github-actions' && kind !== 'http') || t.runner) return new Response('no such task', { status: 404 });
     if (t.claimed_at) return new Response('already claimed', { status: 409 }); // one run per dispatch
     const token = await this.tokenFor(t);
     this.save(t, { claimed_at: Date.now() });
-    return Response.json({ task: this.taskBody(t), attempt: t.attempts, token });
+    return Response.json({
+      task: this.taskBody(t),
+      attempt: t.attempts,
+      token,
+      runtimeConfig: this.runnerRuntimeConfig(),
+    });
   }
 
   // ---------- in-Worker reviews ----------
@@ -1658,7 +1837,9 @@ export class Hub extends DurableObject<WorkerEnv> {
         continue;
       }
       if (now - (t.claimed_at || t.assigned_at || 0) > (node?.leaseMs || LEASE_MS)) this.failed(t, 'no result before the lease ran out');
-      else if (kind === 'github-actions' && !t.runner && !t.claimed_at && now - (t.assigned_at || 0) > CLAIM_MS) this.failed(t, 'the workflow never claimed the task');
+      else if ((kind === 'github-actions' || kind === 'http') && !t.runner && !t.claimed_at && now - (t.assigned_at || 0) > CLAIM_MS) {
+        this.failed(t, kind === 'http' ? 'the HTTP runner never claimed the task' : 'the workflow never claimed the task');
+      }
       else if ((kind === 'self-hosted' || (kind === 'github-actions' && !!t.runner)) && t.orphan_at && now - t.orphan_at > (kind === 'github-actions' ? POOL_ORPHAN_MS : ORPHAN_MS)) {
         // Not a failure of the review: offer it again (a cascade moves on if the runner stays away).
         this.save(t, { state: 'pending', provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });

@@ -32,9 +32,14 @@ import {
   validateAiBaseUrl,
   validateAiSecretValue,
   validateAllowedOwners,
+  validateHttpRunnerUrl,
   validateNotifyWebhook,
   validateProviderJson,
   validateReviewAuthors,
+  validateReviewDiagram,
+  validateReviewMaxSteps,
+  validateReviewModel,
+  validateReviewVerify,
   type AiBaseUrlKey,
   type AiSecretKey,
   type RuntimeSettingsOverrides,
@@ -92,6 +97,12 @@ function sampleHubState(
         PROVIDER: eff.provider,
         NOTIFY_WEBHOOK: eff.notifyWebhook,
         WEEKLY_DIGEST: eff.weeklyDigest,
+        REVIEW_MODEL: eff.reviewModel,
+        REVIEW_VERIFY: eff.reviewVerify,
+        REVIEW_VERIFY_MODEL: eff.reviewVerifyModel,
+        REVIEW_DIAGRAM: eff.reviewDiagram,
+        REVIEW_DIAGRAM_MODEL: eff.reviewDiagramModel,
+        REVIEW_MAX_STEPS: String(eff.reviewMaxSteps),
         ANTHROPIC_BASE_URL: overrides.ANTHROPIC_BASE_URL ?? defaults.ANTHROPIC_BASE_URL,
         OPENAI_BASE_URL: overrides.OPENAI_BASE_URL ?? defaults.OPENAI_BASE_URL,
         GOOGLE_BASE_URL: overrides.GOOGLE_BASE_URL ?? defaults.GOOGLE_BASE_URL,
@@ -274,6 +285,15 @@ function createFakeHub(
           });
         } catch (err) {
           return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+        }
+      }
+      if (url.pathname === '/admin/verify-http-runner' && req.method === 'POST') {
+        const body = await req.json() as { url?: unknown };
+        try {
+          const valid = validateHttpRunnerUrl(body.url);
+          return Response.json({ ok: true, url: valid, status: 200, capacity: 2, busy: 0, latencyMs: 18 });
+        } catch (err) {
+          return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
         }
       }
       if (url.pathname === '/reconcile' && req.method === 'POST') {
@@ -2135,6 +2155,257 @@ test('dashboard Allowed Owners chip editor warns before saving an owner-less lis
   assert.equal(confirmPrompts.length, 2);
   assert.equal(postedPatches.length, 1);
   assert.equal(postedPatches[0]!.ALLOWED_OWNERS, 'stkevintan, litecr');
+});
+
+test('validators and overrides handle HTTP runner URL and REVIEW_* settings', () => {
+  assert.equal(validateHttpRunnerUrl('https://litecr-runner-abc.a.run.app/'), 'https://litecr-runner-abc.a.run.app');
+  assert.throws(() => validateHttpRunnerUrl('http://litecr-runner-abc.a.run.app'), /https/i);
+  assert.throws(() => validateHttpRunnerUrl('https://localhost:8080'), /private|local/i);
+  assert.throws(() => validateHttpRunnerUrl('https://169.254.169.254/latest'), /private|local/i);
+  assert.throws(() => validateHttpRunnerUrl('https://10.0.0.1/run'), /private|local/i);
+  assert.throws(() => validateHttpRunnerUrl('https://user:pass@runner.example.com'), /credentials/i);
+  assert.throws(() => validateHttpRunnerUrl('https://runner.example.com?foo=1'), /query/i);
+
+  const httpProv = validateProviderJson(JSON.stringify({
+    type: 'http',
+    url: 'https://litecr-runner.a.run.app/',
+    maxConcurrency: 3,
+    timeoutSec: 600,
+  }));
+  assert.equal(JSON.parse(httpProv).type, 'http');
+  assert.throws(() => validateProviderJson(JSON.stringify({ type: 'http', url: 'http://insecure.example.com' })), /https/i);
+  const cascadeProv = validateProviderJson(JSON.stringify({
+    type: 'cascade',
+    after: 120,
+    providers: [
+      { type: 'self-hosted', offlineAfter: 60 },
+      { type: 'http', url: 'https://litecr-runner.a.run.app', maxConcurrency: 2 },
+      { type: 'worker', model: 'anthropic:claude-sonnet-5-5' },
+    ],
+  }));
+  assert.equal(JSON.parse(cascadeProv).providers.length, 3);
+
+  assert.equal(validateReviewModel('REVIEW_MODEL', 'google:gemini-2.5-pro'), 'google:gemini-2.5-pro');
+  assert.throws(() => validateReviewModel('REVIEW_MODEL', 'badprov:model'), /unknown model provider/i);
+  assert.equal(validateReviewVerify('all'), 'all');
+  assert.throws(() => validateReviewVerify('maybe'), /REVIEW_VERIFY/);
+  assert.equal(validateReviewDiagram('auto'), 'auto');
+  assert.throws(() => validateReviewDiagram('sometimes'), /REVIEW_DIAGRAM/);
+  assert.equal(validateReviewMaxSteps('30'), '30');
+  assert.throws(() => validateReviewMaxSteps('0'), /between 1 and 100/);
+  assert.throws(() => validateReviewMaxSteps('200'), /between 1 and 100/);
+
+  const env: WorkerEnvVars = { BOT_SLUG: 'sayu-bot' };
+  const merged = mergeValidatedOverrides({}, {
+    REVIEW_MODEL: 'google:gemini-2.5-pro',
+    REVIEW_VERIFY: 'all',
+    REVIEW_VERIFY_MODEL: 'openai:gpt-5-mini',
+    REVIEW_DIAGRAM: 'auto',
+    REVIEW_DIAGRAM_MODEL: 'google:gemini-2.5-flash',
+    REVIEW_MAX_STEPS: '35',
+  }, env);
+  const resolved = settings(env, merged);
+  assert.equal(resolved.reviewModel, 'google:gemini-2.5-pro');
+  assert.equal(resolved.reviewVerify, 'all');
+  assert.equal(resolved.reviewVerifyModel, 'openai:gpt-5-mini');
+  assert.equal(resolved.reviewDiagram, 'auto');
+  assert.equal(resolved.reviewDiagramModel, 'google:gemini-2.5-flash');
+  assert.equal(resolved.reviewMaxSteps, 35);
+});
+
+test('POST /admin/api/verify-http-runner enforces auth/CSRF and forwards validation', async () => {
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.httpv',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-httpv',
+    ADMIN_USERS: 'stkevintan',
+  };
+  const fakeHub = createFakeHub(env);
+  const { cookie, csrf } = await makeOAuthSession(env);
+
+  const unauth = await handleAdmin(new Request('https://bot.example.com/admin/api/verify-http-runner', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com' },
+    body: JSON.stringify({ url: 'https://runner.example.run.app' }),
+  }), env, fakeHub);
+  assert.equal(unauth.status, 401);
+
+  const noCsrf = await handleAdmin(new Request('https://bot.example.com/admin/api/verify-http-runner', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie },
+    body: JSON.stringify({ url: 'https://runner.example.run.app' }),
+  }), env, fakeHub);
+  assert.equal(noCsrf.status, 403);
+
+  const badUrl = await handleAdmin(new Request('https://bot.example.com/admin/api/verify-http-runner', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ url: 'http://127.0.0.1:8080' }),
+  }), env, fakeHub);
+  assert.equal(badUrl.status, 400);
+
+  const okRes = await handleAdmin(new Request('https://bot.example.com/admin/api/verify-http-runner', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf },
+    body: JSON.stringify({ url: 'https://litecr-runner.a.run.app/' }),
+  }), env, fakeHub);
+  assert.equal(okRes.status, 200);
+  const data = await okRes.json() as { ok: boolean; url: string; capacity: number };
+  assert.equal(data.ok, true);
+  assert.equal(data.url, 'https://litecr-runner.a.run.app');
+  assert.equal(data.capacity, 2);
+});
+
+test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly and deduplicate cascade provider cards', async () => {
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.runner-ui',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-runner-ui',
+    ADMIN_USERS: 'stkevintan',
+    PROVIDER: JSON.stringify({ type: 'worker', model: 'anthropic:claude-sonnet-5-5' }),
+  };
+  const fakeHub = createFakeHub(env);
+  const { cookie } = await makeOAuthSession(env);
+  const dashRes = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+  assert.equal(dashRes.status, 200);
+  const html = await dashRes.text();
+
+  const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+  assert.ok(stateMatch);
+  const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+  const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+  type MockEl = {
+    id: string;
+    value: string;
+    checked: boolean;
+    textContent: string;
+    className: string;
+    placeholder: string;
+    disabled: boolean;
+    style: Record<string, string>;
+    children: MockEl[];
+    listeners: Record<string, Array<(e?: unknown) => unknown>>;
+    attrs: Record<string, string>;
+    classes: Set<string>;
+    classList: { toggle: (c: string, f?: boolean) => void; add: (c: string) => void; remove: (c: string) => void };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void;
+    appendChild: (c: MockEl) => MockEl;
+    removeChild: (c: MockEl) => MockEl;
+    focus: () => void;
+    firstChild: MockEl | null;
+  };
+  const elements = new Map<string, MockEl>();
+  const makeEl = (id = ''): MockEl => {
+    const classes = new Set<string>();
+    const el: MockEl = {
+      id,
+      value: '',
+      checked: false,
+      textContent: '',
+      className: '',
+      placeholder: '',
+      disabled: false,
+      style: {},
+      children: [],
+      listeners: {},
+      attrs: {},
+      classes,
+      classList: {
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      getAttribute(k) { return el.attrs[k] ?? null; },
+      addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+      appendChild(c) { el.children.push(c); return c; },
+      removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+      focus() {},
+      get firstChild() { return el.children[0] ?? null; },
+    };
+    return el;
+  };
+  const getEl = (id: string): MockEl => {
+    let el = elements.get(id);
+    if (!el) { el = makeEl(id); elements.set(id, el); }
+    return el;
+  };
+  getEl('initial-state').textContent = stateMatch![1]!;
+
+  const modeCards = ['worker', 'http', 'self-hosted', 'github-actions', 'cascade'].map(m => {
+    const c = makeEl('card-' + m);
+    c.setAttribute('data-mode', m);
+    return c;
+  });
+  const postedPatches: Array<Record<string, unknown>> = [];
+  const sandbox = {
+    console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, URL, parseInt,
+    fetch: async (url: string, init?: { body?: string }) => {
+      if (url === '/admin/api/settings') {
+        const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        postedPatches.push(patch);
+        const st = sampleHubState(mergeValidatedOverrides({}, patch, env), env);
+        return { ok: true, status: 200, json: async () => ({ ok: true, config: st.config, aiSecrets: st.aiSecrets }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl(),
+      createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+      querySelector: () => makeEl(),
+      querySelectorAll: (sel: string) => (sel === '#mode-choices .choice-card' ? modeCards : []),
+    },
+    window: { location: { href: 'https://bot.example.com/admin', origin: 'https://bot.example.com' } },
+  };
+  vm.runInNewContext(inlineScript, sandbox);
+
+  assert.equal(getEl('cfg-runner-runtime').classes.has('hidden'), true);
+  assert.match(getEl('http-gcloud-cmd').textContent, /WORKER_URL=https:\/\/bot\.example\.com/);
+
+  modeCards.find(c => c.getAttribute('data-mode') === 'http')!.listeners.click![0]!();
+  assert.equal(getEl('mode-panel-http').classes.has('hidden'), false);
+  assert.equal(getEl('cfg-runner-runtime').classes.has('hidden'), false);
+  assert.deepEqual(getEl('runner-ai-creds').children.map(c => c.getAttribute('data-ai-provider')), ['anthropic']);
+
+  getEl('http-url').value = 'https://litecr-runner-xyz.a.run.app';
+  getEl('http-concurrency').value = '3';
+  getEl('http-timeout').value = '1200';
+  getEl('rr-provider').value = 'google';
+  getEl('rr-provider').listeners.change![0]!();
+  getEl('rr-model').value = 'gemini-2.5-pro';
+  getEl('rr-verify').value = 'all';
+  getEl('rr-verify-model').value = 'openai:gpt-5-mini';
+  getEl('rr-verify-model').listeners.input![0]!();
+  getEl('rr-diagram').value = 'auto';
+  getEl('rr-max-steps').value = '30';
+
+  assert.deepEqual(
+    getEl('runner-ai-creds').children.map(c => c.getAttribute('data-ai-provider')),
+    ['google', 'openai'],
+  );
+
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(postedPatches.length, 1);
+  assert.deepEqual(JSON.parse(String(postedPatches[0]!.PROVIDER)), {
+    type: 'http',
+    url: 'https://litecr-runner-xyz.a.run.app',
+    maxConcurrency: 3,
+    timeoutSec: 1200,
+  });
+  assert.equal(postedPatches[0]!.REVIEW_MODEL, 'google:gemini-2.5-pro');
+  assert.equal(postedPatches[0]!.REVIEW_VERIFY, 'all');
+  assert.equal(postedPatches[0]!.REVIEW_VERIFY_MODEL, 'openai:gpt-5-mini');
+  assert.equal(postedPatches[0]!.REVIEW_DIAGRAM, 'auto');
+  assert.equal(postedPatches[0]!.REVIEW_MAX_STEPS, '30');
+
+  modeCards.find(c => c.getAttribute('data-mode') === 'cascade')!.listeners.click![0]!();
+  getEl('c-use-w').checked = true;
+  getEl('c-w-provider').value = 'google';
+  getEl('c-w-provider').listeners.change![0]!();
+  assert.deepEqual(getEl('cascade-ai-creds').children.map(c => c.getAttribute('data-ai-provider')), ['google']);
+  assert.deepEqual(getEl('runner-ai-creds').children.map(c => c.getAttribute('data-ai-provider')), ['openai']);
 });
 
 

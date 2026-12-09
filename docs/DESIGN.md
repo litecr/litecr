@@ -79,6 +79,7 @@ GitHub delivery id 另存一张表，同一投递重发直接忽略。
 | type | 说明 | 参数 |
 |---|---|---|
 | `self-hosted` | 推给在线且有空位的 runner（WebSocket）。没有 runner 连着超过 `offlineAfter` 秒就是 unavailable，否则 wait | `offlineAfter`（默认 60） |
+| `http` | 通用无状态 HTTPS runner（适配 GCP Cloud Run / Fly.io / 容器平台，scale-to-zero）。Worker `POST <url>/run`（`Authorization: Bearer <RUNNER_TOKEN>`），runner 立即返回 `200 application/x-ndjson` 流并定期输出心跳保持容器 CPU 分配，同时经 `POST /tasks/:id/claim` 向 Worker 领取短时 GitHub token 与 `/admin` 下发的运行时配置。支持 `/healthz` 与 `/verify`（`/admin` 一键验活）；并发满时返回 `503`（`wait`），错误进入退避并可降级到 cascade 下一级 | `url`（HTTPS，必填）、`maxConcurrency`（默认 2）、`timeoutSec`（默认 900）、`visibility`（可选） |
 | `github-actions` | 在 runner 仓库 dispatch workflow。默认 one-shot（每任务起一次）；开启 `pool` 后改为按需扩缩容的 **warm pool**（scale-to-zero）：空闲池化 runner 直接 WebSocket 复用，无空闲时按需求补起新 VM（不超过 `maxConcurrency`），空闲超过 `idleTimeoutSec` 或运行时长达到 `maxRuntimeSec` 时通过两阶段 `draining` / `drain_ack` 优雅退出，超出 `minIdle` 的多余空闲 VM 会立即回收 | `repo`（必填）、`workflow`（默认 review.yml）、`ref`（默认 main）、`maxConcurrency`（默认 2）、`visibility`（可选 `"public"` / `"private"`）、`pool`（可选 `true` 或 `{ idleTimeoutSec, maxRuntimeSec, minIdle, startupTimeoutSec }`） |
 | `worker` | **默认**。在 Worker 里用 GitHub API 取 diff、直接调模型 API（强制 tool 输出结构化结果）后发 review；只看得到 diff。没配 `ANTHROPIC_API_KEY` 时 unavailable | `model`（默认 claude-sonnet-5-5）、`maxConcurrency`（默认 2）、`maxDiffKB`（默认 300，超出截断并在 summary 里说明）、`visibility`（可选） |
 | `cascade` | 按顺序尝试与任务 `visibility` 匹配的子 provider：当前级 unavailable，或 wait 超过 `after` 秒，就降到下一匹配级；某级接下后执行失败，重试从下一匹配级开始。本身也是 provider，可嵌套 | `providers`（列表）、`after`（默认 180）、`visibility`（可选） |
@@ -125,7 +126,7 @@ build / test：默认关闭（需要执行 PR 代码，安全与耗时都另说�
 | App 私钥 | 仅 Worker secret | 签 App JWT、给任务签发 installation token、dispatch workflow、对账 |
 | Webhook secret | Worker secret + App 设置 | 验签 |
 | `RUNNER_TOKEN` | Worker secret + 每个 runner | runner 连接 / Actions 回报结果、领取 token |
-| 模型 key | runner 所在处（Actions secrets / 本机环境） | 调 LLM |
+| 模型 key | `/admin`（AES-256-GCM 加密存于 DO SQLite）或 runner 本机 env | 调 LLM；由 Worker 经 `RUNNER_TOKEN` 鉴权通道按最小权限仅下发当前激活 provider 家族的 key（`scopeModelEnv`），不进 `workflow_dispatch` inputs，Actions 日志自动 `::add-mask::`；优先级固定为 `runner 显式本地 env > Worker /admin 下发 > 默认值` |
 
 runner 不持有 App 私钥：self-hosted 在 WebSocket 任务消息里收到 token；Actions 运行开始时凭 `RUNNER_TOKEN` + 任务 id 向 Worker 领 token（不放进 workflow 输入，避免出现在运行页面）。
 

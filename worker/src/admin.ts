@@ -700,7 +700,7 @@ function renderDashboardPage(payload: {
           <div class="card-head">
             <div>
               <h2>Execution &amp; AI Model</h2>
-              <p class="sub">Choose where pull request reviews run and which AI model powers in-Worker reviews.</p>
+              <p class="sub">Choose where pull request reviews run, configure your AI model &amp; review settings, and manage encrypted API keys.</p>
             </div>
           </div>
 
@@ -711,7 +711,11 @@ function renderDashboardPage(payload: {
           <div class="choice-grid" id="mode-choices">
             <button class="choice-card" type="button" data-mode="worker">
               <div class="choice-top"><span class="choice-title">Cloudflare Worker</span><span class="choice-radio"></span></div>
-              <div class="choice-desc">Zero-server. Runs reviews directly here using your selected AI model.</div>
+              <div class="choice-desc">Zero-server. Fast diff-only reviews directly here using your selected AI model.</div>
+            </button>
+            <button class="choice-card" type="button" data-mode="http">
+              <div class="choice-top"><span class="choice-title">Cloud Run / HTTP</span><span class="choice-radio"></span></div>
+              <div class="choice-desc">Serverless container with full repo checkout. Works on Google Cloud Run Free Tier.</div>
             </button>
             <button class="choice-card" type="button" data-mode="self-hosted">
               <div class="choice-top"><span class="choice-title">Self-Hosted Runner</span><span class="choice-radio"></span></div>
@@ -753,6 +757,45 @@ function renderDashboardPage(payload: {
               <div>
                 <div class="field-head"><label for="w-maxdiff">Max diff size (KB)</label></div>
                 <input id="w-maxdiff" type="number" min="10" max="5000" value="300">
+              </div>
+            </div>
+          </div>
+
+          <div class="subpanel hidden" id="mode-panel-http">
+            <div class="subpanel-title">Cloud Run / HTTP Runner Setup</div>
+            <div class="step-box">
+              <div class="step-head">
+                <span style="font-weight:600;font-size:13.5px">Step 1 · Deploy the runner container (once)</span>
+                <a class="btn btn-sm" href="https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr" target="_blank" rel="noopener noreferrer">Deploy to Google Cloud Run</a>
+              </div>
+              <div class="hint" style="margin-top:6px">Or deploy the pre-built container in ~15 seconds from Google Cloud Shell (only 2 environment variables needed — AI models &amp; keys are pushed automatically from below):</div>
+              <pre class="an-code-block" id="http-gcloud-cmd" style="max-height:130px;margin:8px 0"></pre>
+              <div class="actions">
+                <button class="btn btn-sec btn-sm" type="button" id="btn-copy-gcloud">Copy gcloud command</button>
+              </div>
+            </div>
+            <div class="step-box">
+              <div class="step-head" style="margin-bottom:10px">
+                <span style="font-weight:600;font-size:13.5px">Step 2 · Connect &amp; verify endpoint</span>
+              </div>
+              <div class="field">
+                <div class="field-head"><label for="http-url">Runner endpoint URL</label></div>
+                <div class="owner-add-row">
+                  <input id="http-url" class="mono-input" type="text" placeholder="https://litecr-runner-xxxx.a.run.app">
+                  <button class="btn btn-sec btn-sm" type="button" id="btn-verify-http">Verify Endpoint</button>
+                </div>
+                <div class="hint">HTTPS URL of your Cloud Run service (or any compatible HTTP runner). Authenticated with your shared runner token.</div>
+                <div id="http-verify-result" class="hint hidden" style="margin-top:8px"></div>
+              </div>
+              <div class="row-2">
+                <div>
+                  <div class="field-head"><label for="http-concurrency">Max concurrent reviews</label></div>
+                  <input id="http-concurrency" type="number" min="1" max="16" value="2">
+                </div>
+                <div>
+                  <div class="field-head"><label for="http-timeout">Task timeout (seconds)</label></div>
+                  <input id="http-timeout" type="number" min="30" max="3600" value="900">
+                </div>
               </div>
             </div>
           </div>
@@ -825,7 +868,27 @@ function renderDashboardPage(payload: {
             </div>
             <div class="step-box">
               <div class="step-head">
-                <label class="step-check"><input id="c-use-gh" type="checkbox"><span>2. GitHub Actions</span></label>
+                <label class="step-check"><input id="c-use-http" type="checkbox"><span>2. Cloud Run / HTTP</span></label>
+                <span class="pill">Serverless</span>
+              </div>
+              <div class="step-body hidden" id="c-http-body">
+                <div class="field">
+                  <div class="field-head"><label for="c-http-url">Runner endpoint URL</label></div>
+                  <div class="owner-add-row">
+                    <input id="c-http-url" class="mono-input" type="text" placeholder="https://litecr-runner-xxxx.a.run.app">
+                    <button class="btn btn-sec btn-sm" type="button" id="btn-verify-c-http">Verify</button>
+                  </div>
+                  <div id="c-http-verify-result" class="hint hidden" style="margin-top:6px"></div>
+                </div>
+                <div class="field">
+                  <div class="field-head"><label for="c-http-concurrency">Max concurrent</label></div>
+                  <input id="c-http-concurrency" type="number" min="1" max="16" value="2">
+                </div>
+              </div>
+            </div>
+            <div class="step-box">
+              <div class="step-head">
+                <label class="step-check"><input id="c-use-gh" type="checkbox"><span>3. GitHub Actions</span></label>
                 <span class="pill">Secondary</span>
               </div>
               <div class="step-body hidden" id="c-gh-body">
@@ -853,7 +916,7 @@ function renderDashboardPage(payload: {
             </div>
             <div class="step-box">
               <div class="step-head">
-                <label class="step-check"><input id="c-use-w" type="checkbox"><span>3. Cloudflare Worker</span></label>
+                <label class="step-check"><input id="c-use-w" type="checkbox"><span>4. Cloudflare Worker</span></label>
                 <span class="pill">Zero-server fallback</span>
               </div>
               <div class="step-body hidden" id="c-w-body">
@@ -886,6 +949,64 @@ function renderDashboardPage(payload: {
             <textarea id="f-provider-raw" spellcheck="false"></textarea>
             <div class="hint" id="custom-routing-hint">Used for advanced rules such as splitting public and private repositories.</div>
             <div id="custom-ai-creds" class="ai-inline-slot" style="margin-bottom:0"></div>
+          </div>
+
+          <div class="subpanel hidden" id="cfg-runner-runtime">
+            <div class="subpanel-title">Runner AI Model &amp; Review Settings</div>
+            <div class="hint" style="margin:0 0 12px">Pushed securely from this Worker to external runners (Cloud Run, Self-Hosted, GitHub Actions) over authenticated HTTPS / WebSocket. Local runner environment variables override these values when set.</div>
+            <div class="row-2 field">
+              <div>
+                <div class="field-head"><label for="rr-provider">Primary AI Provider</label></div>
+                <select id="rr-provider">
+                  <option value="anthropic">Anthropic</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="google">Google Gemini</option>
+                  <option value="compatible">OpenAI-Compatible</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-head"><label for="rr-model">Primary model name</label></div>
+                <input id="rr-model" class="mono-input" type="text" placeholder="claude-sonnet-5-5">
+              </div>
+            </div>
+            <div id="runner-ai-creds" class="ai-inline-slot"></div>
+            <div class="row-2 field">
+              <div>
+                <div class="field-head"><label for="rr-verify">Verification pass</label></div>
+                <select id="rr-verify">
+                  <option value="blocking">Blocking issues only (recommended)</option>
+                  <option value="all">All issues (thorough)</option>
+                  <option value="off">Off (faster)</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-head"><label for="rr-verify-model">Verifier model (optional)</label></div>
+                <input id="rr-verify-model" class="mono-input" type="text" placeholder="Same as primary (e.g. openai:gpt-5-mini)">
+              </div>
+            </div>
+            <div class="row-2 field">
+              <div>
+                <div class="field-head"><label for="rr-diagram">Runner diagrams</label></div>
+                <select id="rr-diagram">
+                  <option value="off">Off</option>
+                  <option value="auto">Auto (substantial PRs)</option>
+                  <option value="always">Always</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-head"><label for="rr-diagram-model">Diagram model (optional)</label></div>
+                <input id="rr-diagram-model" class="mono-input" type="text" placeholder="Same as primary (e.g. google:gemini-2.5-flash)">
+              </div>
+            </div>
+            <div class="row-2">
+              <div>
+                <div class="field-head"><label for="rr-max-steps">Max agentic tool steps</label></div>
+                <input id="rr-max-steps" type="number" min="4" max="100" value="20">
+              </div>
+              <div>
+                <div class="hint" style="margin-top:26px">Caps repository exploration tool calls per review round (4–100).</div>
+              </div>
+            </div>
           </div>
 
           <div class="card-footer-row">
@@ -1315,6 +1436,7 @@ function renderDashboardPage(payload: {
       var draftAiUrls = {};
       var renderedAiSignature = '';
       var lastCustomProviders = [];
+      var lastCustomHasExternal = false;
       var OWNER_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
       var allowedOwnersWildcard = false;
       var allowedOwnersList = [];
@@ -1429,6 +1551,54 @@ function renderDashboardPage(payload: {
         }
       }
 
+      function nodeHasExternalRunner(node) {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+        if (node.type === 'self-hosted' || node.type === 'http' || node.type === 'github-actions') return true;
+        if (Array.isArray(node.providers)) {
+          for (var i = 0; i < node.providers.length; i++) {
+            if (nodeHasExternalRunner(node.providers[i])) return true;
+          }
+        }
+        return false;
+      }
+
+      function hasActiveExternalRunner() {
+        if (selectedMode === 'http' || selectedMode === 'self-hosted' || selectedMode === 'github-actions') return true;
+        if (selectedMode === 'worker') return false;
+        if (selectedMode === 'cascade') {
+          return Boolean(
+            document.getElementById('c-use-sh').checked ||
+            document.getElementById('c-use-http').checked ||
+            document.getElementById('c-use-gh').checked
+          );
+        }
+        if (selectedMode === 'custom') {
+          var raw = document.getElementById('f-provider-raw').value;
+          try {
+            lastCustomHasExternal = nodeHasExternalRunner(JSON.parse(raw || '{}'));
+          } catch (_) {}
+          return lastCustomHasExternal;
+        }
+        return false;
+      }
+
+      function getRunnerAiProviders() {
+        if (!hasActiveExternalRunner()) return [];
+        var out = [];
+        var add = function (p) {
+          if (MODEL_PLACEHOLDERS[p] && out.indexOf(p) === -1) out.push(p);
+        };
+        var rp = document.getElementById('rr-provider').value || 'anthropic';
+        add(rp);
+        var ver = document.getElementById('rr-verify').value || 'blocking';
+        var vm = String(document.getElementById('rr-verify-model').value || '').trim();
+        if (ver !== 'off' && vm) add(splitModel(vm).provider);
+        var dia = document.getElementById('rr-diagram').value || 'off';
+        var dm = String(document.getElementById('rr-diagram-model').value || '').trim();
+        if (dia !== 'off' && dm) add(splitModel(dm).provider);
+        return out;
+      }
+
       function getActiveAiProviders() {
         if (selectedMode === 'worker') {
           var wp = document.getElementById('w-provider').value || 'anthropic';
@@ -1446,6 +1616,7 @@ function renderDashboardPage(payload: {
             var found = [];
             collectWorkerProviders(parsed, found);
             lastCustomProviders = found;
+            lastCustomHasExternal = nodeHasExternalRunner(parsed);
             return found;
           } catch (_) {
             return lastCustomProviders.slice();
@@ -1475,6 +1646,15 @@ function renderDashboardPage(payload: {
             maxDiffKB: obj.maxDiffKB || 300
           };
         }
+        if (obj.type === 'http') {
+          return {
+            mode: 'http',
+            base: cloneObj(obj),
+            url: obj.url || '',
+            maxConcurrency: obj.maxConcurrency || 2,
+            timeoutSec: obj.timeoutSec || 900
+          };
+        }
         if (obj.type === 'self-hosted') {
           return { mode: 'self-hosted', base: cloneObj(obj), offlineAfter: obj.offlineAfter || 60 };
         }
@@ -1493,9 +1673,9 @@ function renderDashboardPage(payload: {
           };
         }
         if (obj.type === 'cascade' && Array.isArray(obj.providers) && obj.providers.length > 0) {
-          var order = { 'self-hosted': 1, 'github-actions': 2, worker: 3 };
+          var order = { 'self-hosted': 1, http: 2, 'github-actions': 3, worker: 4 };
           var lastOrd = 0;
-          var sh = null; var gh = null; var wk = null;
+          var sh = null; var ht = null; var gh = null; var wk = null;
           for (var i = 0; i < obj.providers.length; i++) {
             var child = obj.providers[i];
             if (!child || typeof child !== 'object' || Array.isArray(child) || child.visibility || !order[child.type] || order[child.type] <= lastOrd) {
@@ -1503,6 +1683,7 @@ function renderDashboardPage(payload: {
             }
             lastOrd = order[child.type];
             if (child.type === 'self-hosted') sh = child;
+            if (child.type === 'http') ht = child;
             if (child.type === 'github-actions') gh = child;
             if (child.type === 'worker') wk = child;
           }
@@ -1513,6 +1694,9 @@ function renderDashboardPage(payload: {
             after: obj.after || 180,
             useSh: Boolean(sh),
             shOffline: (sh && sh.offlineAfter) || 60,
+            useHttp: Boolean(ht),
+            httpUrl: (ht && ht.url) || '',
+            httpConcurrency: (ht && ht.maxConcurrency) || 2,
             useGh: Boolean(gh),
             ghRepo: (gh && gh.repo) || '',
             ghConcurrency: (gh && gh.maxConcurrency) || 2,
@@ -1541,6 +1725,16 @@ function renderDashboardPage(payload: {
           wSpec.maxConcurrency = wConc;
           wSpec.maxDiffKB = wDiff;
           return JSON.stringify(wSpec);
+        }
+        if (selectedMode === 'http') {
+          var hUrl = document.getElementById('http-url').value.trim();
+          if (!hUrl) throw new Error('Please enter your Cloud Run / HTTP runner endpoint URL (e.g. https://litecr-runner-xxxx.a.run.app).');
+          var hSpec = (originalProviderSpec && originalProviderSpec.type === 'http') ? cloneObj(originalProviderSpec) : {};
+          hSpec.type = 'http';
+          hSpec.url = hUrl;
+          hSpec.maxConcurrency = Math.max(1, parseInt(document.getElementById('http-concurrency').value, 10) || 2);
+          hSpec.timeoutSec = Math.max(30, parseInt(document.getElementById('http-timeout').value, 10) || 900);
+          return JSON.stringify(hSpec);
         }
         if (selectedMode === 'self-hosted') {
           var off = Math.max(5, parseInt(document.getElementById('sh-offline').value, 10) || 60);
@@ -1571,11 +1765,12 @@ function renderDashboardPage(payload: {
         if (selectedMode === 'cascade') {
           var cSpec = (originalProviderSpec && originalProviderSpec.type === 'cascade') ? cloneObj(originalProviderSpec) : {};
           var origChildren = Array.isArray(cSpec.providers) ? cSpec.providers : [];
-          var origSh = null; var origGa = null; var origWk = null;
+          var origSh = null; var origHt = null; var origGa = null; var origWk = null;
           for (var j = 0; j < origChildren.length; j++) {
             var oc = origChildren[j];
             if (!oc || typeof oc !== 'object' || Array.isArray(oc)) continue;
             if (oc.type === 'self-hosted' && !origSh) origSh = oc;
+            if (oc.type === 'http' && !origHt) origHt = oc;
             if (oc.type === 'github-actions' && !origGa) origGa = oc;
             if (oc.type === 'worker' && !origWk) origWk = oc;
           }
@@ -1585,6 +1780,15 @@ function renderDashboardPage(payload: {
             cShSpec.type = 'self-hosted';
             cShSpec.offlineAfter = Math.max(5, parseInt(document.getElementById('c-sh-offline').value, 10) || 60);
             list.push(cShSpec);
+          }
+          if (document.getElementById('c-use-http').checked) {
+            var cHttpUrl = document.getElementById('c-http-url').value.trim();
+            if (!cHttpUrl) throw new Error('Please enter a Cloud Run / HTTP runner endpoint URL for the fallback chain.');
+            var cHtSpec = origHt ? cloneObj(origHt) : {};
+            cHtSpec.type = 'http';
+            cHtSpec.url = cHttpUrl;
+            cHtSpec.maxConcurrency = Math.max(1, parseInt(document.getElementById('c-http-concurrency').value, 10) || 2);
+            list.push(cHtSpec);
           }
           if (document.getElementById('c-use-gh').checked) {
             var cRepo = document.getElementById('c-gh-repo').value.trim();
@@ -1629,7 +1833,7 @@ function renderDashboardPage(payload: {
         document.querySelectorAll('#mode-choices .choice-card').forEach(function (card) {
           card.classList.toggle('selected', card.getAttribute('data-mode') === mode);
         });
-        ['worker', 'self-hosted', 'github-actions', 'cascade', 'custom'].forEach(function (m) {
+        ['worker', 'http', 'self-hosted', 'github-actions', 'cascade', 'custom'].forEach(function (m) {
           document.getElementById('mode-panel-' + m).classList.toggle('hidden', m !== mode);
         });
         document.getElementById('custom-routing-notice').classList.toggle('hidden', mode !== 'custom');
@@ -1642,8 +1846,11 @@ function renderDashboardPage(payload: {
         document.getElementById('wrap-diagram-branch').classList.toggle('hidden', !document.getElementById('f-diagrams').checked);
         document.getElementById('gh-pool-fields').classList.toggle('hidden', !document.getElementById('gh-pool').checked);
         document.getElementById('c-sh-body').classList.toggle('hidden', !document.getElementById('c-use-sh').checked);
+        document.getElementById('c-http-body').classList.toggle('hidden', !document.getElementById('c-use-http').checked);
         document.getElementById('c-gh-body').classList.toggle('hidden', !document.getElementById('c-use-gh').checked);
         document.getElementById('c-w-body').classList.toggle('hidden', !document.getElementById('c-use-w').checked);
+        var runnerPanel = document.getElementById('cfg-runner-runtime');
+        if (runnerPanel) runnerPanel.classList.toggle('hidden', !hasActiveExternalRunner());
         syncAiProviders();
       }
 
@@ -1932,9 +2139,11 @@ function renderDashboardPage(payload: {
           cascade: document.getElementById('cascade-ai-creds'),
           custom: document.getElementById('custom-ai-creds')
         };
+        var runnerSlot = document.getElementById('runner-ai-creds');
         Object.keys(slots).forEach(function (k) {
           if (slots[k]) clearChildren(slots[k]);
         });
+        if (runnerSlot) clearChildren(runnerSlot);
 
         var cfg = state.config || {};
         var eff = cfg.effective || {};
@@ -1943,11 +2152,21 @@ function renderDashboardPage(payload: {
         items.forEach(function (it) { byProvider[it.provider] = it; });
 
         var activeProviders = getActiveAiProviders();
-        renderedAiSignature = selectedMode + '|' + activeProviders.join(',');
+        var runnerProviders = getRunnerAiProviders();
+        renderedAiSignature = selectedMode + '|' + activeProviders.join(',') + '|' + runnerProviders.join(',');
         var targetSlot = slots[selectedMode];
         if (targetSlot) {
           activeProviders.forEach(function (p) {
             if (byProvider[p]) targetSlot.appendChild(buildAiCard(byProvider[p], eff));
+          });
+        }
+        var allRendered = activeProviders.slice();
+        if (runnerSlot) {
+          runnerProviders.forEach(function (p) {
+            if (allRendered.indexOf(p) === -1 && byProvider[p]) {
+              runnerSlot.appendChild(buildAiCard(byProvider[p], eff));
+              allRendered.push(p);
+            }
           });
         }
 
@@ -1957,7 +2176,7 @@ function renderDashboardPage(payload: {
         var otherList = document.getElementById('other-saved-keys-list');
         if (otherWrap && otherSummary && otherList) {
           var others = items.filter(function (it) {
-            return activeProviders.indexOf(it.provider) === -1 && (it.hasOverride || it.overrideUnreadable);
+            return allRendered.indexOf(it.provider) === -1 && (it.hasOverride || it.overrideUnreadable);
           });
           clearChildren(otherList);
           if (!others.length) {
@@ -1994,8 +2213,27 @@ function renderDashboardPage(payload: {
       }
 
       function syncAiProviders() {
-        var sig = selectedMode + '|' + getActiveAiProviders().join(',');
+        var sig = selectedMode + '|' + getActiveAiProviders().join(',') + '|' + getRunnerAiProviders().join(',');
         if (sig !== renderedAiSignature) renderAiProviders();
+      }
+
+      function renderGcloudCommand() {
+        var pre = document.getElementById('http-gcloud-cmd');
+        if (!pre) return;
+        var origin = '';
+        try {
+          origin = (window && window.location && window.location.origin) || '';
+          if (!origin && window && window.location && window.location.href) {
+            origin = new URL(window.location.href).origin;
+          }
+        } catch (_) {}
+        var wUrl = origin || 'https://your-worker.workers.dev';
+        pre.textContent =
+          'gcloud run deploy litecr-runner \\\n' +
+          '  --image ghcr.io/litecr/litecr:latest \\\n' +
+          '  --region us-central1 --allow-unauthenticated \\\n' +
+          '  --cpu 1 --memory 1Gi --timeout 3600 --concurrency 1 --max-instances 3 \\\n' +
+          '  --set-env-vars "WORKER_URL=' + wUrl + ',RUNNER_TOKEN=<your-runner-token>"';
       }
 
       function applyProviderForm(raw, fallbackToWorker) {
@@ -2007,6 +2245,10 @@ function renderDashboardPage(payload: {
         document.getElementById('w-concurrency').value = String(pf.mode === 'worker' ? pf.maxConcurrency : 2);
         document.getElementById('w-maxdiff').value = String(pf.mode === 'worker' ? pf.maxDiffKB : 300);
         updateModelPlaceholder('w-provider', 'w-model');
+
+        document.getElementById('http-url').value = pf.mode === 'http' ? pf.url : '';
+        document.getElementById('http-concurrency').value = String(pf.mode === 'http' ? pf.maxConcurrency : 2);
+        document.getElementById('http-timeout').value = String(pf.mode === 'http' ? pf.timeoutSec : 900);
 
         document.getElementById('sh-offline').value = String(pf.mode === 'self-hosted' ? pf.offlineAfter : 60);
 
@@ -2021,6 +2263,9 @@ function renderDashboardPage(payload: {
         document.getElementById('c-after').value = String(pf.mode === 'cascade' ? pf.after : 180);
         document.getElementById('c-use-sh').checked = pf.mode === 'cascade' ? pf.useSh : true;
         document.getElementById('c-sh-offline').value = String(pf.mode === 'cascade' ? pf.shOffline : 60);
+        document.getElementById('c-use-http').checked = pf.mode === 'cascade' ? pf.useHttp : false;
+        document.getElementById('c-http-url').value = pf.mode === 'cascade' ? pf.httpUrl : '';
+        document.getElementById('c-http-concurrency').value = String(pf.mode === 'cascade' ? pf.httpConcurrency : 2);
         document.getElementById('c-use-gh').checked = pf.mode === 'cascade' ? pf.useGh : false;
         document.getElementById('c-gh-repo').value = pf.mode === 'cascade' ? pf.ghRepo : '';
         document.getElementById('c-gh-concurrency').value = String(pf.mode === 'cascade' ? pf.ghConcurrency : 2);
@@ -2275,6 +2520,26 @@ function renderDashboardPage(payload: {
         var ownerAddEl = document.getElementById('f-owner-add');
         if (ownerAddEl) ownerAddEl.value = '';
         loadAllowedOwners(eff.ALLOWED_OWNERS || '');
+
+        var rm = splitModel(eff.REVIEW_MODEL || 'anthropic:claude-sonnet-5-5');
+        var rrProv = document.getElementById('rr-provider');
+        var rrMod = document.getElementById('rr-model');
+        if (rrProv && rrMod) {
+          rrProv.value = rm.provider;
+          rrMod.value = rm.id;
+          updateModelPlaceholder('rr-provider', 'rr-model');
+        }
+        var rrVer = document.getElementById('rr-verify');
+        if (rrVer) rrVer.value = eff.REVIEW_VERIFY || 'blocking';
+        var rrVerMod = document.getElementById('rr-verify-model');
+        if (rrVerMod) rrVerMod.value = eff.REVIEW_VERIFY_MODEL || '';
+        var rrDia = document.getElementById('rr-diagram');
+        if (rrDia) rrDia.value = eff.REVIEW_DIAGRAM || 'off';
+        var rrDiaMod = document.getElementById('rr-diagram-model');
+        if (rrDiaMod) rrDiaMod.value = eff.REVIEW_DIAGRAM_MODEL || '';
+        var rrSteps = document.getElementById('rr-max-steps');
+        if (rrSteps) rrSteps.value = String(eff.REVIEW_MAX_STEPS || '20');
+        renderGcloudCommand();
 
         applyProviderForm(eff.PROVIDER || '{"type":"worker"}', false);
         syncConditionalPanels();
@@ -3836,7 +4101,7 @@ function renderDashboardPage(payload: {
       document.querySelectorAll('#mode-choices .choice-card').forEach(function (card) {
         card.addEventListener('click', function () {
           var m = card.getAttribute('data-mode');
-          if (m === 'cascade' && !document.getElementById('c-use-sh').checked && !document.getElementById('c-use-gh').checked && !document.getElementById('c-use-w').checked) {
+          if (m === 'cascade' && !document.getElementById('c-use-sh').checked && !document.getElementById('c-use-http').checked && !document.getElementById('c-use-gh').checked && !document.getElementById('c-use-w').checked) {
             document.getElementById('c-use-sh').checked = true;
             document.getElementById('c-use-w').checked = true;
           }
@@ -3870,13 +4135,90 @@ function renderDashboardPage(payload: {
       document.getElementById('c-w-provider').addEventListener('change', function () {
         handleProviderSelectChange('c-w-provider', 'c-w-model');
       });
+      var rrProvEl = document.getElementById('rr-provider');
+      if (rrProvEl) {
+        rrProvEl.addEventListener('change', function () {
+          var p = rrProvEl.value;
+          var inp = document.getElementById('rr-model');
+          if (inp && isDefaultModelName(inp.value)) inp.value = MODEL_PLACEHOLDERS[p] || '';
+          updateModelPlaceholder('rr-provider', 'rr-model');
+          setDirty(true);
+          syncAiProviders();
+        });
+      }
 
-      ['w-model', 'w-concurrency', 'w-maxdiff', 'sh-offline', 'gh-repo', 'gh-workflow', 'gh-ref', 'gh-concurrency', 'gh-pool', 'gh-pool-idle', 'gh-pool-min', 'c-after', 'c-use-sh', 'c-sh-offline', 'c-use-gh', 'c-gh-repo', 'c-gh-concurrency', 'c-gh-pool', 'c-use-w', 'c-w-model', 'f-provider-raw'].forEach(function (id) {
+      ['w-model', 'w-concurrency', 'w-maxdiff', 'http-url', 'http-concurrency', 'http-timeout', 'sh-offline', 'gh-repo', 'gh-workflow', 'gh-ref', 'gh-concurrency', 'gh-pool', 'gh-pool-idle', 'gh-pool-min', 'c-after', 'c-use-sh', 'c-sh-offline', 'c-use-http', 'c-http-url', 'c-http-concurrency', 'c-use-gh', 'c-gh-repo', 'c-gh-concurrency', 'c-gh-pool', 'c-use-w', 'c-w-model', 'f-provider-raw'].forEach(function (id) {
         var el = document.getElementById(id);
         if (!el) return;
         el.addEventListener('input', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
         el.addEventListener('change', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
       });
+
+      ['rr-model', 'rr-verify', 'rr-verify-model', 'rr-diagram', 'rr-diagram-model', 'rr-max-steps'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('input', function () { syncAiProviders(); setDirty(true); });
+        el.addEventListener('change', function () { syncAiProviders(); setDirty(true); });
+      });
+
+      async function verifyHttpRunner(urlInputId, btnId, resultId) {
+        var inp = document.getElementById(urlInputId);
+        var btn = document.getElementById(btnId);
+        var resBox = document.getElementById(resultId);
+        if (!inp || !btn || !resBox) return;
+        var targetUrl = String(inp.value || '').trim();
+        if (!targetUrl) {
+          resBox.classList.remove('hidden');
+          resBox.style.color = 'var(--danger)';
+          resBox.textContent = 'Enter an HTTPS runner URL first.';
+          return;
+        }
+        btn.disabled = true;
+        var prevLabel = btn.textContent;
+        btn.textContent = 'Verifying…';
+        resBox.classList.remove('hidden');
+        resBox.style.color = 'var(--muted)';
+        resBox.textContent = 'Checking endpoint reachability and runner token authentication…';
+        try {
+          var data = await apiPost('/admin/api/verify-http-runner', { url: targetUrl });
+          if (data.ok) {
+            resBox.style.color = 'var(--ok)';
+            var bits = ['Connected'];
+            if (data.capacity) bits.push('capacity ' + data.capacity + (data.busy !== undefined ? (' (' + data.busy + ' busy)') : ''));
+            if (data.latencyMs !== undefined) bits.push(data.latencyMs + 'ms');
+            resBox.textContent = '✓ ' + bits.join(' · ');
+          } else {
+            resBox.style.color = 'var(--danger)';
+            resBox.textContent = '✗ ' + (data.error || ('Endpoint returned HTTP ' + (data.status || 'error')));
+          }
+        } catch (err) {
+          resBox.style.color = 'var(--danger)';
+          resBox.textContent = '✗ ' + err.message;
+        } finally {
+          btn.disabled = false;
+          btn.textContent = prevLabel;
+        }
+      }
+
+      var copyGcloudBtn = document.getElementById('btn-copy-gcloud');
+      if (copyGcloudBtn) {
+        copyGcloudBtn.addEventListener('click', function () {
+          var pre = document.getElementById('http-gcloud-cmd');
+          copyTextWithFeedback(copyGcloudBtn, pre ? pre.textContent : '');
+        });
+      }
+      var verifyHttpBtn = document.getElementById('btn-verify-http');
+      if (verifyHttpBtn) {
+        verifyHttpBtn.addEventListener('click', function () {
+          verifyHttpRunner('http-url', 'btn-verify-http', 'http-verify-result');
+        });
+      }
+      var verifyCHttpBtn = document.getElementById('btn-verify-c-http');
+      if (verifyCHttpBtn) {
+        verifyCHttpBtn.addEventListener('click', function () {
+          verifyHttpRunner('c-http-url', 'btn-verify-c-http', 'c-http-verify-result');
+        });
+      }
 
       ['f-authors', 'f-diagrams', 'f-branch', 'f-admin-users', 'f-webhook', 'f-weekly-digest'].forEach(function (id) {
         var el = document.getElementById(id);
@@ -3941,6 +4283,36 @@ function renderDashboardPage(payload: {
         if (vWebhook.trim() !== String(eff.NOTIFY_WEBHOOK || '').trim()) patch.NOTIFY_WEBHOOK = vWebhook;
         if (String(vWeeklyDigest || 'off').trim().toLowerCase() !== String(eff.WEEKLY_DIGEST || 'off').trim().toLowerCase()) {
           patch.WEEKLY_DIGEST = vWeeklyDigest;
+        }
+
+        var rrProv = document.getElementById('rr-provider');
+        var rrMod = document.getElementById('rr-model');
+        if (rrProv && rrMod) {
+          var vRunnerModel = joinModel(rrProv.value, rrMod.value);
+          var effRm = splitModel(eff.REVIEW_MODEL || 'anthropic:claude-sonnet-5-5');
+          if (vRunnerModel !== joinModel(effRm.provider, effRm.id)) {
+            patch.REVIEW_MODEL = vRunnerModel;
+          }
+        }
+        var rrVer = document.getElementById('rr-verify');
+        if (rrVer && String(rrVer.value || 'blocking') !== String(eff.REVIEW_VERIFY || 'blocking')) {
+          patch.REVIEW_VERIFY = rrVer.value;
+        }
+        var rrVerMod = document.getElementById('rr-verify-model');
+        if (rrVerMod && String(rrVerMod.value || '').trim() !== String(eff.REVIEW_VERIFY_MODEL || '').trim()) {
+          patch.REVIEW_VERIFY_MODEL = rrVerMod.value;
+        }
+        var rrDia = document.getElementById('rr-diagram');
+        if (rrDia && String(rrDia.value || 'off') !== String(eff.REVIEW_DIAGRAM || 'off')) {
+          patch.REVIEW_DIAGRAM = rrDia.value;
+        }
+        var rrDiaMod = document.getElementById('rr-diagram-model');
+        if (rrDiaMod && String(rrDiaMod.value || '').trim() !== String(eff.REVIEW_DIAGRAM_MODEL || '').trim()) {
+          patch.REVIEW_DIAGRAM_MODEL = rrDiaMod.value;
+        }
+        var rrSteps = document.getElementById('rr-max-steps');
+        if (rrSteps && String(rrSteps.value || '').trim() !== String(eff.REVIEW_MAX_STEPS || '20').trim()) {
+          patch.REVIEW_MAX_STEPS = rrSteps.value;
         }
 
         if (providerDirty) {
@@ -4359,6 +4731,7 @@ export async function handleAdmin(
   if (
     path === '/admin/api/settings' ||
     path === '/admin/api/ai-secrets' ||
+    path === '/admin/api/verify-http-runner' ||
     path === '/admin/api/reset' ||
     path === '/admin/api/reconcile' ||
     path === '/admin/api/analytics/backfill' ||
@@ -4373,6 +4746,7 @@ export async function handleAdmin(
     if (
       path === '/admin/api/settings' ||
       path === '/admin/api/ai-secrets' ||
+      path === '/admin/api/verify-http-runner' ||
       path === '/admin/api/analytics/backfill' ||
       path === '/admin/api/analytics/digest'
     ) {
@@ -4390,6 +4764,19 @@ export async function handleAdmin(
     }
     const csrf = headerCsrf || (typeof bodyObj.csrf === 'string' ? bodyObj.csrf : '');
     if (!safeEqual(csrf, expectedCsrf)) return jsonResponse({ error: 'invalid csrf token' }, 403);
+
+    if (path === '/admin/api/verify-http-runner') {
+      const verifyRes = await hub.fetch('https://hub/admin/verify-http-runner', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url: typeof bodyObj.url === 'string' ? bodyObj.url : '' }),
+      });
+      const text = await verifyRes.text();
+      return new Response(text, {
+        status: verifyRes.status,
+        headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+      });
+    }
 
     if (path === '/admin/api/analytics/digest') {
       const rawDays = bodyObj.days !== undefined ? Number(bodyObj.days) : 7;
