@@ -522,6 +522,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     const retryDelayMs = opts.retryDelayMs ?? 1500;
     let last: ReturnType<typeof parseHttpRunnerVerifyResponse> = {
       ok: false,
+      status: 0,
       latencyMs: 0,
       error: `Could not reach ${cleanUrl}/verify`,
     };
@@ -545,6 +546,7 @@ export class Hub extends DurableObject<WorkerEnv> {
         const latencyMs = Date.now() - started;
         last = {
           ok: false,
+          status: 0,
           latencyMs,
           error: `Could not reach ${cleanUrl}/verify: ${err instanceof Error ? err.message : String(err)}`,
         };
@@ -1381,7 +1383,7 @@ export class Hub extends DurableObject<WorkerEnv> {
         cleanUrl,
         JSON.stringify(envelope),
         check.latencyMs,
-        check.capacity ?? null,
+        check.runner.capacity ?? null,
         id,
       );
       return Response.json({
@@ -1389,7 +1391,7 @@ export class Hub extends DurableObject<WorkerEnv> {
         verified: true,
         serviceUrl: cleanUrl,
         latencyMs: check.latencyMs,
-        capacity: check.capacity,
+        capacity: check.runner.capacity,
       });
     }
     if ((m = p.match(/^\/tasks\/(\d+)\/claim$/))) return this.claim(Number(m[1]));
