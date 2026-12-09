@@ -4,16 +4,19 @@
   "env": {
     "WORKER_URL": {
       "description": "Your LiteCR Cloudflare Worker URL (e.g. https://litecr.example.workers.dev)",
-      "required": true
+      "required": true,
+      "order": 1
     },
     "RUNNER_TOKEN": {
       "description": "Shared RUNNER_TOKEN configured on your LiteCR Cloudflare Worker",
-      "required": true
+      "required": true,
+      "order": 2
     },
     "RUNNER_CAPACITY": {
       "description": "Max concurrent PR reviews handled per Cloud Run instance",
       "value": "2",
-      "required": false
+      "required": false,
+      "order": 3
     }
   },
   "options": {
@@ -21,7 +24,13 @@
     "memory": "1Gi",
     "cpu": "1",
     "concurrency": 2,
-    "timeout": "3600s",
     "max-instances": 5
+  },
+  "hooks": {
+    "postcreate": {
+      "commands": [
+        "gcloud run services update \"$K_SERVICE\" --platform=managed --project=\"$GOOGLE_CLOUD_PROJECT\" --region=\"$GOOGLE_CLOUD_REGION\" --timeout=3600 --quiet"
+      ]
+    }
   }
 }
