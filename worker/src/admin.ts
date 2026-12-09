@@ -766,7 +766,10 @@ function renderDashboardPage(payload: {
             <div class="step-box">
               <div class="step-head">
                 <span style="font-weight:600;font-size:13.5px">Step 1 · Deploy the runner container (once)</span>
-                <a class="btn btn-sm" href="https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr" target="_blank" rel="noopener noreferrer">Deploy to Google Cloud Run</a>
+                <div class="actions" style="margin:0;gap:8px">
+                  <a class="btn-link" href="https://github.com/litecr/litecr#option-a-cloud-run--serverless-http-runner-recommended-for-private-repos" target="_blank" rel="noopener noreferrer">Setup Guide ↗</a>
+                  <a class="btn btn-sm" href="https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr" target="_blank" rel="noopener noreferrer">Deploy to Google Cloud Run</a>
+                </div>
               </div>
               <div class="hint" style="margin-top:6px">Or deploy the pre-built container in ~15 seconds from Google Cloud Shell (only 2 environment variables needed — AI models &amp; keys are pushed automatically from below):</div>
               <pre class="an-code-block" id="http-gcloud-cmd" style="max-height:130px;margin:8px 0"></pre>
@@ -784,7 +787,7 @@ function renderDashboardPage(payload: {
                   <input id="http-url" class="mono-input" type="text" placeholder="https://litecr-runner-xxxx.a.run.app">
                   <button class="btn btn-sec btn-sm" type="button" id="btn-verify-http">Verify Endpoint</button>
                 </div>
-                <div class="hint">HTTPS URL of your Cloud Run service (or any compatible HTTP runner). Authenticated with your shared runner token.</div>
+                <div class="hint">HTTPS URL of your Cloud Run service (or any compatible HTTP runner). Worker sends <code>POST /verify</code> and <code>POST /run</code> authenticated with your shared <code>RUNNER_TOKEN</code>.</div>
                 <div id="http-verify-result" class="hint hidden" style="margin-top:8px"></div>
               </div>
               <div class="row-2">
@@ -801,8 +804,47 @@ function renderDashboardPage(payload: {
           </div>
 
           <div class="subpanel hidden" id="mode-panel-self-hosted">
-            <div class="subpanel-title">Self-Hosted Runner</div>
-            <div class="field">
+            <div class="subpanel-title">Self-Hosted Runner Setup</div>
+            <div class="step-box">
+              <div class="step-head" style="flex-wrap:wrap;gap:8px">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span style="font-weight:600;font-size:13.5px">Connect your machine (outbound WebSocket — no public port needed)</span>
+                  <span class="pill" id="sh-connected-pill">Waiting for runner</span>
+                </div>
+                <div class="actions" style="margin:0;gap:10px">
+                  <a class="btn-link" href="https://github.com/litecr/litecr#option-b-self-hosted-runner" target="_blank" rel="noopener noreferrer">Setup Guide ↗</a>
+                  <a class="btn-link" href="https://github.com/litecr/litecr/blob/main/docs/DESIGN.md" target="_blank" rel="noopener noreferrer">Architecture Docs ↗</a>
+                </div>
+              </div>
+              <div class="meta-list" style="margin-top:10px">
+                <div class="meta-row">
+                  <span class="meta-k">Worker URL (<code>WORKER_URL</code>)</span>
+                  <span class="meta-v" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <span class="mono" id="sh-worker-url"></span>
+                    <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-url">Copy URL</button>
+                  </span>
+                </div>
+                <div class="meta-row">
+                  <span class="meta-k">WebSocket endpoint</span>
+                  <span class="meta-v mono" id="sh-ws-url"></span>
+                </div>
+              </div>
+              <div class="hint" style="margin-top:8px">
+                Point your runner at <code>WORKER_URL</code> with your Worker's <code>RUNNER_TOKEN</code> secret (authenticated via <code>Authorization: Bearer &lt;RUNNER_TOKEN&gt;</code>). AI model, encrypted API keys, and review flags configured below are pushed automatically when it connects — any env vars set locally on the runner override <code>/admin</code>.
+              </div>
+              <div class="step-head" style="margin-top:12px;margin-bottom:6px;flex-wrap:wrap;gap:8px">
+                <span style="font-weight:600;font-size:12.5px;color:var(--muted)">Quick-start command</span>
+                <div class="seg" id="sh-cmd-toggle">
+                  <button type="button" class="seg-btn active" data-sh-tab="docker">Docker</button>
+                  <button type="button" class="seg-btn" data-sh-tab="node">Node.js CLI</button>
+                </div>
+              </div>
+              <pre class="an-code-block" id="sh-run-cmd" style="max-height:140px;margin:0 0 8px"></pre>
+              <div class="actions">
+                <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-cmd">Copy command</button>
+              </div>
+            </div>
+            <div class="field" style="margin-top:10px">
               <div class="field-head"><label for="sh-offline">Offline grace period (seconds)</label></div>
               <input id="sh-offline" type="number" min="5" max="3600" value="60">
               <div class="hint">How long to wait for a briefly disconnected runner before treating it as offline.</div>
@@ -811,6 +853,18 @@ function renderDashboardPage(payload: {
 
           <div class="subpanel hidden" id="mode-panel-github-actions">
             <div class="subpanel-title">GitHub Actions Runner</div>
+            <div class="step-box" style="margin-bottom:12px">
+              <div class="step-head" style="flex-wrap:wrap;gap:8px">
+                <span style="font-weight:600;font-size:13.5px">Runner repository secrets &amp; docs</span>
+                <div class="actions" style="margin:0;gap:10px">
+                  <a class="btn-link" href="https://github.com/litecr/litecr/blob/main/examples/runner-repo/.github/workflows/review.yml" target="_blank" rel="noopener noreferrer">Workflow Example ↗</a>
+                  <a class="btn-link" href="https://github.com/litecr/litecr#option-c-github-actions-runner-one-shot-or-warm-pool" target="_blank" rel="noopener noreferrer">Setup Guide ↗</a>
+                </div>
+              </div>
+              <div class="hint" style="margin-top:6px">
+                Add <code>RUNNER_TOKEN</code> (Repository Secret) and <code>WORKER_URL</code> = <code id="gh-worker-url"></code> (Repository Variable) to your runner repository, then grant this GitHub App access to it. AI model &amp; keys configured below are delivered securely at claim time and automatically masked in Actions logs.
+              </div>
+            </div>
             <div class="field">
               <div class="field-head"><label for="gh-repo">Runner repository</label></div>
               <input id="gh-repo" class="mono-input" type="text" placeholder="owner/pr-review-runner">
@@ -862,6 +916,10 @@ function renderDashboardPage(payload: {
                 <span class="pill">Preferred</span>
               </div>
               <div class="step-body hidden" id="c-sh-body">
+                <div class="hint" style="margin-bottom:8px">
+                  Connect your runner with <code>WORKER_URL=</code><code id="c-sh-worker-url"></code> and <code>RUNNER_TOKEN</code>.
+                  <a class="btn-link" href="https://github.com/litecr/litecr#option-b-self-hosted-runner" target="_blank" rel="noopener noreferrer" style="margin-left:6px">Setup Guide ↗</a>
+                </div>
                 <div class="field-head"><label for="c-sh-offline">Offline grace period (seconds)</label></div>
                 <input id="c-sh-offline" type="number" min="5" max="3600" value="60">
               </div>
@@ -1869,6 +1927,22 @@ function renderDashboardPage(payload: {
           ? String(activeNum) + ' active'
           : String(runnersLen) + (runnersLen === 1 ? ' runner' : ' runners');
 
+        var shPill = document.getElementById('sh-connected-pill');
+        if (shPill) {
+          var onlineRunners = (st.runners || []).filter(function (r) { return !r.draining; });
+          if (onlineRunners.length > 0) {
+            var names = onlineRunners.map(function (r) { return r.name || String(r.id || '').slice(0, 8); }).slice(0, 3).join(', ');
+            shPill.className = 'pill pill-ok';
+            shPill.textContent = String(onlineRunners.length) + ' online' + (names ? ': ' + names : '');
+          } else if (runnersLen > 0) {
+            shPill.className = 'pill pill-warn';
+            shPill.textContent = String(runnersLen) + ' draining';
+          } else {
+            shPill.className = 'pill';
+            shPill.textContent = 'Waiting for runner';
+          }
+        }
+
         var rb = document.getElementById('runners-body');
         clearChildren(rb);
         if (!st.runners || !st.runners.length) {
@@ -2217,9 +2291,9 @@ function renderDashboardPage(payload: {
         if (sig !== renderedAiSignature) renderAiProviders();
       }
 
-      function renderGcloudCommand() {
-        var pre = document.getElementById('http-gcloud-cmd');
-        if (!pre) return;
+      var shCmdTab = 'docker';
+
+      function getWorkerOrigin() {
         var origin = '';
         try {
           origin = (window && window.location && window.location.origin) || '';
@@ -2227,13 +2301,53 @@ function renderDashboardPage(payload: {
             origin = new URL(window.location.href).origin;
           }
         } catch (_) {}
-        var wUrl = origin || 'https://your-worker.workers.dev';
-        pre.textContent =
-          'gcloud run deploy litecr-runner \\\n' +
-          '  --image ghcr.io/litecr/litecr:latest \\\n' +
-          '  --region us-central1 --allow-unauthenticated \\\n' +
-          '  --cpu 1 --memory 1Gi --timeout 3600 --concurrency 1 --max-instances 3 \\\n' +
-          '  --set-env-vars "WORKER_URL=' + wUrl + ',RUNNER_TOKEN=<your-runner-token>"';
+        return origin || 'https://your-worker.workers.dev';
+      }
+
+      function getWorkerWsEndpoint(origin) {
+        return String(origin || '').replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:').replace(/\\/+$/, '') + '/connect';
+      }
+
+      function renderSelfHostedCommand() {
+        var pre = document.getElementById('sh-run-cmd');
+        if (!pre) return;
+        var wUrl = getWorkerOrigin();
+        if (shCmdTab === 'node') {
+          pre.textContent =
+            'WORKER_URL=' + wUrl + ' \\\\\\n' +
+            'RUNNER_TOKEN=<your-runner-token> \\\\\\n' +
+            'RUNNER_NAME=$(hostname) \\\\\\n' +
+            'node cli.ts runner';
+        } else {
+          pre.textContent =
+            'docker run -d --name litecr-runner --restart unless-stopped \\\\\\n' +
+            '  -e WORKER_URL=' + wUrl + ' \\\\\\n' +
+            '  -e RUNNER_TOKEN=<your-runner-token> \\\\\\n' +
+            '  -e RUNNER_NAME=$(hostname) \\\\\\n' +
+            '  ghcr.io/litecr/litecr:latest';
+        }
+      }
+
+      function renderRunnerSetupCommands() {
+        var wUrl = getWorkerOrigin();
+        var pre = document.getElementById('http-gcloud-cmd');
+        if (pre) {
+          pre.textContent =
+            'gcloud run deploy litecr-runner \\\\\\n' +
+            '  --image ghcr.io/litecr/litecr:latest \\\\\\n' +
+            '  --region us-central1 --allow-unauthenticated \\\\\\n' +
+            '  --cpu 1 --memory 1Gi --timeout 3600 --concurrency 1 --max-instances 3 \\\\\\n' +
+            '  --set-env-vars "WORKER_URL=' + wUrl + ',RUNNER_TOKEN=<your-runner-token>"';
+        }
+        var shUrl = document.getElementById('sh-worker-url');
+        if (shUrl) shUrl.textContent = wUrl;
+        var shWs = document.getElementById('sh-ws-url');
+        if (shWs) shWs.textContent = getWorkerWsEndpoint(wUrl);
+        var ghUrl = document.getElementById('gh-worker-url');
+        if (ghUrl) ghUrl.textContent = wUrl;
+        var cShUrl = document.getElementById('c-sh-worker-url');
+        if (cShUrl) cShUrl.textContent = wUrl;
+        renderSelfHostedCommand();
       }
 
       function applyProviderForm(raw, fallbackToWorker) {
@@ -2539,7 +2653,7 @@ function renderDashboardPage(payload: {
         if (rrDiaMod) rrDiaMod.value = eff.REVIEW_DIAGRAM_MODEL || '';
         var rrSteps = document.getElementById('rr-max-steps');
         if (rrSteps) rrSteps.value = String(eff.REVIEW_MAX_STEPS || '20');
-        renderGcloudCommand();
+        renderRunnerSetupCommands();
 
         applyProviderForm(eff.PROVIDER || '{"type":"worker"}', false);
         syncConditionalPanels();
@@ -4207,6 +4321,28 @@ function renderDashboardPage(payload: {
           copyTextWithFeedback(copyGcloudBtn, pre ? pre.textContent : '');
         });
       }
+      var copyShUrlBtn = document.getElementById('btn-copy-sh-url');
+      if (copyShUrlBtn) {
+        copyShUrlBtn.addEventListener('click', function () {
+          copyTextWithFeedback(copyShUrlBtn, getWorkerOrigin());
+        });
+      }
+      var copyShCmdBtn = document.getElementById('btn-copy-sh-cmd');
+      if (copyShCmdBtn) {
+        copyShCmdBtn.addEventListener('click', function () {
+          var pre = document.getElementById('sh-run-cmd');
+          copyTextWithFeedback(copyShCmdBtn, pre ? pre.textContent : '');
+        });
+      }
+      document.querySelectorAll('#sh-cmd-toggle .seg-btn').forEach(function (b) {
+        b.addEventListener('click', function () {
+          shCmdTab = b.getAttribute('data-sh-tab') || 'docker';
+          document.querySelectorAll('#sh-cmd-toggle .seg-btn').forEach(function (x) {
+            x.classList.toggle('active', x.getAttribute('data-sh-tab') === shCmdTab);
+          });
+          renderSelfHostedCommand();
+        });
+      });
       var verifyHttpBtn = document.getElementById('btn-verify-http');
       if (verifyHttpBtn) {
         verifyHttpBtn.addEventListener('click', function () {

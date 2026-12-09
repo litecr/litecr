@@ -2338,6 +2338,11 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
     c.setAttribute('data-mode', m);
     return c;
   });
+  const shCmdTabs = ['docker', 'node'].map(tab => {
+    const b = makeEl('sh-tab-' + tab);
+    b.setAttribute('data-sh-tab', tab);
+    return b;
+  });
   const postedPatches: Array<Record<string, unknown>> = [];
   const sandbox = {
     console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, URL, parseInt,
@@ -2355,7 +2360,11 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
       createElement: () => makeEl(),
       createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
       querySelector: () => makeEl(),
-      querySelectorAll: (sel: string) => (sel === '#mode-choices .choice-card' ? modeCards : []),
+      querySelectorAll: (sel: string) => {
+        if (sel === '#mode-choices .choice-card') return modeCards;
+        if (sel === '#sh-cmd-toggle .seg-btn') return shCmdTabs;
+        return [];
+      },
     },
     window: { location: { href: 'https://bot.example.com/admin', origin: 'https://bot.example.com' } },
   };
@@ -2363,6 +2372,18 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
 
   assert.equal(getEl('cfg-runner-runtime').classes.has('hidden'), true);
   assert.match(getEl('http-gcloud-cmd').textContent, /WORKER_URL=https:\/\/bot\.example\.com/);
+  assert.equal(getEl('sh-worker-url').textContent, 'https://bot.example.com');
+  assert.equal(getEl('sh-ws-url').textContent, 'wss://bot.example.com/connect');
+  assert.equal(getEl('gh-worker-url').textContent, 'https://bot.example.com');
+  assert.equal(getEl('c-sh-worker-url').textContent, 'https://bot.example.com');
+  assert.equal(getEl('sh-connected-pill').textContent, '1 online: devbox1');
+  assert.match(getEl('sh-run-cmd').textContent, /docker run[\s\S]*WORKER_URL=https:\/\/bot\.example\.com/);
+  assert.ok(html.includes('https://github.com/litecr/litecr#option-b-self-hosted-runner'));
+  assert.ok(html.includes('https://github.com/litecr/litecr/blob/main/docs/DESIGN.md'));
+  assert.ok(html.includes('https://github.com/litecr/litecr/blob/main/examples/runner-repo/.github/workflows/review.yml'));
+
+  shCmdTabs.find(b => b.getAttribute('data-sh-tab') === 'node')!.listeners.click![0]!();
+  assert.match(getEl('sh-run-cmd').textContent, /WORKER_URL=https:\/\/bot\.example\.com[\s\S]*node cli\.ts runner/);
 
   modeCards.find(c => c.getAttribute('data-mode') === 'http')!.listeners.click![0]!();
   assert.equal(getEl('mode-panel-http').classes.has('hidden'), false);
