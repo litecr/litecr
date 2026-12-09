@@ -1,0 +1,25 @@
+{
+  "name": "litecr-runner",
+  "description": "LiteCR HTTP Serverless Runner for full-repo AI pull request reviews on Google Cloud Run",
+  "env": {
+    "RUNNER_TOKEN": {
+      "description": "Auto-generated runner secret used to authenticate dispatches from your LiteCR Worker.",
+      "generator": "secret",
+      "required": true
+    }
+  },
+  "options": {
+    "allow-unauthenticated": true,
+    "memory": "1Gi",
+    "cpu": "1",
+    "concurrency": 2,
+    "max-instances": 5
+  },
+  "hooks": {
+    "postcreate": {
+      "commands": [
+        "bash ../../scripts/cloud-run-postcreate.sh"
+      ]
+    }
+  }
+}

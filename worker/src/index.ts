@@ -1,5 +1,5 @@
 // Worker entry: GitHub App webhooks in, runners' WebSockets and task API, cron reconciliation.
-import { HTTP_PAIRING_ID_RE, hmacHex, safeEqual, settings, verifyTaskCallbackToken, type WorkerEnvVars } from './util.ts';
+import { hmacHex, safeEqual, settings, verifyTaskCallbackToken, type WorkerEnvVars } from './util.ts';
 import { handleSetup, isSetupEnabled } from './setup.ts';
 import { canRouteAdmin, handleAdmin } from './admin.ts';
 import { eventPrLifecycle, eventTask, type GitHubWebhookPayload, type PrLifecycleEvent, type WebhookTask } from './events.ts';
@@ -46,17 +46,6 @@ export default {
         || await verifyTaskCallbackToken(tok, env.RUNNER_TOKEN || '', taskId);
       if (!ok) return new Response('unauthorized', { status: 401 });
       return hub(env).fetch('https://hub' + p, { method: 'POST', body: await req.text() });
-    }
-    const gitMatch = /^\/deploy\/cloudrun\/(p-[0-9a-f]{32})\.git(\/.*)$/.exec(p);
-    if (gitMatch && req.method === 'GET' && HTTP_PAIRING_ID_RE.test(gitMatch[1]!)) {
-      return hub(env).fetch(`https://hub/deploy/cloudrun/${gitMatch[1]}.git${gitMatch[2]}`, { method: 'GET' });
-    }
-    const completeMatch = /^\/deploy\/cloudrun\/(p-[0-9a-f]{32})\/complete$/.exec(p);
-    if (completeMatch && req.method === 'POST' && HTTP_PAIRING_ID_RE.test(completeMatch[1]!)) {
-      return hub(env).fetch(`https://hub/deploy/cloudrun/${completeMatch[1]}/complete`, {
-        method: 'POST',
-        body: await req.text(),
-      });
     }
     if ((p === '/status' || p === '/reconcile') && bearer(req, env)) return hub(env).fetch('https://hub' + p, { method: 'POST' });
     if ((p === '/setup' || p === '/setup/callback') && isSetupEnabled(env)) return handleSetup(req, env);
