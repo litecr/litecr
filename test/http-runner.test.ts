@@ -1,20 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 import { createHttpRunnerServer, validateDynamicWorkerUrl } from '../runner/http.ts';
 import { loadConfig } from '../core/config.ts';
-import {
-  CLOUD_RUN_APP_JSON,
-  CLOUD_RUN_PAIR_SCRIPT,
-  serveCloudRunGitRepo,
-} from '../worker/src/git-deploy.ts';
 import {
   createTaskCallbackToken,
   parseHttpRunnerEndpointInput,
@@ -197,112 +187,71 @@ test('HTTP runner server handles healthz, verify auth, NDJSON streaming, duplica
   }
 });
 
-test('app.json strictly conforms to GoogleCloudPlatform/cloud-run-button schema', () => {
+test('app.json and deploy/cloudrun/app.json strictly conform to GoogleCloudPlatform/cloud-run-button schema', () => {
   // Mirrors cmd/cloudshell_open/appfile.go (DisallowUnknownFields) so 1-click Cloud Run deploy never fails to parse.
-  const raw = fs.readFileSync(path.join(import.meta.dirname, '..', 'app.json'), 'utf8');
-  const app = JSON.parse(raw) as Record<string, unknown>;
-
+  const repoRoot = path.join(import.meta.dirname, '..');
   const allowedTop = new Set([
     'name', 'env', 'options', 'build', 'hooks',
     'description', 'keywords', 'logo', 'repository', 'website', 'stack', 'formation',
   ]);
-  for (const k of Object.keys(app)) {
-    assert.ok(allowedTop.has(k), `unexpected top-level app.json key: ${k}`);
-  }
-
   const allowedOptions = new Set([
     'allow-unauthenticated', 'memory', 'cpu', 'port', 'http2', 'concurrency', 'max-instances',
   ]);
-  const opts = (app.options || {}) as Record<string, unknown>;
-  for (const k of Object.keys(opts)) {
-    assert.ok(allowedOptions.has(k), `unexpected app.json options key: ${k}`);
-  }
-  assert.equal(typeof opts['allow-unauthenticated'], 'boolean');
-  assert.equal(typeof opts.memory, 'string');
-  assert.equal(typeof opts.cpu, 'string');
-  assert.equal(typeof opts.concurrency, 'number');
-  assert.equal(typeof opts['max-instances'], 'number');
-
   const allowedEnvKeys = new Set(['description', 'value', 'required', 'generator', 'order']);
-  const env = (app.env || {}) as Record<string, Record<string, unknown>>;
-  for (const [name, def] of Object.entries(env)) {
-    for (const k of Object.keys(def)) {
-      assert.ok(allowedEnvKeys.has(k), `unexpected app.json env.${name} key: ${k}`);
-    }
-    assert.ok(!(def.generator === 'secret' && typeof def.value === 'string' && def.value !== ''));
-  }
-
   const allowedHooks = new Set(['precreate', 'postcreate', 'prebuild', 'postbuild']);
-  const hooks = (app.hooks || {}) as Record<string, Record<string, unknown>>;
-  for (const [hookName, def] of Object.entries(hooks)) {
-    assert.ok(allowedHooks.has(hookName), `unexpected app.json hooks key: ${hookName}`);
-    for (const k of Object.keys(def)) {
-      assert.equal(k, 'commands', `unexpected app.json hooks.${hookName} key: ${k}`);
+
+  for (const relPath of ['app.json', path.join('deploy', 'cloudrun', 'app.json')]) {
+    const absPath = path.join(repoRoot, relPath);
+    const appDir = path.dirname(absPath);
+    const app = JSON.parse(fs.readFileSync(absPath, 'utf8')) as Record<string, unknown>;
+
+    for (const k of Object.keys(app)) {
+      assert.ok(allowedTop.has(k), `unexpected top-level ${relPath} key: ${k}`);
     }
-    assert.ok(Array.isArray(def.commands));
+
+    const opts = (app.options || {}) as Record<string, unknown>;
+    for (const k of Object.keys(opts)) {
+      assert.ok(allowedOptions.has(k), `unexpected ${relPath} options key: ${k}`);
+    }
+    assert.equal(typeof opts['allow-unauthenticated'], 'boolean');
+    assert.equal(typeof opts.memory, 'string');
+    assert.equal(typeof opts.cpu, 'string');
+    assert.equal(typeof opts.concurrency, 'number');
+    assert.equal(typeof opts['max-instances'], 'number');
+
+    const env = (app.env || {}) as Record<string, Record<string, unknown>>;
+    for (const [name, def] of Object.entries(env)) {
+      for (const k of Object.keys(def)) {
+        assert.ok(allowedEnvKeys.has(k), `unexpected ${relPath} env.${name} key: ${k}`);
+      }
+      assert.ok(!(def.generator === 'secret' && typeof def.value === 'string' && def.value !== ''));
+    }
+
+    const hooks = (app.hooks || {}) as Record<string, Record<string, unknown>>;
+    for (const [hookName, def] of Object.entries(hooks)) {
+      assert.ok(allowedHooks.has(hookName), `unexpected ${relPath} hooks key: ${hookName}`);
+      for (const k of Object.keys(def)) {
+        assert.equal(k, 'commands', `unexpected ${relPath} hooks.${hookName} key: ${k}`);
+      }
+      assert.ok(Array.isArray(def.commands));
+      for (const cmd of def.commands as string[]) {
+        const m = /^bash\s+(.+)$/.exec(cmd);
+        assert.ok(m, `expected bash script command in ${relPath} hooks.${hookName}: ${cmd}`);
+        assert.ok(fs.existsSync(path.resolve(appDir, m[1]!)), `missing hook script referenced by ${relPath}: ${m[1]}`);
+      }
+    }
+
+    // Zero-prompt guarantee: RUNNER_TOKEN uses generator="secret" and no other required prompt exists.
+    assert.equal(env.RUNNER_TOKEN?.generator, 'secret');
+    assert.deepEqual(Object.keys(env), ['RUNNER_TOKEN']);
   }
 
-  // Zero-prompt guarantee: RUNNER_TOKEN uses generator="secret" and no other required prompt exists.
-  assert.equal(env.RUNNER_TOKEN?.generator, 'secret');
-  assert.deepEqual(Object.keys(env), ['RUNNER_TOKEN']);
-
-  // Synthetic Cloud Run git repo app.json must obey the exact same schema.
-  const synthApp = CLOUD_RUN_APP_JSON as Record<string, unknown>;
-  for (const k of Object.keys(synthApp)) {
-    assert.ok(allowedTop.has(k), `unexpected synthetic app.json key: ${k}`);
-  }
-  const synthEnv = (synthApp.env || {}) as Record<string, Record<string, unknown>>;
-  assert.equal(synthEnv.RUNNER_TOKEN?.generator, 'secret');
-  assert.deepEqual(Object.keys(synthEnv), ['RUNNER_TOKEN']);
-
-  // scripts/cloud-run-postcreate.sh must stay in sync with worker/src/git-deploy.ts CLOUD_RUN_PAIR_SCRIPT.
-  const repoScript = fs.readFileSync(
-    path.join(import.meta.dirname, '..', 'scripts', 'cloud-run-postcreate.sh'),
+  // deploy/cloudrun/Dockerfile must pull the prebuilt image directly for fast Cloud Run button deploys.
+  const cloudrunDockerfile = fs.readFileSync(
+    path.join(repoRoot, 'deploy', 'cloudrun', 'Dockerfile'),
     'utf8',
   ).replace(/\r\n/g, '\n');
-  assert.equal(repoScript, CLOUD_RUN_PAIR_SCRIPT);
-});
-
-test('serveCloudRunGitRepo serves a real Dumb HTTP Git repository clonable by git', async () => {
-  const srv = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-    const m = reqUrl.pathname.match(/^\/deploy\/cloudrun\/(p-[a-f0-9]{32})\.git(\/.*)$/);
-    if (!m) {
-      res.writeHead(404);
-      res.end('not found');
-      return;
-    }
-    const resp = await serveCloudRunGitRepo(m[2]!);
-    res.writeHead(resp.status, Object.fromEntries(resp.headers.entries()));
-    res.end(Buffer.from(await resp.arrayBuffer()));
-  });
-  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
-  const port = (srv.address() as { port: number }).port;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'litecr-git-deploy-'));
-  const cloneDir = path.join(tmpDir, 'repo');
-  const pairId = 'p-0123456789abcdef0123456789abcdef';
-  const cloneUrl = `http://127.0.0.1:${port}/deploy/cloudrun/${pairId}.git`;
-
-  try {
-    await execFileAsync('git', ['clone', '--quiet', cloneUrl, cloneDir]);
-    const dockerfile = fs.readFileSync(path.join(cloneDir, 'Dockerfile'), 'utf8').replace(/\r\n/g, '\n');
-    const appJson = fs.readFileSync(path.join(cloneDir, 'app.json'), 'utf8').replace(/\r\n/g, '\n');
-    const pairSh = fs.readFileSync(path.join(cloneDir, 'pair.sh'), 'utf8').replace(/\r\n/g, '\n');
-    assert.match(dockerfile, /^FROM ghcr\.io\/litecr\/litecr:latest/m);
-    assert.equal(appJson, `${JSON.stringify(CLOUD_RUN_APP_JSON, null, 2)}\n`);
-    assert.equal(pairSh, CLOUD_RUN_PAIR_SCRIPT);
-
-    const { stdout: originOut } = await execFileAsync('git', ['-C', cloneDir, 'config', '--get', 'remote.origin.url'], {
-      encoding: 'utf8',
-    });
-    assert.equal(originOut.trim(), cloneUrl);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    await new Promise<void>(resolve => {
-      srv.close(() => resolve());
-      srv.closeIdleConnections?.();
-    });
-  }
+  assert.match(cloudrunDockerfile, /^FROM ghcr\.io\/litecr\/litecr:latest$/m);
 });
 
 test('task callback HMAC tokens validate taskId, expiration, and secret binding', async () => {

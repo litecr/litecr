@@ -14,7 +14,6 @@ import {
 import {
   AI_BASE_URL_KEYS,
   AI_SECRET_KEYS,
-  HTTP_PAIRING_ID_RE,
   createTaskCallbackToken,
   envDefaultsSnapshot,
   evaluateWeeklyDigestSlot,
@@ -59,7 +58,6 @@ import {
   type EncryptedAiSecretsMap,
   type EncryptedSecretEnvelope,
 } from './secrets.ts';
-import { serveCloudRunGitRepo } from './git-deploy.ts';
 import { reviewWithModel, reviewWithModelWithUsage, type ModelEnv } from './llm.ts';
 import { DEFAULT_REVIEW_MODEL, scopeModelEnv } from '../../core/llm.ts';
 import type { RunnerRuntimeConfig } from '../../core/types.ts';
@@ -349,27 +347,7 @@ interface StoredHttpRunnerAuth {
   token: EncryptedSecretEnvelope;
 }
 
-interface HttpPairingRow {
-  [key: string]: SqlStorageValue;
-  id: string;
-  created_at: number;
-  expires_at: number;
-  completed_at: number | null;
-  service_url: string | null;
-  token_enc: string | null;
-  latency_ms: number | null;
-  capacity: number | null;
-  error: string | null;
-}
-
-const HTTP_PAIRING_TTL_MS = 30 * 60_000;
 const HTTP_RUNNER_SECRET_KEY = 'HTTP_RUNNER_TOKEN';
-
-function randomPairingId(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return 'p-' + [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
-}
 
 function extractHttpProviderUrls(providerJson: string): string[] {
   let root: unknown;
@@ -432,17 +410,6 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS pool_boots (id TEXT PRIMARY KEY, provider TEXT NOT NULL, started_at INTEGER NOT NULL)');
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS http_pairings (
-      id TEXT PRIMARY KEY,
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL,
-      completed_at INTEGER,
-      service_url TEXT,
-      token_enc TEXT,
-      latency_ms INTEGER,
-      capacity INTEGER,
-      error TEXT
-    )`);
     initAnalyticsSchema(this.sql);
     this.overrides = this.loadOverrides();
     this.cfg = settings(env, this.overrides);
@@ -560,24 +527,9 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   async resolveHttpRunnerToken(
     cleanUrl: string,
-    opts: { explicitToken?: string; pairingId?: string } = {},
+    opts: { explicitToken?: string } = {},
   ): Promise<string> {
     if (opts.explicitToken) return opts.explicitToken;
-    if (opts.pairingId && HTTP_PAIRING_ID_RE.test(opts.pairingId)) {
-      const row = this.sql.exec<HttpPairingRow>(
-        'SELECT * FROM http_pairings WHERE id = ?',
-        opts.pairingId,
-      ).toArray()[0];
-      if (row && row.service_url === cleanUrl && row.token_enc) {
-        try {
-          const env = sanitizeEncryptedSecretEnvelope(JSON.parse(row.token_enc));
-          if (env) {
-            const plain = await decryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, env);
-            if (plain) return plain;
-          }
-        } catch {}
-      }
-    }
     if (this.httpRunnerAuth && this.httpRunnerAuth.url === cleanUrl && this.httpRunnerToken) {
       return this.httpRunnerToken;
     }
@@ -786,7 +738,6 @@ export class Hub extends DurableObject<WorkerEnv> {
       clearAiSecrets?: boolean;
       clearHttpRunnerAuth?: boolean;
       httpRunnerAuth?: { url: string; envelope: EncryptedSecretEnvelope; plain: string };
-      consumePairingId?: string;
     } = {},
   ): Promise<AdminConfigSnapshot> {
     const prevProvider = this.cfg.provider;
@@ -805,7 +756,6 @@ export class Hub extends DurableObject<WorkerEnv> {
     }
     if (opts.clearHttpRunnerAuth) {
       this.sql.exec(`DELETE FROM kv WHERE k = 'admin_http_runner_auth'`);
-      this.sql.exec(`DELETE FROM http_pairings`);
       this.httpRunnerAuth = null;
       this.httpRunnerToken = null;
     } else if (opts.httpRunnerAuth) {
@@ -813,9 +763,6 @@ export class Hub extends DurableObject<WorkerEnv> {
       this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('admin_http_runner_auth', ?)`, JSON.stringify(stored));
       this.httpRunnerAuth = stored;
       this.httpRunnerToken = opts.httpRunnerAuth.plain;
-      if (opts.consumePairingId) {
-        this.sql.exec('DELETE FROM http_pairings WHERE id = ?', opts.consumePairingId);
-      }
     }
     if (nextCfg.provider !== prevProvider) {
       this.sql.exec(`UPDATE tasks SET sched = '{}' WHERE state = 'pending'`);
@@ -1107,7 +1054,6 @@ export class Hub extends DurableObject<WorkerEnv> {
         patch?: Record<string, unknown>;
         actorLogin?: string | null;
         workerOrigin?: string;
-        httpPairingId?: string;
         httpRunnerToken?: string;
       };
       try {
@@ -1119,30 +1065,11 @@ export class Hub extends DurableObject<WorkerEnv> {
         this.recordWorkerOrigin(body.workerOrigin);
         const patch = body.patch || {};
 
-        // Perform async encryption/decryption of any new HTTP runner token before reading mutable overrides.
+        // Perform async encryption of any new HTTP runner token before reading mutable overrides.
         let pendingManualToken: { plain: string; envelope: EncryptedSecretEnvelope } | null = null;
-        let pendingPairing: { id: string; url: string; envelope: EncryptedSecretEnvelope; plain: string } | null = null;
         if (!body.reset) {
-          const rawPairingId = typeof body.httpPairingId === 'string' ? body.httpPairingId.trim() : '';
           const rawRunnerToken = typeof body.httpRunnerToken === 'string' ? body.httpRunnerToken.trim() : '';
-          if (rawPairingId) {
-            if (!HTTP_PAIRING_ID_RE.test(rawPairingId)) {
-              throw new Error('Invalid httpPairingId');
-            }
-            const row = this.sql.exec<HttpPairingRow>(
-              'SELECT * FROM http_pairings WHERE id = ?',
-              rawPairingId,
-            ).toArray()[0];
-            if (!row || !row.service_url || !row.token_enc) {
-              throw new Error('Cloud Run pairing is not verified or has already been consumed.');
-            }
-            let envelope: EncryptedSecretEnvelope | null = null;
-            try { envelope = sanitizeEncryptedSecretEnvelope(JSON.parse(row.token_enc)); } catch {}
-            if (!envelope) throw new Error('Stored Cloud Run pairing token is corrupted.');
-            const plain = await decryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, envelope);
-            if (!plain) throw new Error('Stored Cloud Run pairing token could not be decrypted.');
-            pendingPairing = { id: rawPairingId, url: row.service_url, envelope, plain };
-          } else if (rawRunnerToken) {
+          if (rawRunnerToken) {
             const validToken = validateRunnerTokenValue('httpRunnerToken', rawRunnerToken);
             const envelope = await encryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, validToken);
             pendingManualToken = { plain: validToken, envelope };
@@ -1158,22 +1085,13 @@ export class Hub extends DurableObject<WorkerEnv> {
         }
 
         let httpRunnerAuth: { url: string; envelope: EncryptedSecretEnvelope; plain: string } | undefined;
-        let consumePairingId: string | undefined;
-        if (!body.reset && (pendingPairing || pendingManualToken)) {
+        if (!body.reset && pendingManualToken) {
           const nextCfgPreview = settings(this.env, nextOverrides);
           const httpUrls = extractHttpProviderUrls(nextCfgPreview.provider);
-          if (pendingPairing) {
-            if (!httpUrls.includes(pendingPairing.url)) {
-              throw new Error(`HTTP runner URL must match the paired Cloud Run service (${pendingPairing.url}).`);
-            }
-            httpRunnerAuth = { url: pendingPairing.url, envelope: pendingPairing.envelope, plain: pendingPairing.plain };
-            consumePairingId = pendingPairing.id;
-          } else if (pendingManualToken) {
-            if (httpUrls.length === 0) {
-              throw new Error('httpRunnerToken can only be saved when an HTTP runner provider is configured.');
-            }
-            httpRunnerAuth = { url: httpUrls[0]!, envelope: pendingManualToken.envelope, plain: pendingManualToken.plain };
+          if (httpUrls.length === 0) {
+            throw new Error('httpRunnerToken can only be saved when an HTTP runner provider is configured.');
           }
+          httpRunnerAuth = { url: httpUrls[0]!, envelope: pendingManualToken.envelope, plain: pendingManualToken.plain };
         }
 
         const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
@@ -1194,7 +1112,6 @@ export class Hub extends DurableObject<WorkerEnv> {
           clearAiSecrets: Boolean(body.reset),
           clearHttpRunnerAuth: Boolean(body.reset),
           httpRunnerAuth,
-          consumePairingId,
         });
         return Response.json({ ok: true, config, aiSecrets: this.aiSecretsSnapshot() });
       } catch (err) {
@@ -1215,76 +1132,8 @@ export class Hub extends DurableObject<WorkerEnv> {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
       }
     }
-    if (p === '/admin/http-pairing' && req.method === 'POST') {
-      if (!String(this.env.RUNNER_TOKEN || '').trim()) {
-        return Response.json({
-          ok: false,
-          error: 'RUNNER_TOKEN is not configured on this Worker. Set RUNNER_TOKEN via wrangler secret put RUNNER_TOKEN first.',
-        }, { status: 400 });
-      }
-      let body: { workerOrigin?: unknown } = {};
-      try { body = await req.json<{ workerOrigin?: unknown }>(); } catch {}
-      const rawOrigin = typeof body?.workerOrigin === 'string' ? body.workerOrigin.trim() : '';
-      let origin = '';
-      if (rawOrigin) {
-        try {
-          origin = new URL(validateHttpRunnerUrl(rawOrigin)).origin;
-          this.recordWorkerOrigin(origin);
-        } catch {}
-      }
-      if (!origin) origin = (this.env.WORKER_URL || '').trim().replace(/\/+$/, '') || this.workerOrigin;
-      if (!origin) {
-        return Response.json({
-          ok: false,
-          error: 'An HTTPS Worker URL is required for one-click Cloud Run pairing.',
-        }, { status: 400 });
-      }
-      const now = Date.now();
-      this.sql.exec('DELETE FROM http_pairings WHERE created_at < ?', now - 24 * 3600_000);
-      const id = randomPairingId();
-      const expiresAt = now + HTTP_PAIRING_TTL_MS;
-      this.sql.exec(
-        'INSERT INTO http_pairings (id, created_at, expires_at) VALUES (?, ?, ?)',
-        id,
-        now,
-        expiresAt,
-      );
-      const gitRepoUrl = `${origin}/deploy/cloudrun/${id}.git`;
-      const deployUrl = `https://deploy.cloud.run/?git_repo=${encodeURIComponent(gitRepoUrl)}`;
-      return Response.json({ ok: true, id, gitRepoUrl, deployUrl, expiresAt });
-    }
-    if (p === '/admin/http-pairing/status' && req.method === 'GET') {
-      const id = (url.searchParams.get('id') || '').trim();
-      if (!HTTP_PAIRING_ID_RE.test(id)) {
-        return Response.json({ error: 'Invalid pairing id' }, { status: 400 });
-      }
-      const row = this.sql.exec<HttpPairingRow>('SELECT * FROM http_pairings WHERE id = ?', id).toArray()[0];
-      if (!row) return Response.json({ status: 'expired' });
-      if (row.token_enc && row.service_url) {
-        return Response.json({
-          status: 'verified',
-          serviceUrl: row.service_url,
-          latencyMs: row.latency_ms ?? undefined,
-          capacity: row.capacity ?? undefined,
-        });
-      }
-      if (row.error) {
-        return Response.json({
-          status: 'failed',
-          serviceUrl: row.service_url ?? undefined,
-          error: row.error,
-        });
-      }
-      if (row.expires_at < Date.now()) {
-        return Response.json({ status: 'expired' });
-      }
-      return Response.json({
-        status: row.completed_at ? 'verifying' : 'pending',
-        expiresAt: row.expires_at,
-      });
-    }
     if (p === '/admin/verify-http-runner' && req.method === 'POST') {
-      let body: { url?: unknown; token?: unknown; pairingId?: unknown; workerOrigin?: unknown };
+      let body: { url?: unknown; token?: unknown; workerOrigin?: unknown };
       try {
         body = await req.json<typeof body>();
       } catch {
@@ -1303,97 +1152,17 @@ export class Hub extends DurableObject<WorkerEnv> {
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
       }
-      const pairingId = typeof body?.pairingId === 'string' ? body.pairingId.trim() : '';
-      const token = await this.resolveHttpRunnerToken(cleanUrl, {
-        explicitToken: parsedToken,
-        pairingId: pairingId || undefined,
-      });
+      const token = await this.resolveHttpRunnerToken(cleanUrl, { explicitToken: parsedToken });
       if (!token) {
         return Response.json({
           ok: false,
-          error: 'No runner token is available. Deploy via the Cloud Run button, paste https://<url>#<token>, or set RUNNER_TOKEN on this Worker.',
+          error: 'No runner token is available. Paste the https://<url>#<token> printed by Cloud Run, or set RUNNER_TOKEN on this Worker.',
         }, { status: 400 });
       }
       const result = await this.verifyHttpRunnerEndpoint(cleanUrl, token);
       return Response.json({ ...result, url: cleanUrl });
     }
     let m: RegExpMatchArray | null;
-    if ((m = p.match(/^\/deploy\/cloudrun\/(p-[0-9a-f]{32})\.git(\/.*)$/)) && req.method === 'GET') {
-      const id = m[1]!;
-      const subpath = m[2]!;
-      const row = this.sql.exec<HttpPairingRow>('SELECT expires_at, completed_at FROM http_pairings WHERE id = ?', id).toArray()[0];
-      if (!row || row.expires_at < Date.now() || row.completed_at != null) {
-        return new Response('not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
-      }
-      return serveCloudRunGitRepo(subpath);
-    }
-    if ((m = p.match(/^\/deploy\/cloudrun\/(p-[0-9a-f]{32})\/complete$/)) && req.method === 'POST') {
-      const id = m[1]!;
-      const raw = await req.text();
-      if (raw.length > 4096) {
-        return Response.json({ ok: false, error: 'Request body too large' }, { status: 413 });
-      }
-      let body: { serviceUrl?: unknown; runnerToken?: unknown };
-      try {
-        body = JSON.parse(raw) as typeof body;
-      } catch {
-        return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
-      }
-      let cleanUrl: string;
-      let cleanToken: string;
-      try {
-        cleanUrl = validateHttpRunnerUrl(body?.serviceUrl);
-        cleanToken = validateRunnerTokenValue('runnerToken', body?.runnerToken);
-      } catch (err) {
-        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
-      }
-      const now = Date.now();
-      const row = this.sql.exec<HttpPairingRow>('SELECT expires_at, completed_at FROM http_pairings WHERE id = ?', id).toArray()[0];
-      if (!row || row.expires_at < now) {
-        return Response.json({ ok: false, error: 'Pairing link not found or expired' }, { status: 404 });
-      }
-      if (row.completed_at != null) {
-        return Response.json({ ok: false, error: 'Pairing link already used' }, { status: 409 });
-      }
-      // Atomically claim the single-use pairing before any async network call.
-      const claimed = this.sql.exec(
-        'UPDATE http_pairings SET completed_at = ?, service_url = ?, error = NULL WHERE id = ? AND completed_at IS NULL RETURNING id',
-        now,
-        cleanUrl,
-        id,
-      ).toArray();
-      if (!claimed.length) {
-        return Response.json({ ok: false, error: 'Pairing link already used' }, { status: 409 });
-      }
-      const check = await this.verifyHttpRunnerEndpoint(cleanUrl, cleanToken, { maxAttempts: 3, retryDelayMs: 1500 });
-      if (!check.ok) {
-        this.sql.exec('UPDATE http_pairings SET error = ? WHERE id = ?', check.error || 'Runner verification failed', id);
-        return Response.json({ ok: false, error: check.error || 'Runner verification failed' }, { status: 502 });
-      }
-      let envelope: EncryptedSecretEnvelope;
-      try {
-        envelope = await encryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, cleanToken);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.sql.exec('UPDATE http_pairings SET error = ? WHERE id = ?', msg, id);
-        return Response.json({ ok: false, error: msg }, { status: 500 });
-      }
-      this.sql.exec(
-        'UPDATE http_pairings SET service_url = ?, token_enc = ?, latency_ms = ?, capacity = ?, error = NULL WHERE id = ?',
-        cleanUrl,
-        JSON.stringify(envelope),
-        check.latencyMs,
-        check.runner.capacity ?? null,
-        id,
-      );
-      return Response.json({
-        ok: true,
-        verified: true,
-        serviceUrl: cleanUrl,
-        latencyMs: check.latencyMs,
-        capacity: check.runner.capacity,
-      });
-    }
     if ((m = p.match(/^\/tasks\/(\d+)\/claim$/))) return this.claim(Number(m[1]));
     if ((m = p.match(/^\/tasks\/(\d+)\/result$/))) {
       const body = await req.json<ResultPayload>();

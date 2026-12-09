@@ -478,8 +478,6 @@ export function validateAiBaseUrl(field: AiBaseUrlKey, raw: unknown): string {
   return validateHttpsEndpoint(field, raw);
 }
 
-export const HTTP_PAIRING_ID_RE = /^p-[0-9a-f]{32}$/;
-
 const TASK_CALLBACK_PREFIX = 't1.';
 
 export async function createTaskCallbackToken(
