@@ -992,3 +992,69 @@ export function reopenWaitMs(state: string, reopens = 0): number {
   if (state !== 'failed') return 6 * 3600 * 1000;
   return FAILED_REOPEN_S[Math.min(Math.max(0, reopens | 0), FAILED_REOPEN_S.length - 1)]! * 1000;
 }
+
+export type HttpRunnerVerifyResult =
+  | {
+    ok: true;
+    status: number;
+    latencyMs: number;
+    runner: {
+      mode: string;
+      busy: number;
+      capacity: number;
+      workerUrlConfigured: boolean;
+    };
+  }
+  | {
+    ok: false;
+    status: number;
+    latencyMs: number;
+    error: string;
+  };
+
+/**
+ * Parses an HTTP runner's POST /verify response.
+ * Requires an explicit JSON object with `ok: true` so generic HTTP 200 pages (HTML / SPA fallbacks)
+ * are never misreported as a connected LiteCR HTTP runner.
+ */
+export function parseHttpRunnerVerifyResponse(
+  status: number,
+  ok: boolean,
+  text: string,
+  latencyMs: number,
+): HttpRunnerVerifyResult {
+  let data: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = text ? JSON.parse(text) : null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      data = parsed as Record<string, unknown>;
+    }
+  } catch {}
+  if (!ok) {
+    const hint = status === 401 || status === 403
+      ? 'RUNNER_TOKEN mismatch: the runner rejected this Worker\'s RUNNER_TOKEN.'
+      : status === 404
+        ? 'Endpoint returned 404 on POST /verify. Make sure the service is running LiteCR HTTP runner (`serve`).'
+        : `Runner returned HTTP ${status}${data?.error ? `: ${String(data.error)}` : ''}`;
+    return { ok: false, status, latencyMs, error: hint };
+  }
+  if (!data || data.ok !== true) {
+    return {
+      ok: false,
+      status,
+      latencyMs,
+      error: 'Endpoint did not return a valid LiteCR HTTP runner verification response (expected JSON { ok: true }).',
+    };
+  }
+  return {
+    ok: true,
+    status,
+    latencyMs,
+    runner: {
+      mode: typeof data.mode === 'string' ? data.mode : 'http',
+      busy: typeof data.busy === 'number' ? data.busy : 0,
+      capacity: typeof data.capacity === 'number' ? data.capacity : 1,
+      workerUrlConfigured: Boolean(data.workerUrlConfigured),
+    },
+  };
+}

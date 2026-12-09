@@ -23,6 +23,7 @@ import {
   normalizeAppOwnerResponse,
   parseAllowedOwners,
   parseCachedAppOwnerInfo,
+  parseHttpRunnerVerifyResponse,
   reopenWaitMs,
   repoOwner,
   safeEqual,
@@ -963,27 +964,7 @@ export class Hub extends DurableObject<WorkerEnv> {
         });
         const latencyMs = Date.now() - started;
         const text = await res.text();
-        let data: Record<string, unknown> | null = null;
-        try { data = text ? JSON.parse(text) as Record<string, unknown> : null; } catch {}
-        if (!res.ok) {
-          const hint = res.status === 401 || res.status === 403
-            ? 'RUNNER_TOKEN mismatch: the runner rejected this Worker\'s RUNNER_TOKEN.'
-            : res.status === 404
-              ? 'Endpoint returned 404 on POST /verify. Make sure the service is running LiteCR HTTP runner (`serve`).'
-              : `Runner returned HTTP ${res.status}${data?.error ? `: ${String(data.error)}` : ''}`;
-          return Response.json({ ok: false, status: res.status, latencyMs, error: hint });
-        }
-        return Response.json({
-          ok: Boolean(data?.ok !== false),
-          status: res.status,
-          latencyMs,
-          runner: {
-            mode: typeof data?.mode === 'string' ? data.mode : 'http',
-            busy: typeof data?.busy === 'number' ? data.busy : 0,
-            capacity: typeof data?.capacity === 'number' ? data.capacity : 1,
-            workerUrlConfigured: Boolean(data?.workerUrlConfigured),
-          },
-        });
+        return Response.json(parseHttpRunnerVerifyResponse(res.status, res.ok, text, latencyMs));
       } catch (err) {
         const latencyMs = Date.now() - started;
         return Response.json({

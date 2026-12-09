@@ -1059,7 +1059,7 @@ function renderDashboardPage(payload: {
             <div class="row-2">
               <div>
                 <div class="field-head"><label for="rr-max-steps">Max agentic tool steps</label></div>
-                <input id="rr-max-steps" type="number" min="4" max="100" value="20">
+                <input id="rr-max-steps" type="number" min="4" max="100" value="40">
               </div>
               <div>
                 <div class="hint" style="margin-top:26px">Caps repository exploration tool calls per review round (4–100).</div>
@@ -2652,7 +2652,7 @@ function renderDashboardPage(payload: {
         var rrDiaMod = document.getElementById('rr-diagram-model');
         if (rrDiaMod) rrDiaMod.value = eff.REVIEW_DIAGRAM_MODEL || '';
         var rrSteps = document.getElementById('rr-max-steps');
-        if (rrSteps) rrSteps.value = String(eff.REVIEW_MAX_STEPS || '20');
+        if (rrSteps) rrSteps.value = String(eff.REVIEW_MAX_STEPS || '40');
         renderRunnerSetupCommands();
 
         applyProviderForm(eff.PROVIDER || '{"type":"worker"}', false);
@@ -4298,7 +4298,8 @@ function renderDashboardPage(payload: {
           if (data.ok) {
             resBox.style.color = 'var(--ok)';
             var bits = ['Connected'];
-            if (data.capacity) bits.push('capacity ' + data.capacity + (data.busy !== undefined ? (' (' + data.busy + ' busy)') : ''));
+            var runnerInfo = data.runner || data;
+            if (runnerInfo.capacity) bits.push('capacity ' + runnerInfo.capacity + (runnerInfo.busy !== undefined ? (' (' + runnerInfo.busy + ' busy)') : ''));
             if (data.latencyMs !== undefined) bits.push(data.latencyMs + 'ms');
             resBox.textContent = '✓ ' + bits.join(' · ');
           } else {
@@ -4447,7 +4448,7 @@ function renderDashboardPage(payload: {
           patch.REVIEW_DIAGRAM_MODEL = rrDiaMod.value;
         }
         var rrSteps = document.getElementById('rr-max-steps');
-        if (rrSteps && String(rrSteps.value || '').trim() !== String(eff.REVIEW_MAX_STEPS || '20').trim()) {
+        if (rrSteps && String(rrSteps.value || '').trim() !== String(eff.REVIEW_MAX_STEPS || '40').trim()) {
           patch.REVIEW_MAX_STEPS = rrSteps.value;
         }
 

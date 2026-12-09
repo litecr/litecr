@@ -25,6 +25,7 @@ import {
   parseAdminUserLogins,
   parseAllowedOwners,
   parseCachedAppOwnerInfo,
+  parseHttpRunnerVerifyResponse,
   repoOwner,
   sanitizeStoredOverrides,
   settings,
@@ -102,7 +103,7 @@ function sampleHubState(
         REVIEW_VERIFY_MODEL: eff.reviewVerifyModel,
         REVIEW_DIAGRAM: eff.reviewDiagram,
         REVIEW_DIAGRAM_MODEL: eff.reviewDiagramModel,
-        REVIEW_MAX_STEPS: String(eff.reviewMaxSteps),
+        REVIEW_MAX_STEPS: eff.reviewMaxSteps ? String(eff.reviewMaxSteps) : '',
         ANTHROPIC_BASE_URL: overrides.ANTHROPIC_BASE_URL ?? defaults.ANTHROPIC_BASE_URL,
         OPENAI_BASE_URL: overrides.OPENAI_BASE_URL ?? defaults.OPENAI_BASE_URL,
         GOOGLE_BASE_URL: overrides.GOOGLE_BASE_URL ?? defaults.GOOGLE_BASE_URL,
@@ -290,8 +291,13 @@ function createFakeHub(
       if (url.pathname === '/admin/verify-http-runner' && req.method === 'POST') {
         const body = await req.json() as { url?: unknown };
         try {
-          const valid = validateHttpRunnerUrl(body.url);
-          return Response.json({ ok: true, url: valid, status: 200, capacity: 2, busy: 0, latencyMs: 18 });
+          validateHttpRunnerUrl(body.url);
+          return Response.json({
+            ok: true,
+            status: 200,
+            latencyMs: 18,
+            runner: { mode: 'http', busy: 0, capacity: 2, workerUrlConfigured: true },
+          });
         } catch (err) {
           return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
         }
@@ -2249,10 +2255,43 @@ test('POST /admin/api/verify-http-runner enforces auth/CSRF and forwards validat
     body: JSON.stringify({ url: 'https://litecr-runner.a.run.app/' }),
   }), env, fakeHub);
   assert.equal(okRes.status, 200);
-  const data = await okRes.json() as { ok: boolean; url: string; capacity: number };
+  const data = await okRes.json() as {
+    ok: boolean;
+    status: number;
+    latencyMs: number;
+    runner: { mode: string; busy: number; capacity: number; workerUrlConfigured: boolean };
+  };
   assert.equal(data.ok, true);
-  assert.equal(data.url, 'https://litecr-runner.a.run.app');
-  assert.equal(data.capacity, 2);
+  assert.equal(data.status, 200);
+  assert.equal(data.runner.capacity, 2);
+  assert.equal(data.runner.busy, 0);
+
+  // parseHttpRunnerVerifyResponse requires explicit JSON { ok: true }
+  const htmlRes = parseHttpRunnerVerifyResponse(200, true, '<!doctype html><html><body>OK</body></html>', 12);
+  assert.equal(htmlRes.ok, false);
+  assert.match(htmlRes.error, /expected JSON \{ ok: true \}/i);
+
+  const emptyObjRes = parseHttpRunnerVerifyResponse(200, true, '{}', 10);
+  assert.equal(emptyObjRes.ok, false);
+
+  const falseRes = parseHttpRunnerVerifyResponse(200, true, '{"ok":false}', 10);
+  assert.equal(falseRes.ok, false);
+
+  const arrayRes = parseHttpRunnerVerifyResponse(200, true, '[]', 10);
+  assert.equal(arrayRes.ok, false);
+
+  const validRunnerRes = parseHttpRunnerVerifyResponse(
+    200,
+    true,
+    JSON.stringify({ ok: true, mode: 'http', busy: 1, capacity: 4, workerUrlConfigured: true }),
+    25,
+  );
+  assert.equal(validRunnerRes.ok, true);
+  assert.deepEqual(validRunnerRes.runner, { mode: 'http', busy: 1, capacity: 4, workerUrlConfigured: true });
+
+  const unauthRunnerRes = parseHttpRunnerVerifyResponse(401, false, '{"error":"unauthorized"}', 9);
+  assert.equal(unauthRunnerRes.ok, false);
+  assert.match(unauthRunnerRes.error, /RUNNER_TOKEN mismatch/);
 });
 
 test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly and deduplicate cascade provider cards', async () => {
@@ -2353,6 +2392,18 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
         const st = sampleHubState(mergeValidatedOverrides({}, patch, env), env);
         return { ok: true, status: 200, json: async () => ({ ok: true, config: st.config, aiSecrets: st.aiSecrets }) };
       }
+      if (url === '/admin/api/verify-http-runner') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            status: 200,
+            latencyMs: 18,
+            runner: { mode: 'http', busy: 1, capacity: 3, workerUrlConfigured: true },
+          }),
+        };
+      }
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     },
     document: {
@@ -2390,7 +2441,14 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
   assert.equal(getEl('cfg-runner-runtime').classes.has('hidden'), false);
   assert.deepEqual(getEl('runner-ai-creds').children.map(c => c.getAttribute('data-ai-provider')), ['anthropic']);
 
+  // Default REVIEW_MAX_STEPS matches core/agent.ts DEFAULT_MAX_STEPS (40)
+  assert.equal(getEl('rr-max-steps').value, '40');
+
   getEl('http-url').value = 'https://litecr-runner-xyz.a.run.app';
+  getEl('btn-verify-http').listeners.click![0]!();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(getEl('http-verify-result').textContent, '✓ Connected · capacity 3 (1 busy) · 18ms');
+
   getEl('http-concurrency').value = '3';
   getEl('http-timeout').value = '1200';
   getEl('rr-provider').value = 'google';
@@ -2400,7 +2458,8 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
   getEl('rr-verify-model').value = 'openai:gpt-5-mini';
   getEl('rr-verify-model').listeners.input![0]!();
   getEl('rr-diagram').value = 'auto';
-  getEl('rr-max-steps').value = '30';
+  // Explicitly setting REVIEW_MAX_STEPS to 20 from unset default (40) must be included in patch
+  getEl('rr-max-steps').value = '20';
 
   assert.deepEqual(
     getEl('runner-ai-creds').children.map(c => c.getAttribute('data-ai-provider')),
@@ -2419,7 +2478,7 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
   assert.equal(postedPatches[0]!.REVIEW_VERIFY, 'all');
   assert.equal(postedPatches[0]!.REVIEW_VERIFY_MODEL, 'openai:gpt-5-mini');
   assert.equal(postedPatches[0]!.REVIEW_DIAGRAM, 'auto');
-  assert.equal(postedPatches[0]!.REVIEW_MAX_STEPS, '30');
+  assert.equal(postedPatches[0]!.REVIEW_MAX_STEPS, '20');
 
   modeCards.find(c => c.getAttribute('data-mode') === 'cascade')!.listeners.click![0]!();
   getEl('c-use-w').checked = true;
