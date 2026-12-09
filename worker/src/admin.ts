@@ -45,6 +45,8 @@ export interface AdminConfigSnapshot {
     appOwnerType?: string;
     githubApi: string;
     oauthClientId?: string;
+    httpRunnerAuthUrl?: string;
+    httpRunnerTokenConfigured?: boolean;
   };
 }
 
@@ -764,30 +766,39 @@ function renderDashboardPage(payload: {
           <div class="subpanel hidden" id="mode-panel-http">
             <div class="subpanel-title">Cloud Run / HTTP Runner Setup</div>
             <div class="step-box">
-              <div class="step-head">
-                <span style="font-weight:600;font-size:13.5px">Step 1 · Deploy the runner container (once)</span>
+              <div class="step-head" style="flex-wrap:wrap;gap:8px">
+                <span style="font-weight:600;font-size:13.5px">Step 1 · One-click deploy to Google Cloud Run</span>
                 <div class="actions" style="margin:0;gap:8px">
                   <a class="btn-link" href="https://github.com/litecr/litecr#option-a-cloud-run--serverless-http-runner-recommended-for-private-repos" target="_blank" rel="noopener noreferrer">Setup Guide ↗</a>
-                  <a class="btn btn-sm" href="https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr" target="_blank" rel="noopener noreferrer">Deploy to Google Cloud Run</a>
+                  <a class="btn btn-sm" id="btn-deploy-cloudrun" href="https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr" target="_blank" rel="noopener noreferrer">Deploy to Google Cloud Run</a>
                 </div>
               </div>
-              <div class="hint" style="margin-top:6px">Or deploy the pre-built container in ~15 seconds from Google Cloud Shell (only 2 environment variables needed — AI models &amp; keys are pushed automatically from below):</div>
-              <pre class="an-code-block" id="http-gcloud-cmd" style="max-height:130px;margin:8px 0"></pre>
-              <div class="actions">
-                <button class="btn btn-sec btn-sm" type="button" id="btn-copy-gcloud">Copy gcloud command</button>
+              <div class="hint" style="margin-top:6px">Click once and choose your GCP project &amp; region in Cloud Shell. No tokens or env vars to copy — Cloud Run generates its own secret, deploys the pre-built image, and connects back to this page automatically.</div>
+              <div id="http-pairing-status" class="hint hidden" style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <span id="http-pairing-msg"></span>
+                <button class="btn btn-sec btn-sm hidden" type="button" id="btn-refresh-pairing">New deploy link</button>
               </div>
+              <details style="margin-top:10px">
+                <summary class="hint" style="cursor:pointer;user-select:none">Advanced: deploy manually with <code>gcloud</code> CLI instead</summary>
+                <div class="hint" style="margin-top:6px">Or run this in Google Cloud Shell if you prefer sharing your Worker's <code>RUNNER_TOKEN</code>:</div>
+                <pre class="an-code-block" id="http-gcloud-cmd" style="max-height:130px;margin:8px 0"></pre>
+                <div class="actions">
+                  <button class="btn btn-sec btn-sm" type="button" id="btn-copy-gcloud">Copy gcloud command</button>
+                </div>
+              </details>
             </div>
             <div class="step-box">
-              <div class="step-head" style="margin-bottom:10px">
-                <span style="font-weight:600;font-size:13.5px">Step 2 · Connect &amp; verify endpoint</span>
+              <div class="step-head" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+                <span style="font-weight:600;font-size:13.5px">Step 2 · Endpoint &amp; concurrency</span>
+                <span class="pill hidden" id="http-token-pill"></span>
               </div>
               <div class="field">
                 <div class="field-head"><label for="http-url">Runner endpoint URL</label></div>
                 <div class="owner-add-row">
-                  <input id="http-url" class="mono-input" type="text" placeholder="https://litecr-runner-xxxx.a.run.app">
+                  <input id="http-url" class="mono-input" type="text" placeholder="https://litecr-runner-xxxx.a.run.app (auto-filled after deploy)">
                   <button class="btn btn-sec btn-sm" type="button" id="btn-verify-http">Verify Endpoint</button>
                 </div>
-                <div class="hint">HTTPS URL of your Cloud Run service (or any compatible HTTP runner). Worker sends <code>POST /verify</code> and <code>POST /run</code> authenticated with your shared <code>RUNNER_TOKEN</code>.</div>
+                <div class="hint">Filled automatically after one-click deploy, or paste either a plain URL or the one-line <code>https://…#&lt;token&gt;</code> string from Cloud Shell.</div>
                 <div id="http-verify-result" class="hint hidden" style="margin-top:8px"></div>
               </div>
               <div class="row-2">
@@ -1898,6 +1909,9 @@ function renderDashboardPage(payload: {
         document.getElementById('btn-toggle-custom').textContent = mode === 'custom'
           ? 'Switch back to standard mode'
           : 'Advanced custom routing…';
+        if (mode === 'http' && typeof ensureCloudRunPairing === 'function') {
+          ensureCloudRunPairing(false);
+        }
       }
 
       function syncConditionalPanels() {
@@ -2363,6 +2377,7 @@ function renderDashboardPage(payload: {
         document.getElementById('http-url').value = pf.mode === 'http' ? pf.url : '';
         document.getElementById('http-concurrency').value = String(pf.mode === 'http' ? pf.maxConcurrency : 2);
         document.getElementById('http-timeout').value = String(pf.mode === 'http' ? pf.timeoutSec : 900);
+        if (typeof updateHttpTokenBadge === 'function') updateHttpTokenBadge();
 
         document.getElementById('sh-offline').value = String(pf.mode === 'self-hosted' ? pf.offlineAfter : 60);
 
@@ -4275,12 +4290,177 @@ function renderDashboardPage(payload: {
         el.addEventListener('change', function () { syncAiProviders(); setDirty(true); });
       });
 
+      var httpPairing = null;
+      var httpPairingPromise = null;
+      var httpPairingPollTimer = null;
+      var pendingHttpPairingId = '';
+      var pendingHttpPairingUrl = '';
+      var pendingHttpRunnerToken = null;
+
+      function normalizeEndpointUrl(u) {
+        return String(u || '').trim().replace(/\\/+$/, '');
+      }
+
+      function setPairingBanner(text, tone, showRefresh) {
+        var box = document.getElementById('http-pairing-status');
+        var msg = document.getElementById('http-pairing-msg');
+        var refreshBtn = document.getElementById('btn-refresh-pairing');
+        if (!box || !msg) return;
+        if (!text) {
+          box.classList.add('hidden');
+          return;
+        }
+        box.classList.remove('hidden');
+        msg.textContent = text;
+        msg.style.color = tone === 'ok' ? 'var(--ok)' : tone === 'danger' ? 'var(--danger)' : 'var(--muted)';
+        if (refreshBtn) refreshBtn.classList.toggle('hidden', !showRefresh);
+      }
+
+      function updateHttpTokenBadge() {
+        var pill = document.getElementById('http-token-pill');
+        var inp = document.getElementById('http-url');
+        if (!pill || !inp) return;
+        var cur = normalizeEndpointUrl(inp.value);
+        var ro = (state.config && state.config.readonly) || {};
+        if (pendingHttpPairingId && cur && cur === normalizeEndpointUrl(pendingHttpPairingUrl)) {
+          pill.textContent = 'Paired · ready to save';
+          pill.classList.remove('hidden');
+          return;
+        }
+        if (pendingHttpRunnerToken && cur && cur === normalizeEndpointUrl(pendingHttpRunnerToken.url)) {
+          pill.textContent = 'Token parsed · ready to save';
+          pill.classList.remove('hidden');
+          return;
+        }
+        if (ro.httpRunnerTokenConfigured && cur && cur === normalizeEndpointUrl(ro.httpRunnerAuthUrl)) {
+          pill.textContent = 'Paired token saved';
+          pill.classList.remove('hidden');
+          return;
+        }
+        pill.classList.add('hidden');
+      }
+
+      function consumeUrlFragmentToken(inputEl) {
+        if (!inputEl) return false;
+        var raw = String(inputEl.value || '').trim();
+        var hashIdx = raw.indexOf('#');
+        if (hashIdx === -1) return false;
+        var cleanUrl = normalizeEndpointUrl(raw.slice(0, hashIdx));
+        var tok = raw.slice(hashIdx + 1).trim();
+        if (!cleanUrl || !tok) return false;
+        inputEl.value = cleanUrl;
+        pendingHttpPairingId = '';
+        pendingHttpPairingUrl = '';
+        pendingHttpRunnerToken = { url: cleanUrl, token: tok };
+        updateHttpTokenBadge();
+        return true;
+      }
+
+      var CLOUD_RUN_FALLBACK_DEPLOY_URL = 'https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr';
+
+      function stopPairingPoll() {
+        if (httpPairingPollTimer) {
+          clearInterval(httpPairingPollTimer);
+          httpPairingPollTimer = null;
+        }
+      }
+
+      function clearCloudRunPairingState() {
+        stopPairingPoll();
+        httpPairing = null;
+        var btn = document.getElementById('btn-deploy-cloudrun');
+        if (btn) btn.href = CLOUD_RUN_FALLBACK_DEPLOY_URL;
+      }
+
+      async function pollCloudRunPairingOnce() {
+        if (!httpPairing || !httpPairing.id) return;
+        var pairId = httpPairing.id;
+        try {
+          var res = await fetch('/admin/api/http-pairing/status?id=' + encodeURIComponent(pairId), {
+            credentials: 'same-origin'
+          });
+          if (!res.ok) return;
+          var data = await res.json();
+          if (!httpPairing || httpPairing.id !== pairId) return;
+          if (data.status === 'verified' && data.serviceUrl) {
+            clearCloudRunPairingState();
+            var urlInput = document.getElementById('http-url');
+            if (urlInput) urlInput.value = data.serviceUrl;
+            pendingHttpPairingId = pairId;
+            pendingHttpPairingUrl = data.serviceUrl;
+            pendingHttpRunnerToken = null;
+            providerDirty = true;
+            setDirty(true);
+            updateHttpTokenBadge();
+            var bits = ['Connected & verified: ' + data.serviceUrl];
+            if (data.capacity) bits.push('capacity ' + data.capacity);
+            if (data.latencyMs !== undefined) bits.push(data.latencyMs + 'ms');
+            setPairingBanner('✓ ' + bits.join(' · ') + ' — click Save changes below to activate.', 'ok', true);
+            var verifyBox = document.getElementById('http-verify-result');
+            if (verifyBox) {
+              verifyBox.classList.remove('hidden');
+              verifyBox.style.color = 'var(--ok)';
+              verifyBox.textContent = '✓ ' + bits.join(' · ');
+            }
+          } else if (data.status === 'failed') {
+            clearCloudRunPairingState();
+            setPairingBanner('✗ Auto-pairing verification failed: ' + (data.error || 'unknown error') + ' — click "New deploy link" to retry or paste the fallback URL#token printed in Cloud Shell below.', 'danger', true);
+          } else if (data.status === 'expired') {
+            clearCloudRunPairingState();
+            setPairingBanner('Deploy link expired. Click "New deploy link" before starting a new deployment.', 'danger', true);
+          } else if (data.status === 'verifying') {
+            setPairingBanner('Verifying your new Cloud Run runner…', 'muted', false);
+          }
+        } catch (_) {}
+      }
+
+      function startPairingPoll() {
+        stopPairingPoll();
+        if (!httpPairing || !httpPairing.id) return;
+        setPairingBanner('Waiting for Google Cloud Run deployment to finish… (auto-connects once Cloud Shell completes)', 'muted', true);
+        httpPairingPollTimer = setInterval(pollCloudRunPairingOnce, 3000);
+        pollCloudRunPairingOnce();
+      }
+
+      async function ensureCloudRunPairing(forceNew) {
+        var btn = document.getElementById('btn-deploy-cloudrun');
+        if (!btn) return null;
+        if (!window.location || window.location.protocol !== 'https:') {
+          btn.href = CLOUD_RUN_FALLBACK_DEPLOY_URL;
+          return null;
+        }
+        if (!forceNew && httpPairing && httpPairing.expiresAt > Date.now() + 60000) {
+          btn.href = httpPairing.deployUrl;
+          return httpPairing;
+        }
+        if (!forceNew && httpPairingPromise) return httpPairingPromise;
+        stopPairingPoll();
+        httpPairingPromise = (async function () {
+          try {
+            var data = await apiPost('/admin/api/http-pairing', {});
+            if (data && data.ok && data.deployUrl) {
+              httpPairing = { id: data.id, deployUrl: data.deployUrl, expiresAt: data.expiresAt || (Date.now() + 1800000) };
+              btn.href = httpPairing.deployUrl;
+              if (forceNew) setPairingBanner('Fresh one-click deploy link ready.', 'muted', false);
+              return httpPairing;
+            }
+          } catch (err) {
+            if (forceNew) setPairingBanner('Could not prepare pairing link: ' + err.message, 'danger', true);
+          } finally {
+            httpPairingPromise = null;
+          }
+          return null;
+        })();
+        return httpPairingPromise;
+      }
+
       async function verifyHttpRunner(urlInputId, btnId, resultId) {
         var inp = document.getElementById(urlInputId);
         var btn = document.getElementById(btnId);
         var resBox = document.getElementById(resultId);
         if (!inp || !btn || !resBox) return;
-        var targetUrl = String(inp.value || '').trim();
+        consumeUrlFragmentToken(inp);
+        var targetUrl = normalizeEndpointUrl(inp.value);
         if (!targetUrl) {
           resBox.classList.remove('hidden');
           resBox.style.color = 'var(--danger)';
@@ -4294,7 +4474,13 @@ function renderDashboardPage(payload: {
         resBox.style.color = 'var(--muted)';
         resBox.textContent = 'Checking endpoint reachability and runner token authentication…';
         try {
-          var data = await apiPost('/admin/api/verify-http-runner', { url: targetUrl });
+          var payload = { url: targetUrl };
+          if (pendingHttpPairingId && targetUrl === normalizeEndpointUrl(pendingHttpPairingUrl)) {
+            payload.pairingId = pendingHttpPairingId;
+          } else if (pendingHttpRunnerToken && targetUrl === normalizeEndpointUrl(pendingHttpRunnerToken.url)) {
+            payload.token = pendingHttpRunnerToken.token;
+          }
+          var data = await apiPost('/admin/api/verify-http-runner', payload);
           if (data.ok) {
             resBox.style.color = 'var(--ok)';
             var bits = ['Connected'];
@@ -4314,6 +4500,43 @@ function renderDashboardPage(payload: {
           btn.textContent = prevLabel;
         }
       }
+
+      var deployCloudRunBtn = document.getElementById('btn-deploy-cloudrun');
+      if (deployCloudRunBtn) {
+        deployCloudRunBtn.addEventListener('click', function () {
+          if (httpPairing && httpPairing.id) {
+            startPairingPoll();
+          }
+        });
+      }
+      var refreshPairingBtn = document.getElementById('btn-refresh-pairing');
+      if (refreshPairingBtn) {
+        refreshPairingBtn.addEventListener('click', function () {
+          ensureCloudRunPairing(true);
+        });
+      }
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', function () {
+          if (!document.hidden && httpPairingPollTimer) pollCloudRunPairingOnce();
+        });
+      }
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('focus', function () {
+          if (httpPairingPollTimer) pollCloudRunPairingOnce();
+        });
+      }
+      ['http-url', 'c-http-url'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('input', function () {
+          consumeUrlFragmentToken(el);
+          updateHttpTokenBadge();
+        });
+        el.addEventListener('change', function () {
+          consumeUrlFragmentToken(el);
+          updateHttpTokenBadge();
+        });
+      });
 
       var copyGcloudBtn = document.getElementById('btn-copy-gcloud');
       if (copyGcloudBtn) {
@@ -4478,8 +4701,23 @@ function renderDashboardPage(payload: {
           if (k && val !== String(eff[k] || '').trim()) baseUrls[k] = val;
         });
 
+        var settingsPayload = Object.assign({}, patch);
+        var activeHttpUrl = selectedMode === 'http'
+          ? normalizeEndpointUrl(document.getElementById('http-url').value)
+          : (selectedMode === 'cascade' && document.getElementById('c-use-http').checked
+            ? normalizeEndpointUrl(document.getElementById('c-http-url').value)
+            : '');
+        var hasPendingHttpAuth = false;
+        if (pendingHttpPairingId && activeHttpUrl && activeHttpUrl === normalizeEndpointUrl(pendingHttpPairingUrl)) {
+          settingsPayload.httpPairingId = pendingHttpPairingId;
+          hasPendingHttpAuth = true;
+        } else if (pendingHttpRunnerToken && activeHttpUrl && activeHttpUrl === normalizeEndpointUrl(pendingHttpRunnerToken.url)) {
+          settingsPayload.httpRunnerToken = pendingHttpRunnerToken.token;
+          hasPendingHttpAuth = true;
+        }
+
         var hasAiChanges = Object.keys(keys).length > 0 || Object.keys(baseUrls).length > 0;
-        var hasSettingsChanges = Object.keys(patch).length > 0;
+        var hasSettingsChanges = Object.keys(patch).length > 0 || hasPendingHttpAuth;
         if (!hasAiChanges && !hasSettingsChanges) {
           showBanner('No changes to save.', false);
           return;
@@ -4498,8 +4736,15 @@ function renderDashboardPage(payload: {
             aiSaved = true;
           }
           if (hasSettingsChanges) {
-            var cfgData = await apiPost('/admin/api/settings', patch);
+            var cfgData = await apiPost('/admin/api/settings', settingsPayload);
             if (cfgData.config) state.config = cfgData.config;
+            if (hasPendingHttpAuth) {
+              pendingHttpPairingId = '';
+              pendingHttpPairingUrl = '';
+              pendingHttpRunnerToken = null;
+              clearCloudRunPairingState();
+              setPairingBanner('', 'muted', false);
+            }
             analyticsState.loaded = false;
           }
           renderConfigForm();
@@ -4524,6 +4769,11 @@ function renderDashboardPage(payload: {
           expandedEndpoints = {};
           draftAiKeys = {};
           draftAiUrls = {};
+          pendingHttpPairingId = '';
+          pendingHttpPairingUrl = '';
+          pendingHttpRunnerToken = null;
+          clearCloudRunPairingState();
+          setPairingBanner('', 'muted', false);
           renderConfigForm();
           renderAiProviders();
           showBanner('All settings reset to defaults.', false);
@@ -4865,9 +5115,22 @@ export async function handleAdmin(
     });
   }
 
+  if (path === '/admin/api/http-pairing/status') {
+    if (req.method !== 'GET') return jsonResponse({ error: 'method not allowed' }, 405);
+    if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
+    const id = (url.searchParams.get('id') || '').trim();
+    const statusRes = await hub.fetch(`https://hub/admin/http-pairing/status?id=${encodeURIComponent(id)}`, { method: 'GET' });
+    const text = await statusRes.text();
+    return new Response(text, {
+      status: statusRes.status,
+      headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+    });
+  }
+
   if (
     path === '/admin/api/settings' ||
     path === '/admin/api/ai-secrets' ||
+    path === '/admin/api/http-pairing' ||
     path === '/admin/api/verify-http-runner' ||
     path === '/admin/api/reset' ||
     path === '/admin/api/reconcile' ||
@@ -4883,6 +5146,7 @@ export async function handleAdmin(
     if (
       path === '/admin/api/settings' ||
       path === '/admin/api/ai-secrets' ||
+      path === '/admin/api/http-pairing' ||
       path === '/admin/api/verify-http-runner' ||
       path === '/admin/api/analytics/backfill' ||
       path === '/admin/api/analytics/digest'
@@ -4894,7 +5158,11 @@ export async function handleAdmin(
         }
         bodyObj = parsed as Record<string, unknown>;
       } catch {
-        if (path !== '/admin/api/analytics/backfill' && path !== '/admin/api/analytics/digest') {
+        if (
+          path !== '/admin/api/http-pairing' &&
+          path !== '/admin/api/analytics/backfill' &&
+          path !== '/admin/api/analytics/digest'
+        ) {
           return jsonResponse({ error: 'Invalid JSON body' }, 400);
         }
       }
@@ -4902,11 +5170,29 @@ export async function handleAdmin(
     const csrf = headerCsrf || (typeof bodyObj.csrf === 'string' ? bodyObj.csrf : '');
     if (!safeEqual(csrf, expectedCsrf)) return jsonResponse({ error: 'invalid csrf token' }, 403);
 
+    if (path === '/admin/api/http-pairing') {
+      const pairRes = await hub.fetch('https://hub/admin/http-pairing', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workerOrigin: url.protocol === 'https:' ? url.origin : '' }),
+      });
+      const text = await pairRes.text();
+      return new Response(text, {
+        status: pairRes.status,
+        headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+      });
+    }
+
     if (path === '/admin/api/verify-http-runner') {
       const verifyRes = await hub.fetch('https://hub/admin/verify-http-runner', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ url: typeof bodyObj.url === 'string' ? bodyObj.url : '' }),
+        body: JSON.stringify({
+          url: typeof bodyObj.url === 'string' ? bodyObj.url : '',
+          ...(typeof bodyObj.token === 'string' && bodyObj.token.trim() ? { token: bodyObj.token } : {}),
+          ...(typeof bodyObj.pairingId === 'string' && bodyObj.pairingId.trim() ? { pairingId: bodyObj.pairingId } : {}),
+          ...(url.protocol === 'https:' ? { workerOrigin: url.origin } : {}),
+        }),
       });
       const text = await verifyRes.text();
       return new Response(text, {
@@ -4978,9 +5264,20 @@ export async function handleAdmin(
     }
 
     const actorLogin = session.auth === 'github' ? session.login : null;
-    const hubPayload = path === '/admin/api/reset'
-      ? { reset: true, actorLogin }
-      : { patch: bodyObj, actorLogin };
+    const workerOrigin = url.protocol === 'https:' ? url.origin : '';
+    let hubPayload: Record<string, unknown>;
+    if (path === '/admin/api/reset') {
+      hubPayload = { reset: true, actorLogin, ...(workerOrigin ? { workerOrigin } : {}) };
+    } else {
+      const { httpPairingId, httpRunnerToken, csrf: _csrf, ...patchFields } = bodyObj;
+      hubPayload = {
+        patch: patchFields,
+        actorLogin,
+        ...(workerOrigin ? { workerOrigin } : {}),
+        ...(typeof httpPairingId === 'string' && httpPairingId.trim() ? { httpPairingId } : {}),
+        ...(typeof httpRunnerToken === 'string' && httpRunnerToken.trim() ? { httpRunnerToken } : {}),
+      };
+    }
     const hubRes = await hub.fetch('https://hub/admin/settings', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

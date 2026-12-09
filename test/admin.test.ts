@@ -2488,6 +2488,283 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
   assert.deepEqual(getEl('runner-ai-creds').children.map(c => c.getAttribute('data-ai-provider')), ['openai']);
 });
 
+test('POST /admin/api/http-pairing, status polling, and settings pairing-field forwarding enforce auth and CSRF', async () => {
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.pairing',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-pairing',
+    ADMIN_USERS: 'stkevintan',
+    RUNNER_TOKEN: 'worker-runner-secret-1234',
+  };
+  const hubCalls: Array<{ path: string; method: string; body?: Record<string, unknown> }> = [];
+  const fakeHub = {
+    async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+      const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      const method = init?.method || 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      hubCalls.push({ path: u.pathname + u.search, method, body });
+      if (u.pathname === '/admin/http-pairing') {
+        return new Response(JSON.stringify({
+          ok: true,
+          id: 'p-0123456789abcdef0123456789abcdef',
+          deployUrl: `https://deploy.cloud.run/?git_repo=${body?.workerOrigin}/deploy/cloudrun/p-0123456789abcdef0123456789abcdef.git`,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.pathname === '/admin/http-pairing/status') {
+        return new Response(JSON.stringify({
+          ok: true,
+          status: 'verified',
+          serviceUrl: 'https://litecr-runner-abc.run.app',
+          capacity: 2,
+          latencyMs: 42,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.pathname === '/admin/settings') {
+        return new Response(JSON.stringify({ ok: true, config: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  };
+
+  // Unauthenticated requests are rejected
+  const unauthCreate = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com' },
+  }), env, fakeHub);
+  assert.equal(unauthCreate.status, 401);
+
+  const unauthStatus = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing/status?id=p-0123456789abcdef0123456789abcdef'), env, fakeHub);
+  assert.equal(unauthStatus.status, 401);
+
+  const { cookie, csrf } = await makeOAuthSession(env);
+
+  // Missing CSRF rejected
+  const noCsrf = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie },
+  }), env, fakeHub);
+  assert.equal(noCsrf.status, 403);
+
+  // Valid pairing creation passes workerOrigin
+  const createRes = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+    body: '{}',
+  }), env, fakeHub);
+  assert.equal(createRes.status, 200);
+  const createData = await createRes.json() as { ok: boolean; deployUrl: string };
+  assert.equal(createData.ok, true);
+  assert.match(createData.deployUrl, /https:\/\/bot\.example\.com\/deploy\/cloudrun\/p-0123456789abcdef0123456789abcdef\.git/);
+
+  // Status polling forwards id
+  const statusRes = await handleAdmin(new Request('https://bot.example.com/admin/api/http-pairing/status?id=p-0123456789abcdef0123456789abcdef', {
+    headers: { cookie },
+  }), env, fakeHub);
+  assert.equal(statusRes.status, 200);
+  const statusData = await statusRes.json() as { status: string; serviceUrl: string };
+  assert.equal(statusData.status, 'verified');
+  assert.equal(statusData.serviceUrl, 'https://litecr-runner-abc.run.app');
+
+  // Settings strips httpPairingId/httpRunnerToken out of patch and forwards them top-level with workerOrigin
+  const saveRes = await handleAdmin(new Request('https://bot.example.com/admin/api/settings', {
+    method: 'POST',
+    headers: { origin: 'https://bot.example.com', cookie, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      PROVIDER: JSON.stringify({ type: 'http', url: 'https://litecr-runner-abc.run.app' }),
+      httpPairingId: 'p-0123456789abcdef0123456789abcdef',
+    }),
+  }), env, fakeHub);
+  assert.equal(saveRes.status, 200);
+  const settingsCall = hubCalls.find(c => c.path === '/admin/settings');
+  assert.ok(settingsCall?.body);
+  assert.equal(settingsCall!.body!.workerOrigin, 'https://bot.example.com');
+  assert.equal(settingsCall!.body!.httpPairingId, 'p-0123456789abcdef0123456789abcdef');
+  assert.deepEqual(settingsCall!.body!.patch, {
+    PROVIDER: JSON.stringify({ type: 'http', url: 'https://litecr-runner-abc.run.app' }),
+  });
+});
+
+test('dashboard Cloud Run pairing clears consumed/expired pairing state and resets deploy button href', async () => {
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.pairui',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-pairui',
+    ADMIN_USERS: 'stkevintan',
+    RUNNER_TOKEN: 'worker-runner-secret-1234',
+  };
+  const fakeHub = createFakeHub(env);
+  const { cookie } = await makeOAuthSession(env);
+  const res = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+  assert.ok(stateMatch);
+  const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+  const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+  const FALLBACK_URL = 'https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr';
+  type MockEl = {
+    id: string;
+    value: string;
+    href: string;
+    checked: boolean;
+    textContent: string;
+    className: string;
+    placeholder: string;
+    disabled: boolean;
+    style: Record<string, string>;
+    children: MockEl[];
+    listeners: Record<string, Array<(e?: unknown) => unknown>>;
+    attrs: Record<string, string>;
+    classes: Set<string>;
+    classList: { toggle(c: string, f?: boolean): void; add(c: string): void; remove(c: string): void };
+    setAttribute(k: string, v: string): void;
+    getAttribute(k: string): string | null;
+    addEventListener(ev: string, fn: (e?: unknown) => unknown): void;
+    appendChild(c: MockEl): MockEl;
+    removeChild(c: MockEl): MockEl;
+    focus(): void;
+    firstChild: MockEl | null;
+  };
+  const elements = new Map<string, MockEl>();
+  const makeEl = (id = ''): MockEl => {
+    const classes = new Set<string>();
+    const el: MockEl = {
+      id,
+      value: '',
+      href: '',
+      checked: false,
+      textContent: '',
+      className: '',
+      placeholder: '',
+      disabled: false,
+      style: {},
+      children: [],
+      listeners: {},
+      attrs: {},
+      classes,
+      classList: {
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      getAttribute(k) { return el.attrs[k] ?? null; },
+      addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+      appendChild(c) { el.children.push(c); return c; },
+      removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+      focus() {},
+      get firstChild() { return el.children[0] ?? null; },
+    };
+    return el;
+  };
+  const getEl = (id: string): MockEl => {
+    let el = elements.get(id);
+    if (!el) { el = makeEl(id); elements.set(id, el); }
+    return el;
+  };
+  getEl('initial-state').textContent = stateMatch![1]!;
+  getEl('btn-deploy-cloudrun').href = FALLBACK_URL;
+
+  const modeCards = ['worker', 'http', 'self-hosted', 'github-actions', 'cascade'].map(m => {
+    const c = makeEl('card-' + m);
+    c.setAttribute('data-mode', m);
+    return c;
+  });
+  let pairingSeq = 0;
+  const pollStatuses: Record<string, Record<string, unknown>> = {
+    'p-11111111111111111111111111111111': { status: 'failed', error: 'HTTP 502' },
+    'p-22222222222222222222222222222222': { status: 'expired' },
+    'p-33333333333333333333333333333333': { status: 'verified', serviceUrl: 'https://litecr-runner-live.a.run.app', capacity: 2, latencyMs: 31 },
+  };
+  const pollIds: string[] = [];
+  const postedSettings: Array<Record<string, unknown>> = [];
+  let timerSeq = 0;
+  const activeTimers = new Set<number>();
+
+  const sandbox = {
+    console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, URL, parseInt, encodeURIComponent,
+    setInterval: () => { const id = ++timerSeq; activeTimers.add(id); return id; },
+    clearInterval: (id: number) => { activeTimers.delete(id); },
+    fetch: async (url: string, init?: { body?: string }) => {
+      if (url === '/admin/api/http-pairing') {
+        pairingSeq++;
+        const id = `p-${String(pairingSeq).repeat(32)}`;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            id,
+            deployUrl: `https://deploy.cloud.run/?git_repo=https%3A%2F%2Fbot.example.com%2Fdeploy%2Fcloudrun%2F${id}.git`,
+            expiresAt: Date.now() + 1_800_000,
+          }),
+        };
+      }
+      if (url.startsWith('/admin/api/http-pairing/status?id=')) {
+        const id = decodeURIComponent(url.slice('/admin/api/http-pairing/status?id='.length));
+        pollIds.push(id);
+        return { ok: true, status: 200, json: async () => (pollStatuses[id] || { status: 'expired' }) };
+      }
+      if (url === '/admin/api/settings') {
+        const payload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        postedSettings.push(payload);
+        const st = sampleHubState(mergeValidatedOverrides({}, { PROVIDER: payload.PROVIDER }, env), env);
+        return { ok: true, status: 200, json: async () => ({ ok: true, config: st.config, aiSecrets: st.aiSecrets }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl(),
+      createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+      querySelector: () => makeEl(),
+      querySelectorAll: (sel: string) => (sel === '#mode-choices .choice-card' ? modeCards : []),
+    },
+    window: { location: { href: 'https://bot.example.com/admin', origin: 'https://bot.example.com', protocol: 'https:' } },
+  };
+  vm.runInNewContext(inlineScript, sandbox);
+  const flush = () => new Promise(r => setTimeout(r, 10));
+
+  // 1. Selecting HTTP mode mints pairing #1; failed poll clears pairing & resets href
+  modeCards.find(c => c.getAttribute('data-mode') === 'http')!.listeners.click![0]!();
+  await flush();
+  assert.match(getEl('btn-deploy-cloudrun').href, /p-11111111111111111111111111111111\.git/);
+  getEl('btn-deploy-cloudrun').listeners.click![0]!();
+  await flush();
+  assert.equal(getEl('btn-deploy-cloudrun').href, FALLBACK_URL);
+  assert.equal(activeTimers.size, 0);
+  // Clicking the deploy button again does not re-poll the failed pairing id
+  const pollsAfterFail = pollIds.length;
+  getEl('btn-deploy-cloudrun').listeners.click![0]!();
+  await flush();
+  assert.equal(pollIds.length, pollsAfterFail);
+
+  // 2. Refresh mints pairing #2; expired poll clears pairing & resets href
+  getEl('btn-refresh-pairing').listeners.click![0]!();
+  await flush();
+  assert.match(getEl('btn-deploy-cloudrun').href, /p-22222222222222222222222222222222\.git/);
+  getEl('btn-deploy-cloudrun').listeners.click![0]!();
+  await flush();
+  assert.equal(getEl('btn-deploy-cloudrun').href, FALLBACK_URL);
+  assert.equal(activeTimers.size, 0);
+
+  // 3. Refresh mints pairing #3; verified poll fills URL, resets href, and preserves pendingHttpPairingId for save
+  getEl('btn-refresh-pairing').listeners.click![0]!();
+  await flush();
+  assert.match(getEl('btn-deploy-cloudrun').href, /p-33333333333333333333333333333333\.git/);
+  getEl('btn-deploy-cloudrun').listeners.click![0]!();
+  await flush();
+  assert.equal(getEl('http-url').value, 'https://litecr-runner-live.a.run.app');
+  assert.equal(getEl('btn-deploy-cloudrun').href, FALLBACK_URL);
+  assert.equal(activeTimers.size, 0);
+
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(postedSettings.length, 1);
+  assert.equal(postedSettings[0]!.httpPairingId, 'p-33333333333333333333333333333333');
+});
+
 
 
 

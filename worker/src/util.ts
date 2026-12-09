@@ -23,6 +23,7 @@ export interface WorkerEnvVars {
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   RUNNER_TOKEN?: string;
+  WORKER_URL?: string;
   ADMIN_USERS?: string;
   ADMIN_ENABLED?: string;
   ADMIN_ENCRYPTION_KEY?: string;
@@ -477,6 +478,48 @@ export function validateAiBaseUrl(field: AiBaseUrlKey, raw: unknown): string {
   return validateHttpsEndpoint(field, raw);
 }
 
+export const HTTP_PAIRING_ID_RE = /^p-[0-9a-f]{32}$/;
+
+const TASK_CALLBACK_PREFIX = 't1.';
+
+export async function createTaskCallbackToken(
+  secret: string,
+  taskId: number,
+  ttlSec: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<string> {
+  if (!secret) throw new Error('Cannot sign task callback token: RUNNER_TOKEN is empty');
+  const exp = nowSec + Math.max(60, Math.min(86400, Math.floor(ttlSec)));
+  const mac = await hmacHex(secret, `litecr-task-v1:${taskId}:${exp}`);
+  return `${TASK_CALLBACK_PREFIX}${taskId}.${exp}.${mac}`;
+}
+
+export async function verifyTaskCallbackToken(
+  token: string,
+  secret: string,
+  taskId: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  if (!token || !secret || !token.startsWith(TASK_CALLBACK_PREFIX)) return false;
+  const parts = token.split('.');
+  if (parts.length !== 4) return false;
+  const [, rawId, rawExp, mac] = parts;
+  if (!/^\d+$/.test(rawId!) || !/^\d+$/.test(rawExp!) || !/^[0-9a-f]{64}$/.test(mac!)) return false;
+  if (Number(rawId) !== taskId) return false;
+  const exp = Number(rawExp);
+  if (!Number.isSafeInteger(exp) || exp < nowSec) return false;
+  const expected = await hmacHex(secret, `litecr-task-v1:${taskId}:${exp}`);
+  return safeEqual(mac, expected);
+}
+
+export function validateRunnerTokenValue(field: string, raw: unknown): string {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length < 8 || trimmed.length > 512 || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`${field} must be 8–512 printable non-whitespace characters`);
+  }
+  return trimmed;
+}
+
 export function validateHttpRunnerUrl(raw: unknown): string {
   const checked = validateHttpsEndpoint('http.url', raw);
   if (!checked) throw new Error('http provider requires a non-empty HTTPS "url"');
@@ -485,6 +528,19 @@ export function validateHttpRunnerUrl(raw: unknown): string {
     throw new Error('http.url must not contain query parameters or fragments');
   }
   return checked.replace(/\/+$/, '');
+}
+
+// Accept either a bare runner URL (`https://...`) or the one-line connection string
+// printed by the Cloud Run Deploy Button fallback (`https://...#<runnerToken>`).
+export function parseHttpRunnerEndpointInput(raw: unknown): { url: string; token?: string } {
+  const trimmed = String(raw ?? '').trim();
+  const hashIdx = trimmed.indexOf('#');
+  if (hashIdx === -1) return { url: validateHttpRunnerUrl(trimmed) };
+  const urlPart = trimmed.slice(0, hashIdx).trim();
+  const rawToken = trimmed.slice(hashIdx + 1).trim();
+  const url = validateHttpRunnerUrl(urlPart);
+  if (!rawToken) return { url };
+  return { url, token: validateRunnerTokenValue('httpRunnerToken', rawToken) };
 }
 
 const VERIFY_MODES = ['off', 'blocking', 'all'] as const;

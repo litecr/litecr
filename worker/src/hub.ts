@@ -14,6 +14,8 @@ import {
 import {
   AI_BASE_URL_KEYS,
   AI_SECRET_KEYS,
+  HTTP_PAIRING_ID_RE,
+  createTaskCallbackToken,
   envDefaultsSnapshot,
   evaluateWeeklyDigestSlot,
   graphqlAuthorAllowed,
@@ -23,6 +25,7 @@ import {
   normalizeAppOwnerResponse,
   parseAllowedOwners,
   parseCachedAppOwnerInfo,
+  parseHttpRunnerEndpointInput,
   parseHttpRunnerVerifyResponse,
   reopenWaitMs,
   repoOwner,
@@ -32,6 +35,7 @@ import {
   validateAiBaseUrl,
   validateAiSecretValue,
   validateHttpRunnerUrl,
+  validateRunnerTokenValue,
   type AiBaseUrlKey,
   type AiSecretKey,
   type AppOwnerInfo,
@@ -46,12 +50,16 @@ import {
   assertBaseUrlOverridesHaveKeys,
   buildEffectiveModelEnv,
   decryptAiSecretsMap,
+  decryptSecret,
   encryptAiSecret,
+  encryptSecret,
   sanitizeEncryptedAiSecretsMap,
+  sanitizeEncryptedSecretEnvelope,
   type AiSecretStatusItem,
   type EncryptedAiSecretsMap,
   type EncryptedSecretEnvelope,
 } from './secrets.ts';
+import { serveCloudRunGitRepo } from './git-deploy.ts';
 import { reviewWithModel, reviewWithModelWithUsage, type ModelEnv } from './llm.ts';
 import { DEFAULT_REVIEW_MODEL, scopeModelEnv } from '../../core/llm.ts';
 import type { RunnerRuntimeConfig } from '../../core/types.ts';
@@ -336,6 +344,55 @@ interface CheckRunOutcome {
   };
 }
 
+interface StoredHttpRunnerAuth {
+  url: string;
+  token: EncryptedSecretEnvelope;
+}
+
+interface HttpPairingRow {
+  [key: string]: SqlStorageValue;
+  id: string;
+  created_at: number;
+  expires_at: number;
+  completed_at: number | null;
+  service_url: string | null;
+  token_enc: string | null;
+  latency_ms: number | null;
+  capacity: number | null;
+  error: string | null;
+}
+
+const HTTP_PAIRING_TTL_MS = 30 * 60_000;
+const HTTP_RUNNER_SECRET_KEY = 'HTTP_RUNNER_TOKEN';
+
+function randomPairingId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return 'p-' + [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function extractHttpProviderUrls(providerJson: string): string[] {
+  let root: unknown;
+  try {
+    root = JSON.parse(providerJson);
+  } catch {
+    return [];
+  }
+  const urls: string[] = [];
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+    const obj = node as Record<string, unknown>;
+    if (obj.type === 'http' && typeof obj.url === 'string') {
+      try { urls.push(validateHttpRunnerUrl(obj.url)); } catch {}
+    }
+    if (Array.isArray(obj.providers)) {
+      for (const child of obj.providers) visit(child);
+    }
+  };
+  visit(root);
+  return urls;
+}
+
 export class Hub extends DurableObject<WorkerEnv> {
   declare env: WorkerEnv;
   sql: SqlStorage;
@@ -344,6 +401,9 @@ export class Hub extends DurableObject<WorkerEnv> {
   aiSecretEnvelopes: EncryptedAiSecretsMap = {};
   aiSecretValues: Partial<Record<AiSecretKey, string>> = {};
   aiSecretUnreadable: AiSecretKey[] = [];
+  httpRunnerAuth: StoredHttpRunnerAuth | null = null;
+  httpRunnerToken: string | null = null;
+  workerOrigin = '';
   checkChains: Map<number, Promise<void>>;
   app: GitHubApp;
   provider: ProviderNode<LoadedTask>;
@@ -372,6 +432,17 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS pool_boots (id TEXT PRIMARY KEY, provider TEXT NOT NULL, started_at INTEGER NOT NULL)');
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS http_pairings (
+      id TEXT PRIMARY KEY,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      completed_at INTEGER,
+      service_url TEXT,
+      token_enc TEXT,
+      latency_ms INTEGER,
+      capacity INTEGER,
+      error TEXT
+    )`);
     initAnalyticsSchema(this.sql);
     this.overrides = this.loadOverrides();
     this.cfg = settings(env, this.overrides);
@@ -384,8 +455,133 @@ export class Hub extends DurableObject<WorkerEnv> {
     });
     this.provider = buildProvider<LoadedTask, FreeRunner>(this.cfg.provider, this);
     ctx.blockConcurrencyWhile(async () => {
-      await this.loadAiSecrets();
+      this.loadWorkerOrigin();
+      await Promise.all([this.loadAiSecrets(), this.loadHttpRunnerAuth()]);
     });
+  }
+
+  loadWorkerOrigin(): void {
+    const raw = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'worker_origin'`).toArray()[0]?.v;
+    if (!raw) {
+      this.workerOrigin = '';
+      return;
+    }
+    try {
+      const parsed = new URL(validateHttpRunnerUrl(raw));
+      this.workerOrigin = parsed.origin;
+    } catch {
+      this.workerOrigin = '';
+    }
+  }
+
+  recordWorkerOrigin(raw: unknown): void {
+    if (typeof raw !== 'string' || !raw.trim()) return;
+    let origin: string;
+    try {
+      const parsed = new URL(validateHttpRunnerUrl(raw.trim()));
+      origin = parsed.origin;
+    } catch {
+      return;
+    }
+    if (origin === this.workerOrigin) return;
+    this.workerOrigin = origin;
+    this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('worker_origin', ?)`, origin);
+  }
+
+  async loadHttpRunnerAuth(): Promise<void> {
+    const raw = this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'admin_http_runner_auth'`).toArray()[0]?.v;
+    if (!raw) {
+      this.httpRunnerAuth = null;
+      this.httpRunnerToken = null;
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const url = validateHttpRunnerUrl(parsed?.url);
+      const token = sanitizeEncryptedSecretEnvelope(parsed?.token);
+      if (!token) {
+        this.httpRunnerAuth = null;
+        this.httpRunnerToken = null;
+        return;
+      }
+      const plain = await decryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, token);
+      this.httpRunnerAuth = { url, token };
+      this.httpRunnerToken = plain && plain.length > 0 ? plain : null;
+    } catch {
+      this.httpRunnerAuth = null;
+      this.httpRunnerToken = null;
+    }
+  }
+
+  async verifyHttpRunnerEndpoint(
+    cleanUrl: string,
+    token: string,
+    opts: { maxAttempts?: number; retryDelayMs?: number } = {},
+  ): Promise<ReturnType<typeof parseHttpRunnerVerifyResponse>> {
+    const maxAttempts = Math.max(1, opts.maxAttempts ?? 1);
+    const retryDelayMs = opts.retryDelayMs ?? 1500;
+    let last: ReturnType<typeof parseHttpRunnerVerifyResponse> = {
+      ok: false,
+      status: 0,
+      latencyMs: 0,
+      error: `Could not reach ${cleanUrl}/verify`,
+    };
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const started = Date.now();
+      try {
+        const res = await fetch(`${cleanUrl}/verify`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: '{}',
+          redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
+        });
+        const latencyMs = Date.now() - started;
+        const text = await res.text();
+        last = parseHttpRunnerVerifyResponse(res.status, res.ok, text, latencyMs);
+        if (last.ok || (res.status !== 502 && res.status !== 503 && res.status !== 504)) {
+          return last;
+        }
+      } catch (err) {
+        const latencyMs = Date.now() - started;
+        last = {
+          ok: false,
+          status: 0,
+          latencyMs,
+          error: `Could not reach ${cleanUrl}/verify: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      if (attempt < maxAttempts) {
+        await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+      }
+    }
+    return last;
+  }
+
+  async resolveHttpRunnerToken(
+    cleanUrl: string,
+    opts: { explicitToken?: string; pairingId?: string } = {},
+  ): Promise<string> {
+    if (opts.explicitToken) return opts.explicitToken;
+    if (opts.pairingId && HTTP_PAIRING_ID_RE.test(opts.pairingId)) {
+      const row = this.sql.exec<HttpPairingRow>(
+        'SELECT * FROM http_pairings WHERE id = ?',
+        opts.pairingId,
+      ).toArray()[0];
+      if (row && row.service_url === cleanUrl && row.token_enc) {
+        try {
+          const env = sanitizeEncryptedSecretEnvelope(JSON.parse(row.token_enc));
+          if (env) {
+            const plain = await decryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, env);
+            if (plain) return plain;
+          }
+        } catch {}
+      }
+    }
+    if (this.httpRunnerAuth && this.httpRunnerAuth.url === cleanUrl && this.httpRunnerToken) {
+      return this.httpRunnerToken;
+    }
+    return String(this.env.RUNNER_TOKEN || '').trim();
   }
 
   async loadAiSecrets(): Promise<void> {
@@ -578,13 +774,20 @@ export class Hub extends DurableObject<WorkerEnv> {
         appOwnerType: ownerInfo?.type || '',
         githubApi: this.cfg.api,
         oauthClientId: (this.env.GITHUB_OAUTH_CLIENT_ID || '').trim(),
+        httpRunnerAuthUrl: this.httpRunnerAuth?.url || '',
+        httpRunnerTokenConfigured: Boolean(this.httpRunnerAuth && this.httpRunnerToken),
       },
     };
   }
 
   async applyOverrides(
     nextOverrides: RuntimeSettingsOverrides,
-    opts: { clearAiSecrets?: boolean } = {},
+    opts: {
+      clearAiSecrets?: boolean;
+      clearHttpRunnerAuth?: boolean;
+      httpRunnerAuth?: { url: string; envelope: EncryptedSecretEnvelope; plain: string };
+      consumePairingId?: string;
+    } = {},
   ): Promise<AdminConfigSnapshot> {
     const prevProvider = this.cfg.provider;
     const nextCfg = settings(this.env, nextOverrides);
@@ -599,6 +802,20 @@ export class Hub extends DurableObject<WorkerEnv> {
       this.aiSecretEnvelopes = {};
       this.aiSecretValues = {};
       this.aiSecretUnreadable = [];
+    }
+    if (opts.clearHttpRunnerAuth) {
+      this.sql.exec(`DELETE FROM kv WHERE k = 'admin_http_runner_auth'`);
+      this.sql.exec(`DELETE FROM http_pairings`);
+      this.httpRunnerAuth = null;
+      this.httpRunnerToken = null;
+    } else if (opts.httpRunnerAuth) {
+      const stored: StoredHttpRunnerAuth = { url: opts.httpRunnerAuth.url, token: opts.httpRunnerAuth.envelope };
+      this.sql.exec(`INSERT OR REPLACE INTO kv (k, v) VALUES ('admin_http_runner_auth', ?)`, JSON.stringify(stored));
+      this.httpRunnerAuth = stored;
+      this.httpRunnerToken = opts.httpRunnerAuth.plain;
+      if (opts.consumePairingId) {
+        this.sql.exec('DELETE FROM http_pairings WHERE id = ?', opts.consumePairingId);
+      }
     }
     if (nextCfg.provider !== prevProvider) {
       this.sql.exec(`UPDATE tasks SET sched = '{}' WHERE state = 'pending'`);
@@ -751,6 +968,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     const p = url.pathname;
     if (p === '/connect') return this.accept();
     if (p === '/event') {
+      this.recordWorkerOrigin(req.headers.get('x-litecr-origin'));
       const ev = await req.json<HubEventPayload>();
       const ownerCheck = await this.checkOwnerAllowed(repoOwner(ev.repo));
       if (ownerCheck === 'error') {
@@ -884,14 +1102,53 @@ export class Hub extends DurableObject<WorkerEnv> {
       });
     }
     if (p === '/admin/settings' && req.method === 'POST') {
-      let body: { reset?: boolean; patch?: Record<string, unknown>; actorLogin?: string | null };
+      let body: {
+        reset?: boolean;
+        patch?: Record<string, unknown>;
+        actorLogin?: string | null;
+        workerOrigin?: string;
+        httpPairingId?: string;
+        httpRunnerToken?: string;
+      };
       try {
-        body = await req.json<{ reset?: boolean; patch?: Record<string, unknown>; actorLogin?: string | null }>();
+        body = await req.json<typeof body>();
       } catch {
         return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
       }
       try {
+        this.recordWorkerOrigin(body.workerOrigin);
         const patch = body.patch || {};
+
+        // Perform async encryption/decryption of any new HTTP runner token before reading mutable overrides.
+        let pendingManualToken: { plain: string; envelope: EncryptedSecretEnvelope } | null = null;
+        let pendingPairing: { id: string; url: string; envelope: EncryptedSecretEnvelope; plain: string } | null = null;
+        if (!body.reset) {
+          const rawPairingId = typeof body.httpPairingId === 'string' ? body.httpPairingId.trim() : '';
+          const rawRunnerToken = typeof body.httpRunnerToken === 'string' ? body.httpRunnerToken.trim() : '';
+          if (rawPairingId) {
+            if (!HTTP_PAIRING_ID_RE.test(rawPairingId)) {
+              throw new Error('Invalid httpPairingId');
+            }
+            const row = this.sql.exec<HttpPairingRow>(
+              'SELECT * FROM http_pairings WHERE id = ?',
+              rawPairingId,
+            ).toArray()[0];
+            if (!row || !row.service_url || !row.token_enc) {
+              throw new Error('Cloud Run pairing is not verified or has already been consumed.');
+            }
+            let envelope: EncryptedSecretEnvelope | null = null;
+            try { envelope = sanitizeEncryptedSecretEnvelope(JSON.parse(row.token_enc)); } catch {}
+            if (!envelope) throw new Error('Stored Cloud Run pairing token is corrupted.');
+            const plain = await decryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, envelope);
+            if (!plain) throw new Error('Stored Cloud Run pairing token could not be decrypted.');
+            pendingPairing = { id: rawPairingId, url: row.service_url, envelope, plain };
+          } else if (rawRunnerToken) {
+            const validToken = validateRunnerTokenValue('httpRunnerToken', rawRunnerToken);
+            const envelope = await encryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, validToken);
+            pendingManualToken = { plain: validToken, envelope };
+          }
+        }
+
         const nextOverrides = body.reset
           ? {}
           : mergeValidatedOverrides(this.overrides, patch, this.env);
@@ -899,6 +1156,26 @@ export class Hub extends DurableObject<WorkerEnv> {
           const touchedBaseUrls = AI_BASE_URL_KEYS.filter(k => Object.prototype.hasOwnProperty.call(patch, k));
           assertBaseUrlOverridesHaveKeys(nextOverrides, this.aiSecretValues, touchedBaseUrls);
         }
+
+        let httpRunnerAuth: { url: string; envelope: EncryptedSecretEnvelope; plain: string } | undefined;
+        let consumePairingId: string | undefined;
+        if (!body.reset && (pendingPairing || pendingManualToken)) {
+          const nextCfgPreview = settings(this.env, nextOverrides);
+          const httpUrls = extractHttpProviderUrls(nextCfgPreview.provider);
+          if (pendingPairing) {
+            if (!httpUrls.includes(pendingPairing.url)) {
+              throw new Error(`HTTP runner URL must match the paired Cloud Run service (${pendingPairing.url}).`);
+            }
+            httpRunnerAuth = { url: pendingPairing.url, envelope: pendingPairing.envelope, plain: pendingPairing.plain };
+            consumePairingId = pendingPairing.id;
+          } else if (pendingManualToken) {
+            if (httpUrls.length === 0) {
+              throw new Error('httpRunnerToken can only be saved when an HTTP runner provider is configured.');
+            }
+            httpRunnerAuth = { url: httpUrls[0]!, envelope: pendingManualToken.envelope, plain: pendingManualToken.plain };
+          }
+        }
+
         const actor = typeof body.actorLogin === 'string' ? body.actorLogin.trim().toLowerCase() : '';
         if (actor) {
           const nextEffective = await this.resolveEffectiveAdminUsers(nextOverrides);
@@ -913,7 +1190,12 @@ export class Hub extends DurableObject<WorkerEnv> {
             return Response.json({ error: errMsg }, { status: 400 });
           }
         }
-        const config = await this.applyOverrides(nextOverrides, { clearAiSecrets: Boolean(body.reset) });
+        const config = await this.applyOverrides(nextOverrides, {
+          clearAiSecrets: Boolean(body.reset),
+          clearHttpRunnerAuth: Boolean(body.reset),
+          httpRunnerAuth,
+          consumePairingId,
+        });
         return Response.json({ ok: true, config, aiSecrets: this.aiSecretsSnapshot() });
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
@@ -933,48 +1215,185 @@ export class Hub extends DurableObject<WorkerEnv> {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
       }
     }
-    if (p === '/admin/verify-http-runner' && req.method === 'POST') {
-      let body: { url?: unknown };
-      try {
-        body = await req.json<{ url?: unknown }>();
-      } catch {
-        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
-      }
-      let cleanUrl: string;
-      try {
-        cleanUrl = validateHttpRunnerUrl(body?.url);
-      } catch (err) {
-        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
-      }
-      const token = String(this.env.RUNNER_TOKEN || '').trim();
-      if (!token) {
+    if (p === '/admin/http-pairing' && req.method === 'POST') {
+      if (!String(this.env.RUNNER_TOKEN || '').trim()) {
         return Response.json({
           ok: false,
           error: 'RUNNER_TOKEN is not configured on this Worker. Set RUNNER_TOKEN via wrangler secret put RUNNER_TOKEN first.',
         }, { status: 400 });
       }
-      const started = Date.now();
-      try {
-        const res = await fetch(`${cleanUrl}/verify`, {
-          method: 'POST',
-          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-          body: '{}',
-          redirect: 'error',
-          signal: AbortSignal.timeout(15_000),
-        });
-        const latencyMs = Date.now() - started;
-        const text = await res.text();
-        return Response.json(parseHttpRunnerVerifyResponse(res.status, res.ok, text, latencyMs));
-      } catch (err) {
-        const latencyMs = Date.now() - started;
+      let body: { workerOrigin?: unknown } = {};
+      try { body = await req.json<{ workerOrigin?: unknown }>(); } catch {}
+      const rawOrigin = typeof body?.workerOrigin === 'string' ? body.workerOrigin.trim() : '';
+      let origin = '';
+      if (rawOrigin) {
+        try {
+          origin = new URL(validateHttpRunnerUrl(rawOrigin)).origin;
+          this.recordWorkerOrigin(origin);
+        } catch {}
+      }
+      if (!origin) origin = (this.env.WORKER_URL || '').trim().replace(/\/+$/, '') || this.workerOrigin;
+      if (!origin) {
         return Response.json({
           ok: false,
-          latencyMs,
-          error: `Could not reach ${cleanUrl}/verify: ${err instanceof Error ? err.message : String(err)}`,
+          error: 'An HTTPS Worker URL is required for one-click Cloud Run pairing.',
+        }, { status: 400 });
+      }
+      const now = Date.now();
+      this.sql.exec('DELETE FROM http_pairings WHERE created_at < ?', now - 24 * 3600_000);
+      const id = randomPairingId();
+      const expiresAt = now + HTTP_PAIRING_TTL_MS;
+      this.sql.exec(
+        'INSERT INTO http_pairings (id, created_at, expires_at) VALUES (?, ?, ?)',
+        id,
+        now,
+        expiresAt,
+      );
+      const gitRepoUrl = `${origin}/deploy/cloudrun/${id}.git`;
+      const deployUrl = `https://deploy.cloud.run/?git_repo=${encodeURIComponent(gitRepoUrl)}`;
+      return Response.json({ ok: true, id, gitRepoUrl, deployUrl, expiresAt });
+    }
+    if (p === '/admin/http-pairing/status' && req.method === 'GET') {
+      const id = (url.searchParams.get('id') || '').trim();
+      if (!HTTP_PAIRING_ID_RE.test(id)) {
+        return Response.json({ error: 'Invalid pairing id' }, { status: 400 });
+      }
+      const row = this.sql.exec<HttpPairingRow>('SELECT * FROM http_pairings WHERE id = ?', id).toArray()[0];
+      if (!row) return Response.json({ status: 'expired' });
+      if (row.token_enc && row.service_url) {
+        return Response.json({
+          status: 'verified',
+          serviceUrl: row.service_url,
+          latencyMs: row.latency_ms ?? undefined,
+          capacity: row.capacity ?? undefined,
         });
       }
+      if (row.error) {
+        return Response.json({
+          status: 'failed',
+          serviceUrl: row.service_url ?? undefined,
+          error: row.error,
+        });
+      }
+      if (row.expires_at < Date.now()) {
+        return Response.json({ status: 'expired' });
+      }
+      return Response.json({
+        status: row.completed_at ? 'verifying' : 'pending',
+        expiresAt: row.expires_at,
+      });
+    }
+    if (p === '/admin/verify-http-runner' && req.method === 'POST') {
+      let body: { url?: unknown; token?: unknown; pairingId?: unknown; workerOrigin?: unknown };
+      try {
+        body = await req.json<typeof body>();
+      } catch {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      this.recordWorkerOrigin(body?.workerOrigin);
+      let cleanUrl: string;
+      let parsedToken: string | undefined;
+      try {
+        const parsed = parseHttpRunnerEndpointInput(body?.url);
+        cleanUrl = parsed.url;
+        parsedToken = parsed.token;
+        if (!parsedToken && typeof body?.token === 'string' && body.token.trim()) {
+          parsedToken = validateRunnerTokenValue('httpRunnerToken', body.token);
+        }
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+      const pairingId = typeof body?.pairingId === 'string' ? body.pairingId.trim() : '';
+      const token = await this.resolveHttpRunnerToken(cleanUrl, {
+        explicitToken: parsedToken,
+        pairingId: pairingId || undefined,
+      });
+      if (!token) {
+        return Response.json({
+          ok: false,
+          error: 'No runner token is available. Deploy via the Cloud Run button, paste https://<url>#<token>, or set RUNNER_TOKEN on this Worker.',
+        }, { status: 400 });
+      }
+      const result = await this.verifyHttpRunnerEndpoint(cleanUrl, token);
+      return Response.json({ ...result, url: cleanUrl });
     }
     let m: RegExpMatchArray | null;
+    if ((m = p.match(/^\/deploy\/cloudrun\/(p-[0-9a-f]{32})\.git(\/.*)$/)) && req.method === 'GET') {
+      const id = m[1]!;
+      const subpath = m[2]!;
+      const row = this.sql.exec<HttpPairingRow>('SELECT expires_at, completed_at FROM http_pairings WHERE id = ?', id).toArray()[0];
+      if (!row || row.expires_at < Date.now() || row.completed_at != null) {
+        return new Response('not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+      }
+      return serveCloudRunGitRepo(subpath);
+    }
+    if ((m = p.match(/^\/deploy\/cloudrun\/(p-[0-9a-f]{32})\/complete$/)) && req.method === 'POST') {
+      const id = m[1]!;
+      const raw = await req.text();
+      if (raw.length > 4096) {
+        return Response.json({ ok: false, error: 'Request body too large' }, { status: 413 });
+      }
+      let body: { serviceUrl?: unknown; runnerToken?: unknown };
+      try {
+        body = JSON.parse(raw) as typeof body;
+      } catch {
+        return Response.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+      }
+      let cleanUrl: string;
+      let cleanToken: string;
+      try {
+        cleanUrl = validateHttpRunnerUrl(body?.serviceUrl);
+        cleanToken = validateRunnerTokenValue('runnerToken', body?.runnerToken);
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+      const now = Date.now();
+      const row = this.sql.exec<HttpPairingRow>('SELECT expires_at, completed_at FROM http_pairings WHERE id = ?', id).toArray()[0];
+      if (!row || row.expires_at < now) {
+        return Response.json({ ok: false, error: 'Pairing link not found or expired' }, { status: 404 });
+      }
+      if (row.completed_at != null) {
+        return Response.json({ ok: false, error: 'Pairing link already used' }, { status: 409 });
+      }
+      // Atomically claim the single-use pairing before any async network call.
+      const claimed = this.sql.exec(
+        'UPDATE http_pairings SET completed_at = ?, service_url = ?, error = NULL WHERE id = ? AND completed_at IS NULL RETURNING id',
+        now,
+        cleanUrl,
+        id,
+      ).toArray();
+      if (!claimed.length) {
+        return Response.json({ ok: false, error: 'Pairing link already used' }, { status: 409 });
+      }
+      const check = await this.verifyHttpRunnerEndpoint(cleanUrl, cleanToken, { maxAttempts: 3, retryDelayMs: 1500 });
+      if (!check.ok) {
+        this.sql.exec('UPDATE http_pairings SET error = ? WHERE id = ?', check.error || 'Runner verification failed', id);
+        return Response.json({ ok: false, error: check.error || 'Runner verification failed' }, { status: 502 });
+      }
+      let envelope: EncryptedSecretEnvelope;
+      try {
+        envelope = await encryptSecret(this.env, HTTP_RUNNER_SECRET_KEY, cleanToken);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.sql.exec('UPDATE http_pairings SET error = ? WHERE id = ?', msg, id);
+        return Response.json({ ok: false, error: msg }, { status: 500 });
+      }
+      this.sql.exec(
+        'UPDATE http_pairings SET service_url = ?, token_enc = ?, latency_ms = ?, capacity = ?, error = NULL WHERE id = ?',
+        cleanUrl,
+        JSON.stringify(envelope),
+        check.latencyMs,
+        check.runner.capacity ?? null,
+        id,
+      );
+      return Response.json({
+        ok: true,
+        verified: true,
+        serviceUrl: cleanUrl,
+        latencyMs: check.latencyMs,
+        capacity: check.runner.capacity,
+      });
+    }
     if ((m = p.match(/^\/tasks\/(\d+)\/claim$/))) return this.claim(Number(m[1]));
     if ((m = p.match(/^\/tasks\/(\d+)\/result$/))) {
       const body = await req.json<ResultPayload>();
@@ -1295,9 +1714,12 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   // ---------- HTTP Serverless Runner (Cloud Run, Fly.io, Render, …) ----------
   async dispatchHttp(t: LoadedTask, path: string, p: HttpRunner): Promise<'assigned' | 'wait'> {
-    const runnerToken = String(this.env.RUNNER_TOKEN || '').trim();
-    if (!runnerToken) throw new Error('RUNNER_TOKEN is required for http provider');
+    const masterRunnerToken = String(this.env.RUNNER_TOKEN || '').trim();
+    if (!masterRunnerToken) throw new Error('RUNNER_TOKEN is required for http provider');
     const cleanUrl = validateHttpRunnerUrl(p.url);
+    const dispatchToken = await this.resolveHttpRunnerToken(cleanUrl);
+    const workerUrl = (this.env.WORKER_URL || '').trim().replace(/\/+$/, '') || this.workerOrigin;
+    const callbackToken = await createTaskCallbackToken(masterRunnerToken, t.id, Math.max(p.timeoutSec + 600, 3600));
     const assignedAt = Date.now();
     this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: assignedAt, claimed_at: null, orphan_at: null });
 
@@ -1310,12 +1732,15 @@ export class Hub extends DurableObject<WorkerEnv> {
 
     const ac = new AbortController();
     const connectTimer = setTimeout(() => ac.abort(), 30_000);
+    const runPayload: Record<string, unknown> = { taskId: t.id };
+    if (workerUrl) runPayload.workerUrl = workerUrl;
+    if (callbackToken) runPayload.callbackToken = callbackToken;
     let res: Response;
     try {
       res = await fetch(`${cleanUrl}/run`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${runnerToken}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ taskId: t.id }),
+        headers: { authorization: `Bearer ${dispatchToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify(runPayload),
         redirect: 'error',
         signal: ac.signal,
       });

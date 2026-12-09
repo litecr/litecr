@@ -272,20 +272,26 @@ All checkout runners (`http`, `self-hosted`, and `github-actions`) only require 
 
 Run a scale-to-zero checkout container on **Google Cloud Run** (Free Tier: 180,000 vCPU-s & 360,000 GiB-s / month, zero private-repo Actions minute limits) or any HTTPS container host (Fly.io, Render, Railway):
 
+1. **Zero-input auto-pairing from `/admin` (recommended)**: open `/admin` → **Execution & AI Model** → **Cloud Run / HTTP** and click **Deploy to Google Cloud Run**. The Worker serves a short-lived one-click Cloud Run bundle with zero environment variable prompts (`RUNNER_TOKEN` is generated automatically by Cloud Run). Pick your GCP project & region — once Cloud Shell finishes, the runner sets `--timeout=3600`, pairs back over HTTPS, and `/admin` verifies and fills your endpoint automatically (just click **Save changes**).
+2. **Or deploy directly from this README** (zero prompts; prints a single `https://<service-url>#<token>` line to paste into `/admin`):
+
 [![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr)
 
-Or deploy the prebuilt multi-arch image directly from Cloud Shell (~15 seconds, zero build cost):
+<details>
+<summary>Manual <code>gcloud</code> deploy (pre-built multi-arch image, ~15s)</summary>
 
 ```sh
 gcloud run deploy litecr-runner \
   --image ghcr.io/litecr/litecr:latest \
   --region us-central1 --allow-unauthenticated \
-  --cpu 1 --memory 1Gi --timeout 900 \
-  --concurrency 1 --min-instances 0 --max-instances 3 \
+  --cpu 1 --memory 1Gi --timeout 3600 \
+  --concurrency 2 --min-instances 0 --max-instances 3 \
   --set-env-vars "WORKER_URL=https://<your-worker-url>,RUNNER_TOKEN=<your-runner-token>"
 ```
 
-Paste the resulting `https://...run.app` URL into `/admin` → **Execution & AI Model** → **Cloud Run / HTTP** and click **Verify Endpoint** (checks `POST /verify` with `Authorization: Bearer <RUNNER_TOKEN>`). When `PORT` is set (as on Cloud Run), the container (`node cli.ts auto`) automatically starts the HTTP runner server (`node cli.ts serve`), streams NDJSON heartbeats on `POST /run` to keep the instance CPU allocated for the full review, and claims both the short-lived GitHub token and `/admin` runtime config from the Worker over HTTPS.
+</details>
+
+When `PORT` is set (as on Cloud Run), the container (`node cli.ts auto`) automatically starts the HTTP runner server (`node cli.ts serve`), streams NDJSON heartbeats on `POST /run` to keep the instance CPU allocated for the full review, and claims both the short-lived GitHub token and `/admin` runtime config from the Worker over HTTPS using a per-task HMAC callback token.
 
 #### Option B: Self-hosted runner
 
