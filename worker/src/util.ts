@@ -1,4 +1,6 @@
 import { parseDiagramFlag, validateDiagramBranch, DEFAULT_DIAGRAM_BRANCH } from '../../core/diagram-shared.ts';
+import { validateModelSpec } from '../../core/llm.ts';
+import type { DiagramMode, VerifyMode } from '../../core/types.ts';
 
 export interface WorkerEnvVars {
   BOT_SLUG?: string;
@@ -8,6 +10,12 @@ export interface WorkerEnvVars {
   DIAGRAMS?: string;
   DIAGRAM_BRANCH?: string;
   REVIEW_AUTHORS?: string;
+  REVIEW_MODEL?: string;
+  REVIEW_VERIFY?: string;
+  REVIEW_VERIFY_MODEL?: string;
+  REVIEW_DIAGRAM?: string;
+  REVIEW_DIAGRAM_MODEL?: string;
+  REVIEW_MAX_STEPS?: string;
   ALLOWED_OWNERS?: string;
   GITHUB_API?: string;
   PROVIDER?: string;
@@ -116,11 +124,23 @@ export interface WorkerSettings {
   diagramBranch: string;
   notifyWebhook: string;
   weeklyDigest: string;
+  reviewModel: string;
+  reviewVerify: VerifyMode;
+  reviewVerifyModel: string;
+  reviewDiagram: DiagramMode;
+  reviewDiagramModel: string;
+  reviewMaxSteps: number;
 }
 
 export interface RuntimeSettingsOverrides {
   CHECK?: CheckLevel;
   REVIEW_AUTHORS?: string;
+  REVIEW_MODEL?: string;
+  REVIEW_VERIFY?: VerifyMode;
+  REVIEW_VERIFY_MODEL?: string;
+  REVIEW_DIAGRAM?: DiagramMode;
+  REVIEW_DIAGRAM_MODEL?: string;
+  REVIEW_MAX_STEPS?: string;
   ALLOWED_OWNERS?: string;
   ADMIN_USERS?: string;
   DIAGRAMS?: 'on' | 'off';
@@ -137,6 +157,12 @@ export interface RuntimeSettingsOverrides {
 export interface EffectiveAdminSettings {
   CHECK: CheckLevel;
   REVIEW_AUTHORS: string;
+  REVIEW_MODEL: string;
+  REVIEW_VERIFY: VerifyMode;
+  REVIEW_VERIFY_MODEL: string;
+  REVIEW_DIAGRAM: DiagramMode;
+  REVIEW_DIAGRAM_MODEL: string;
+  REVIEW_MAX_STEPS: string;
   ALLOWED_OWNERS: string;
   ADMIN_USERS: string;
   DIAGRAMS: 'on' | 'off';
@@ -153,6 +179,12 @@ export interface EffectiveAdminSettings {
 export const OVERRIDE_KEYS = [
   'CHECK',
   'REVIEW_AUTHORS',
+  'REVIEW_MODEL',
+  'REVIEW_VERIFY',
+  'REVIEW_VERIFY_MODEL',
+  'REVIEW_DIAGRAM',
+  'REVIEW_DIAGRAM_MODEL',
+  'REVIEW_MAX_STEPS',
   'ALLOWED_OWNERS',
   'ADMIN_USERS',
   'DIAGRAMS',
@@ -445,6 +477,52 @@ export function validateAiBaseUrl(field: AiBaseUrlKey, raw: unknown): string {
   return validateHttpsEndpoint(field, raw);
 }
 
+export function validateHttpRunnerUrl(raw: unknown): string {
+  const checked = validateHttpsEndpoint('http.url', raw);
+  if (!checked) throw new Error('http provider requires a non-empty HTTPS "url"');
+  const parsed = new URL(checked);
+  if (parsed.search || parsed.hash) {
+    throw new Error('http.url must not contain query parameters or fragments');
+  }
+  return checked.replace(/\/+$/, '');
+}
+
+const VERIFY_MODES = ['off', 'blocking', 'all'] as const;
+const DIAGRAM_MODES = ['off', 'auto', 'always'] as const;
+
+export function validateReviewModel(field: string, raw: unknown): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  const err = validateModelSpec(trimmed);
+  if (err) throw new Error(`${field}: ${err}`);
+  return trimmed;
+}
+
+export function validateReviewVerify(raw: unknown): VerifyMode {
+  const trimmed = String(raw ?? '').trim().toLowerCase();
+  if (!trimmed) return 'off';
+  if ((VERIFY_MODES as readonly string[]).includes(trimmed)) return trimmed as VerifyMode;
+  throw new Error(`REVIEW_VERIFY must be one of ${VERIFY_MODES.join(', ')}`);
+}
+
+export function validateReviewDiagram(raw: unknown): DiagramMode {
+  const trimmed = String(raw ?? '').trim().toLowerCase();
+  if (!trimmed) return 'off';
+  if ((DIAGRAM_MODES as readonly string[]).includes(trimmed)) return trimmed as DiagramMode;
+  throw new Error(`REVIEW_DIAGRAM must be one of ${DIAGRAM_MODES.join(', ')}`);
+}
+
+export function validateReviewMaxSteps(raw: unknown): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  if (!/^\d+$/.test(trimmed)) throw new Error('REVIEW_MAX_STEPS must be an integer between 1 and 100');
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > 100) {
+    throw new Error('REVIEW_MAX_STEPS must be an integer between 1 and 100');
+  }
+  return String(n);
+}
+
 export function validateAiSecretValue(field: AiSecretKey, raw: unknown): string {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) throw new Error(`${field} cannot be empty`);
@@ -489,6 +567,14 @@ function validateProviderNode(node: unknown, depth: number): void {
       break;
     case 'self-hosted':
       assertFiniteRange(spec.offlineAfter, 'self-hosted.offlineAfter', 0, 86400);
+      break;
+    case 'http':
+      if (typeof spec.url !== 'string') {
+        throw new Error('http provider requires string "url"');
+      }
+      validateHttpRunnerUrl(spec.url);
+      assertFiniteRange(spec.maxConcurrency, 'http.maxConcurrency', 1, 32);
+      assertFiniteRange(spec.timeoutSec, 'http.timeoutSec', 30, 3600);
       break;
     case 'github-actions':
       if (typeof spec.repo !== 'string' || !REPO_RE.test(spec.repo) || spec.repo.includes('..')) {
@@ -562,9 +648,27 @@ export function envDefaultsSnapshot(env: WorkerEnvVars): EffectiveAdminSettings 
   catch { allowedOwners = String(env.ALLOWED_OWNERS || '').trim(); }
   let weeklyDigest = 'off';
   try { weeklyDigest = validateWeeklyDigest(env.WEEKLY_DIGEST); } catch {}
+  let reviewModel = '';
+  try { reviewModel = validateReviewModel('REVIEW_MODEL', env.REVIEW_MODEL); } catch {}
+  let reviewVerify: VerifyMode = 'off';
+  try { reviewVerify = validateReviewVerify(env.REVIEW_VERIFY); } catch {}
+  let reviewVerifyModel = '';
+  try { reviewVerifyModel = validateReviewModel('REVIEW_VERIFY_MODEL', env.REVIEW_VERIFY_MODEL); } catch {}
+  let reviewDiagram: DiagramMode = 'off';
+  try { reviewDiagram = validateReviewDiagram(env.REVIEW_DIAGRAM); } catch {}
+  let reviewDiagramModel = '';
+  try { reviewDiagramModel = validateReviewModel('REVIEW_DIAGRAM_MODEL', env.REVIEW_DIAGRAM_MODEL); } catch {}
+  let reviewMaxSteps = '';
+  try { reviewMaxSteps = validateReviewMaxSteps(env.REVIEW_MAX_STEPS); } catch {}
   return {
     CHECK: check,
     REVIEW_AUTHORS: logins(env.REVIEW_AUTHORS).join(', '),
+    REVIEW_MODEL: reviewModel,
+    REVIEW_VERIFY: reviewVerify,
+    REVIEW_VERIFY_MODEL: reviewVerifyModel,
+    REVIEW_DIAGRAM: reviewDiagram,
+    REVIEW_DIAGRAM_MODEL: reviewDiagramModel,
+    REVIEW_MAX_STEPS: reviewMaxSteps,
     ALLOWED_OWNERS: allowedOwners,
     ADMIN_USERS: parseAdminUserLogins(env.ADMIN_USERS).join(', '),
     DIAGRAMS: diagrams ? 'on' : 'off',
@@ -589,6 +693,24 @@ export function sanitizeStoredOverrides(raw: unknown): RuntimeSettingsOverrides 
   }
   if (typeof obj.REVIEW_AUTHORS === 'string') {
     try { out.REVIEW_AUTHORS = validateReviewAuthors(obj.REVIEW_AUTHORS); } catch {}
+  }
+  if (typeof obj.REVIEW_MODEL === 'string') {
+    try { out.REVIEW_MODEL = validateReviewModel('REVIEW_MODEL', obj.REVIEW_MODEL); } catch {}
+  }
+  if (typeof obj.REVIEW_VERIFY === 'string') {
+    try { out.REVIEW_VERIFY = validateReviewVerify(obj.REVIEW_VERIFY); } catch {}
+  }
+  if (typeof obj.REVIEW_VERIFY_MODEL === 'string') {
+    try { out.REVIEW_VERIFY_MODEL = validateReviewModel('REVIEW_VERIFY_MODEL', obj.REVIEW_VERIFY_MODEL); } catch {}
+  }
+  if (typeof obj.REVIEW_DIAGRAM === 'string') {
+    try { out.REVIEW_DIAGRAM = validateReviewDiagram(obj.REVIEW_DIAGRAM); } catch {}
+  }
+  if (typeof obj.REVIEW_DIAGRAM_MODEL === 'string') {
+    try { out.REVIEW_DIAGRAM_MODEL = validateReviewModel('REVIEW_DIAGRAM_MODEL', obj.REVIEW_DIAGRAM_MODEL); } catch {}
+  }
+  if (typeof obj.REVIEW_MAX_STEPS === 'string' || typeof obj.REVIEW_MAX_STEPS === 'number') {
+    try { out.REVIEW_MAX_STEPS = validateReviewMaxSteps(obj.REVIEW_MAX_STEPS); } catch {}
   }
   if (typeof obj.ALLOWED_OWNERS === 'string') {
     try { out.ALLOWED_OWNERS = validateAllowedOwners(obj.ALLOWED_OWNERS); } catch {}
@@ -654,6 +776,60 @@ export function mergeValidatedOverrides(
         if (v === defaults.REVIEW_AUTHORS) delete next.REVIEW_AUTHORS;
         else next.REVIEW_AUTHORS = v;
       }
+    }
+  }
+
+  if ('REVIEW_MODEL' in patch) {
+    if (patch.REVIEW_MODEL === null) delete next.REVIEW_MODEL;
+    else {
+      const v = validateReviewModel('REVIEW_MODEL', patch.REVIEW_MODEL);
+      if (v === defaults.REVIEW_MODEL) delete next.REVIEW_MODEL;
+      else next.REVIEW_MODEL = v;
+    }
+  }
+
+  if ('REVIEW_VERIFY' in patch) {
+    if (patch.REVIEW_VERIFY === null) delete next.REVIEW_VERIFY;
+    else {
+      const v = validateReviewVerify(patch.REVIEW_VERIFY);
+      if (v === defaults.REVIEW_VERIFY) delete next.REVIEW_VERIFY;
+      else next.REVIEW_VERIFY = v;
+    }
+  }
+
+  if ('REVIEW_VERIFY_MODEL' in patch) {
+    if (patch.REVIEW_VERIFY_MODEL === null) delete next.REVIEW_VERIFY_MODEL;
+    else {
+      const v = validateReviewModel('REVIEW_VERIFY_MODEL', patch.REVIEW_VERIFY_MODEL);
+      if (v === defaults.REVIEW_VERIFY_MODEL) delete next.REVIEW_VERIFY_MODEL;
+      else next.REVIEW_VERIFY_MODEL = v;
+    }
+  }
+
+  if ('REVIEW_DIAGRAM' in patch) {
+    if (patch.REVIEW_DIAGRAM === null) delete next.REVIEW_DIAGRAM;
+    else {
+      const v = validateReviewDiagram(patch.REVIEW_DIAGRAM);
+      if (v === defaults.REVIEW_DIAGRAM) delete next.REVIEW_DIAGRAM;
+      else next.REVIEW_DIAGRAM = v;
+    }
+  }
+
+  if ('REVIEW_DIAGRAM_MODEL' in patch) {
+    if (patch.REVIEW_DIAGRAM_MODEL === null) delete next.REVIEW_DIAGRAM_MODEL;
+    else {
+      const v = validateReviewModel('REVIEW_DIAGRAM_MODEL', patch.REVIEW_DIAGRAM_MODEL);
+      if (v === defaults.REVIEW_DIAGRAM_MODEL) delete next.REVIEW_DIAGRAM_MODEL;
+      else next.REVIEW_DIAGRAM_MODEL = v;
+    }
+  }
+
+  if ('REVIEW_MAX_STEPS' in patch) {
+    if (patch.REVIEW_MAX_STEPS === null) delete next.REVIEW_MAX_STEPS;
+    else {
+      const v = validateReviewMaxSteps(patch.REVIEW_MAX_STEPS);
+      if (v === defaults.REVIEW_MAX_STEPS) delete next.REVIEW_MAX_STEPS;
+      else next.REVIEW_MAX_STEPS = v;
     }
   }
 
@@ -765,6 +941,21 @@ export function settings(env: WorkerEnvVars, overrides?: RuntimeSettingsOverride
   const diagramBranch = validateDiagramBranch(eff.DIAGRAM_BRANCH || DEFAULT_DIAGRAM_BRANCH);
   let weeklyDigest = 'off';
   try { weeklyDigest = validateWeeklyDigest(eff.WEEKLY_DIGEST); } catch {}
+  let reviewModel = '';
+  try { reviewModel = validateReviewModel('REVIEW_MODEL', eff.REVIEW_MODEL); } catch {}
+  let reviewVerify: VerifyMode = 'off';
+  try { reviewVerify = validateReviewVerify(eff.REVIEW_VERIFY); } catch {}
+  let reviewVerifyModel = '';
+  try { reviewVerifyModel = validateReviewModel('REVIEW_VERIFY_MODEL', eff.REVIEW_VERIFY_MODEL); } catch {}
+  let reviewDiagram: DiagramMode = 'off';
+  try { reviewDiagram = validateReviewDiagram(eff.REVIEW_DIAGRAM); } catch {}
+  let reviewDiagramModel = '';
+  try { reviewDiagramModel = validateReviewModel('REVIEW_DIAGRAM_MODEL', eff.REVIEW_DIAGRAM_MODEL); } catch {}
+  let reviewMaxSteps = 0;
+  try {
+    const parsedSteps = validateReviewMaxSteps(eff.REVIEW_MAX_STEPS);
+    if (parsedSteps) reviewMaxSteps = Number(parsedSteps);
+  } catch {}
   return {
     bot: eff.BOT_SLUG,
     command: `@${eff.BOT_SLUG} review`,
@@ -779,6 +970,12 @@ export function settings(env: WorkerEnvVars, overrides?: RuntimeSettingsOverride
     diagramBranch,
     notifyWebhook: String(eff.NOTIFY_WEBHOOK || '').trim(),
     weeklyDigest,
+    reviewModel,
+    reviewVerify,
+    reviewVerifyModel,
+    reviewDiagram,
+    reviewDiagramModel,
+    reviewMaxSteps,
   };
 }
 
@@ -794,4 +991,70 @@ const FAILED_REOPEN_S = [30 * 60, 6 * 3600, 24 * 3600] as const;
 export function reopenWaitMs(state: string, reopens = 0): number {
   if (state !== 'failed') return 6 * 3600 * 1000;
   return FAILED_REOPEN_S[Math.min(Math.max(0, reopens | 0), FAILED_REOPEN_S.length - 1)]! * 1000;
+}
+
+export type HttpRunnerVerifyResult =
+  | {
+    ok: true;
+    status: number;
+    latencyMs: number;
+    runner: {
+      mode: string;
+      busy: number;
+      capacity: number;
+      workerUrlConfigured: boolean;
+    };
+  }
+  | {
+    ok: false;
+    status: number;
+    latencyMs: number;
+    error: string;
+  };
+
+/**
+ * Parses an HTTP runner's POST /verify response.
+ * Requires an explicit JSON object with `ok: true` so generic HTTP 200 pages (HTML / SPA fallbacks)
+ * are never misreported as a connected LiteCR HTTP runner.
+ */
+export function parseHttpRunnerVerifyResponse(
+  status: number,
+  ok: boolean,
+  text: string,
+  latencyMs: number,
+): HttpRunnerVerifyResult {
+  let data: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = text ? JSON.parse(text) : null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      data = parsed as Record<string, unknown>;
+    }
+  } catch {}
+  if (!ok) {
+    const hint = status === 401 || status === 403
+      ? 'RUNNER_TOKEN mismatch: the runner rejected this Worker\'s RUNNER_TOKEN.'
+      : status === 404
+        ? 'Endpoint returned 404 on POST /verify. Make sure the service is running LiteCR HTTP runner (`serve`).'
+        : `Runner returned HTTP ${status}${data?.error ? `: ${String(data.error)}` : ''}`;
+    return { ok: false, status, latencyMs, error: hint };
+  }
+  if (!data || data.ok !== true) {
+    return {
+      ok: false,
+      status,
+      latencyMs,
+      error: 'Endpoint did not return a valid LiteCR HTTP runner verification response (expected JSON { ok: true }).',
+    };
+  }
+  return {
+    ok: true,
+    status,
+    latencyMs,
+    runner: {
+      mode: typeof data.mode === 'string' ? data.mode : 'http',
+      busy: typeof data.busy === 'number' ? data.busy : 0,
+      capacity: typeof data.capacity === 'number' ? data.capacity : 1,
+      workerUrlConfigured: Boolean(data.workerUrlConfigured),
+    },
+  };
 }

@@ -47,6 +47,7 @@ export interface ProviderHub<TTask extends SchedulableTask = SchedulableTask, TR
   assignToRunner(task: TTask, path: string, runner: TRunner): Promise<void>;
   inflight(path: string): number;
   dispatchWorkflow(task: TTask, path: string, provider: GitHubActions): Promise<void>;
+  dispatchHttp?(task: TTask, path: string, provider: HttpRunner): Promise<'assigned' | 'wait'>;
   bootingWorkers?(path: string): number;
   notePoolDemand?(path: string): number;
   isPoolBootBackedOff?(path: string): boolean;
@@ -59,6 +60,8 @@ export interface ProviderSpec {
   type: string;
   visibility?: RepoVisibility;
   offlineAfter?: number;
+  url?: string;
+  timeoutSec?: number;
   repo?: string;
   workflow?: string;
   ref?: string;
@@ -72,7 +75,7 @@ export interface ProviderSpec {
 
 export interface ProviderNode<TTask extends SchedulableTask = SchedulableTask> {
   readonly path: string;
-  readonly kind: 'self-hosted' | 'github-actions' | 'worker' | 'cascade';
+  readonly kind: 'self-hosted' | 'http' | 'github-actions' | 'worker' | 'cascade';
   readonly leaseMs?: number;
   readonly children?: ProviderNode<TTask>[];
   accepts?(task: TTask): boolean;
@@ -119,6 +122,7 @@ export function buildProvider<TTask extends SchedulableTask = SchedulableTask, T
   const parsed: ProviderSpec = typeof spec === 'string' ? JSON.parse(spec) as ProviderSpec : spec;
   switch (parsed.type) {
     case 'self-hosted': return new SelfHosted(parsed, hub, path);
+    case 'http': return new HttpRunner(parsed, hub, path);
     case 'github-actions': return new GitHubActions(parsed, hub, path);
     case 'cascade': return new Cascade(parsed, hub, path);
     case 'worker': return new InWorker(parsed, hub, path);
@@ -156,6 +160,51 @@ export class SelfHosted<TTask extends SchedulableTask = SchedulableTask, TRunner
     }
     if (this.hub.runnerCount('') > 0) return 'wait'; // connected but busy
     return Date.now() - this.hub.lastRunnerSeen() > this.offlineAfter ? 'unavailable' : 'wait';
+  }
+
+  fail(): boolean { return false; }
+}
+
+// Generic HTTP serverless runner (GCP Cloud Run, Fly.io, Render, self-hosted container, …).
+// The Worker POSTs { taskId } to `<url>/run` with `Authorization: Bearer <RUNNER_TOKEN>` and holds
+// the streaming NDJSON heartbeat response open while the runner claims and executes the task.
+export class HttpRunner<TTask extends SchedulableTask = SchedulableTask, TRunner = unknown> implements ProviderNode<TTask> {
+  hub: ProviderHub<TTask, TRunner>;
+  path: string;
+  kind: 'http' = 'http';
+  url: string;
+  max: number;
+  timeoutSec: number;
+  leaseMs: number;
+  visibility: RepoVisibility | null;
+
+  constructor(spec: ProviderSpec, hub: ProviderHub<TTask, TRunner>, path: string) {
+    const url = String(spec.url || '').trim().replace(/\/+$/, '');
+    if (!url) throw new Error('http provider needs "url" (HTTPS endpoint of the runner service)');
+    this.hub = hub;
+    this.path = path;
+    this.url = url;
+    this.max = Math.max(1, Number(spec.maxConcurrency ?? 2));
+    const rawTimeout = Number(spec.timeoutSec ?? 2700);
+    this.timeoutSec = Math.max(30, Math.min(3600, Number.isFinite(rawTimeout) ? Math.floor(rawTimeout) : 2700));
+    this.leaseMs = (this.timeoutSec + 300) * 1000;
+    this.visibility = parseVisibility(spec.visibility);
+  }
+
+  accepts(task: TTask): boolean {
+    return matchesVisibility(this.visibility, task.repo_private);
+  }
+
+  async offer(task: TTask): Promise<OfferOutcome> {
+    if (!this.accepts(task)) return 'unavailable';
+    if (this.hub.inflight(this.path) >= this.max) return 'wait';
+    if (!this.hub.dispatchHttp) return 'unavailable';
+    try {
+      return await this.hub.dispatchHttp(task, this.path, this as unknown as HttpRunner);
+    } catch (e) {
+      this.hub.notify(`could not reach HTTP runner ${this.url}: ${e instanceof Error ? e.message : String(e)}`, `dispatch:${this.path}`);
+      return 'unavailable';
+    }
   }
 
   fail(): boolean { return false; }

@@ -395,6 +395,19 @@ export interface RunnerConfig extends TaskConfig {
   maxDiffBytes: number;
 }
 
+export interface RunnerRuntimeConfig {
+  bot?: string;
+  authors?: string[];
+  api?: string;
+  model?: string;
+  verify?: VerifyMode;
+  verifyModel?: string;
+  diagram?: DiagramMode;
+  diagramModel?: string;
+  maxSteps?: number;
+  modelEnv?: RunnerConfig['modelEnv'];
+}
+
 export interface TaskExecutionResult {
   status: 'done' | 'skipped' | 'failed';
   reason?: string;

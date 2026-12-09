@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildProvider, GitHubActions, type CascadeStage, type ProviderHub, type SchedulableTask } from '../worker/src/providers.ts';
+import { buildProvider, GitHubActions, HttpRunner, type CascadeStage, type ProviderHub, type SchedulableTask } from '../worker/src/providers.ts';
 import { graphqlAuthorAllowed, reopenWaitMs } from '../worker/src/util.ts';
 import { computeAdmissionDeadlineMs, startSelfHosted } from '../runner/self-hosted.ts';
 import { loadConfig } from '../core/config.ts';
@@ -383,3 +383,57 @@ test('draining runner with an in-flight task reconnects after socket drop with d
     fs.rmSync(git.root, { recursive: true, force: true });
   }
 });
+
+test('HttpRunner dispatches via dispatchHttp, respects maxConcurrency/503 wait, backs off on error, and cascades cleanly', async () => {
+  const dispatched: Array<{ id: number; where: string; url: string }> = [];
+  let inflightCount = 0;
+  let httpMode: 'ok' | 'wait' | 'fail' = 'ok';
+  const hub: FakeHub = {
+    ...fakeHub({ apiKey: 'k' }),
+    inflight: () => inflightCount,
+    async dispatchHttp(t, path, cfg) {
+      if (httpMode === 'wait') return 'wait';
+      if (httpMode === 'fail') throw new Error('HTTP 500');
+      dispatched.push({ id: t.id, where: path, url: cfg.url });
+      hub.save(t, path);
+      return 'assigned';
+    },
+  };
+
+  const p = buildProvider({ type: 'http', url: 'https://runner.example.run.app/', maxConcurrency: 1, timeoutSec: 600 }, hub);
+  assert.ok(p instanceof HttpRunner);
+  assert.equal(p.url, 'https://runner.example.run.app');
+  assert.equal(p.timeoutSec, 600);
+
+  // Normal dispatch
+  assert.equal(await p.offer(makeTask()), 'assigned');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0]?.url, 'https://runner.example.run.app');
+
+  // Concurrency cap -> wait
+  inflightCount = 1;
+  assert.equal(await p.offer(makeTask()), 'wait');
+  inflightCount = 0;
+
+  // 503/429 busy -> wait (without triggering unavailable backoff)
+  httpMode = 'wait';
+  assert.equal(await p.offer(makeTask()), 'wait');
+  httpMode = 'ok';
+  assert.equal(await p.offer(makeTask()), 'assigned');
+
+  // Dispatch error -> unavailable (and cascade falls through to worker)
+  httpMode = 'fail';
+  const cascade = buildProvider({
+    type: 'cascade',
+    after: 180,
+    providers: [
+      { type: 'self-hosted', offlineAfter: 60 },
+      { type: 'http', url: 'https://runner.example.run.app' },
+      { type: 'worker' },
+    ],
+  }, hub);
+  const t = makeTask();
+  assert.equal(await cascade.offer(t), 'assigned');
+  assert.equal(hub.saved.at(-1)?.where, 'p.2');
+});
+

@@ -12,7 +12,7 @@ on:
       max_runtime: { required: false, type: string, default: '2700' }
       runner_capacity: { required: false, type: string, default: '1' }
       worker_url: { required: true, type: string }
-      bot_slug: { required: true, type: string }
+      bot_slug: { required: false, type: string, default: '' }
       review_authors: { required: false, type: string, default: '' }
       review_model: { required: false, type: string, default: '' }
       review_verify: { required: false, type: string, default: '' }

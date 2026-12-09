@@ -1,0 +1,27 @@
+{
+  "name": "litecr-runner",
+  "description": "LiteCR HTTP Serverless Runner for full-repo AI pull request reviews on Google Cloud Run",
+  "env": {
+    "WORKER_URL": {
+      "description": "Your LiteCR Cloudflare Worker URL (e.g. https://litecr.example.workers.dev)",
+      "required": true
+    },
+    "RUNNER_TOKEN": {
+      "description": "Shared RUNNER_TOKEN configured on your LiteCR Cloudflare Worker",
+      "required": true
+    },
+    "RUNNER_CAPACITY": {
+      "description": "Max concurrent PR reviews handled per Cloud Run instance",
+      "value": "2",
+      "required": false
+    }
+  },
+  "options": {
+    "allow-unauthenticated": true,
+    "memory": "1Gi",
+    "cpu": "1",
+    "concurrency": 2,
+    "timeout": "3600s",
+    "max-instances": 5
+  }
+}

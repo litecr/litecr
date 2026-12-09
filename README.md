@@ -49,9 +49,10 @@ Run full-repo AI code reviews with **Bring Your Own AI** — start in **30 secon
 GitHub's webhooks land on a Cloudflare Worker, which keeps every review as a task in a SQLite Durable Object and hands it to a **provider**:
 
 - **`worker`** *(default — zero servers)*: reviews inside the Cloudflare Worker directly from the PR diff. Ideal for getting started in 60 seconds.
+- **`http`** *(Cloud Run / serverless containers)*: scale-to-zero full-repo checkout runner over HTTPS (`POST /run` NDJSON stream with keep-alive heartbeats, `POST /verify`, `GET /healthz`). Ideal for GCP Cloud Run Free Tier (no GitHub Actions private-repo minute caps, 1-click deploy via `app.json` or `ghcr.io/litecr/litecr:latest`).
 - **`self-hosted`**: a long-running checkout runner (Docker or plain Node) on any machine with outbound HTTPS — connects over WebSocket so no public IP/port is needed.
 - **`github-actions`**: a workflow in your own runner repo, either one-shot or as a scale-to-zero **warm pool** (`pool: true`) with `visibility: "public" | "private"` fail-closed routing.
-- **`cascade`**: chains providers in order (e.g. local machine → Actions warm pool → in-Worker fallback).
+- **`cascade`**: chains providers in order (e.g. local machine → Cloud Run / HTTP → Actions warm pool → in-Worker fallback).
 
 Checkout runners use a built-in read-only tool loop (`read_file`, `list_dir`, `glob_files`, `grep_files`) confined to the PR worktree — no shell, no external CLI, no file writes. Repositories can add rules in `AGENTS.md`, `CLAUDE.md`, `.github/review-bot.md`, or `.github/review-bot.yml`.
 
@@ -185,7 +186,8 @@ npx wrangler deploy
 | `ALLOWED_OWNERS` | optional: comma-separated GitHub users/organizations allowed to trigger the bot. When empty (default), only repositories owned by the GitHub App's own owner (detected via `GET /app`) are allowed — preventing unauthorized installations of a public App from consuming your runners or AI quota. Add orgs/accounts live in `/admin` (or set `"*"` to allow all installations). |
 | `REVIEW_AUTHORS` | comma-separated logins whose PRs are reviewed automatically; empty = everyone |
 | `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
-| model keys | for the in-Worker provider, whose `model` uses `<provider>:<model id>` (default `anthropic:claude-sonnet-5-5`): `anthropic:…` uses `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `google:…` (Gemini) `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), `openai:…` `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `compatible:…` any OpenAI-compatible endpoint (OpenRouter, Cloudflare AI Gateway, Ollama, …) with `MODEL_BASE_URL` and `MODEL_API_KEY` |
+| `REVIEW_MODEL`, `REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS` | optional checkout-runner defaults managed in `/admin` (or Worker vars) and pushed to `http`, `self-hosted`, and `github-actions` runners on task claim / WebSocket dispatch. Explicit local runner env vars always take precedence (`local explicit env > Worker /admin > defaults`). |
+| model keys | for the in-Worker provider and checkout runners managed from `/admin`: `<provider>:<model id>` (default `anthropic:claude-sonnet-5-5`): `anthropic:…` uses `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `google:…` (Gemini) `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), `openai:…` `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `compatible:…` any OpenAI-compatible endpoint (OpenRouter, Cloudflare Workers AI / AI Gateway, Ollama, …) with `MODEL_BASE_URL` and `MODEL_API_KEY`. Only the keys for actively referenced providers are pushed to authenticated runners. |
 | `NOTIFY_WEBHOOK` | optional: failure alerts and weekly analytics digests are POSTed here as `{"text": ...}` |
 | `WEEKLY_DIGEST` | optional: `off` (default) or UTC schedule `<sun\|mon\|tue\|wed\|thu\|fri\|sat>-<00..23>` (e.g. `mon-09`) to post a 7-day PR quality digest to `NOTIFY_WEBHOOK` once per week |
 | `CHECK` | how much the verdict counts: `off` (no Check, reviews are comments) · `info` (default: a Check that is a success only for "No issues found", otherwise neutral) · `strict` (the Check fails on blocking findings; make it required in a ruleset to block merging) · `full` (strict, and reviews are `REQUEST_CHANGES` on blocking findings, otherwise `APPROVE`, with any minor notes kept in the review; an approval also lifts an earlier request for changes). The older `CHECKS=off` / `CHECK_MODE=strict` still work. |
@@ -204,7 +206,7 @@ Once GitHub OAuth (`GITHUB_OAUTH_CLIENT_ID` + `GITHUB_OAUTH_CLIENT_SECRET`) is c
 
 - **GitHub OAuth sign-in only**: click **Sign in with GitHub** using your existing GitHub App (register `https://<your-worker-url>/admin/oauth/callback` as the App's Callback URL — `/setup` pre-registers this automatically). Personal Apps authorize the App owner automatically when `ADMIN_USERS` is left blank; organization-owned Apps require listing allowed GitHub usernames in `ADMIN_USERS`. No repo OAuth scopes are requested; the short-lived token is used once for `GET /user` and discarded immediately. `RUNNER_TOKEN` is strictly scoped to runners and cannot sign in to `/admin`.
 - **Live runtime settings (stored in Durable Object SQLite, no redeploy needed)**: change `CHECK`, `REVIEW_AUTHORS`, `ALLOWED_OWNERS` (defaults to the GitHub App owner; add/remove allowed orgs or accounts via chips), `DIAGRAMS`, `DIAGRAM_BRANCH`, `ADMIN_USERS` (with anti-lockout protection so admins cannot remove themselves), `NOTIFY_WEBHOOK`, `WEEKLY_DIGEST`, and `PROVIDER` (with presets & JSON validation), or reset back to `wrangler.jsonc` defaults anytime. Fields matching your env defaults remain inherited automatically.
-- **AI Providers (Vercel AI SDK)**: configure write-only API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `MODEL_API_KEY`) and optional HTTPS `*_BASE_URL` overrides (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_BASE_URL`, `MODEL_BASE_URL`) for in-Worker reviews directly from `/admin`. Keys are encrypted at rest with **AES-256-GCM + HKDF-SHA256** in Durable Object SQLite, never echoed back to the browser, and can be individually cleared to fall back to Cloudflare Worker Secrets.
+- **AI Providers & Unified Runner Config**: configure write-only API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `MODEL_API_KEY`), optional HTTPS `*_BASE_URL` overrides, and checkout-runner settings (`REVIEW_MODEL`, `REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS`) in one place across **Cloudflare Worker**, **Cloud Run / HTTP**, **Self-Hosted Runner**, **GitHub Actions**, and **Cascade** modes. Keys are encrypted at rest with **AES-256-GCM + HKDF-SHA256** in Durable Object SQLite, never echoed back to the browser, scoped strictly to actively configured provider families when pushed to authenticated runners (`RUNNER_TOKEN`), and automatically masked (`::add-mask::`) in GitHub Actions logs. Explicit runner-side environment variables always override `/admin` values.
 - **Live operations dashboard**: inspect task counts, connected WebSocket runners, booting warm-pool workers, recent review tasks, and trigger `Reconcile` in one click.
 - **PR Code Review Analytics (`/admin` → Analytics)**: stores structured review metadata in Durable Object SQLite for up to 365 days (zero extra LLM calls — complexity `1–5`, estimated review minutes, and finding categories are piggybacked onto each review with a diff-based heuristic fallback). Tracks PR throughput, first-pass clean rate, rounds to converge, P1/P2/P3 resolution & false-positive rates, AI vs. human breakdown, merge cycle time vs. PR size rework, recurring hotspots, suggested `.github/review-bot.yml` / `AGENTS.md` guardrails, scheduled/on-demand weekly webhook digests, and an explainable `A–D` quality grade per PR; supports filtering by time window/repo/author/agent, CSV export (`/admin/api/analytics.csv`), and one-click GitHub history backfill.
 - **Root secret isolation**: `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `RUNNER_TOKEN`, and `GITHUB_OAUTH_CLIENT_SECRET` stay strictly in Cloudflare Worker Secrets — `/admin` only displays configured/not-set indicators. Sessions use `HttpOnly; Secure; SameSite=Lax` HMAC cookies + same-origin checks + CSRF tokens + CSP nonces; rotating `GITHUB_OAUTH_CLIENT_SECRET` or removing a user from `ADMIN_USERS` invalidates affected sessions immediately.
@@ -213,12 +215,14 @@ Once GitHub OAuth (`GITHUB_OAUTH_CLIENT_ID` + `GITHUB_OAUTH_CLIENT_SECRET`) is c
 
 ```json
 { "type": "worker", "model": "google:gemini-2.5-flash", "maxConcurrency": 2, "maxDiffKB": 300 }
+{ "type": "http", "url": "https://litecr-runner-xxxxx.a.run.app", "maxConcurrency": 2, "timeoutSec": 900 }
 { "type": "self-hosted" }
 { "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2 }
 { "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2,
   "pool": { "idleTimeoutSec": 300, "maxRuntimeSec": 2700, "minIdle": 1 } }
 { "type": "cascade", "after": 180,
   "providers": [ { "type": "self-hosted", "offlineAfter": 60 },
+                 { "type": "http", "url": "https://litecr-runner-xxxxx.a.run.app", "maxConcurrency": 2 },
                  { "type": "github-actions", "repo": "me/public-review-runner", "visibility": "public", "pool": true },
                  { "type": "github-actions", "repo": "me/private-review-runner", "visibility": "private", "pool": true },
                  { "type": "worker" } ] }
@@ -262,20 +266,40 @@ or automatic reviews are paused with `@<your-app> pause` (`@<your-app> resume` r
 
 ### Optional: Checkout Runners (Full Repo Context)
 
-#### Option A: Self-hosted runner
+All checkout runners (`http`, `self-hosted`, and `github-actions`) only require **`WORKER_URL`** and **`RUNNER_TOKEN`** once you configure your AI model, API key, and review flags in `/admin`. Any variable set locally on the runner still overrides `/admin` (`local explicit env > Worker /admin > defaults`).
+
+#### Option A: Cloud Run / Serverless HTTP runner (Recommended for private repos)
+
+Run a scale-to-zero checkout container on **Google Cloud Run** (Free Tier: 180,000 vCPU-s & 360,000 GiB-s / month, zero private-repo Actions minute limits) or any HTTPS container host (Fly.io, Render, Railway):
+
+[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run/?git_repo=https://github.com/litecr/litecr)
+
+Or deploy the prebuilt multi-arch image directly from Cloud Shell (~15 seconds, zero build cost):
 
 ```sh
-docker build -t litecr .
-docker run -d --restart unless-stopped \
-  -e WORKER_URL=https://litecr.example.com -e RUNNER_TOKEN=... \
-  -e BOT_SLUG=my-litecr-bot -e ANTHROPIC_API_KEY=... litecr
+gcloud run deploy litecr-runner \
+  --image ghcr.io/litecr/litecr:latest \
+  --region us-central1 --allow-unauthenticated \
+  --cpu 1 --memory 1Gi --timeout 900 \
+  --concurrency 1 --min-instances 0 --max-instances 3 \
+  --set-env-vars "WORKER_URL=https://<your-worker-url>,RUNNER_TOKEN=<your-runner-token>"
 ```
 
-or, with Node 22.18+ and git 2.31+ installed: `node cli.ts runner` with the same environment.
+Paste the resulting `https://...run.app` URL into `/admin` → **Execution & AI Model** → **Cloud Run / HTTP** and click **Verify Endpoint** (checks `POST /verify` with `Authorization: Bearer <RUNNER_TOKEN>`). When `PORT` is set (as on Cloud Run), the container (`node cli.ts auto`) automatically starts the HTTP runner server (`node cli.ts serve`), streams NDJSON heartbeats on `POST /run` to keep the instance CPU allocated for the full review, and claims both the short-lived GitHub token and `/admin` runtime config from the Worker over HTTPS.
+
+#### Option B: Self-hosted runner
+
+```sh
+docker run -d --restart unless-stopped \
+  -e WORKER_URL=https://litecr.example.com -e RUNNER_TOKEN=... \
+  ghcr.io/litecr/litecr:latest
+```
+
+or build locally (`docker build -t litecr .`) or run with Node 22.18+ and git 2.31+: `node cli.ts runner`. You can still pass `BOT_SLUG`, `REVIEW_MODEL`, and model keys locally to override `/admin`.
 
 | Variable | Meaning |
 |---|---|
-| `WORKER_URL`, `RUNNER_TOKEN`, `BOT_SLUG` | required |
+| `WORKER_URL`, `RUNNER_TOKEN` | required (`BOT_SLUG` and AI settings are pushed from `/admin` unless set locally) |
 | `REVIEW_MODEL` | `<provider>:<model>` via the Vercel AI SDK (`anthropic:…`, `openai:…`, `google:…`, `compatible:…`; unprefixed defaults to `anthropic:`; default `anthropic:claude-sonnet-5-5`). Full API model ID required: legacy Claude Code aliases like `sonnet`/`opus`/`haiku` or `[1m]` suffixes are rejected at startup |
 | model keys | match the provider(s) used: `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), or `MODEL_API_KEY` + `MODEL_BASE_URL` for `compatible:…` |
 | `REVIEW_MAX_STEPS` | max read-only agent tool steps per pass (default `40`) |
@@ -291,14 +315,13 @@ or, with Node 22.18+ and git 2.31+ installed: `node cli.ts runner` with the same
 | `WORK_DIR` | where repositories are cached and checked out |
 | `NOTIFY_WEBHOOK`, `NOTIFY_COMMAND` | where to report problems (the command gets the message as its argument) |
 
-#### Option B: GitHub Actions runner (one-shot or warm pool)
+#### Option C: GitHub Actions runner (one-shot or warm pool)
 
 Create a runner repository, copy [examples/runner-repo/.github/workflows/review.yml](examples/runner-repo/.github/workflows/review.yml)
-into it, set the repository variables `WORKER_URL`, `BOT_SLUG` (and optionally `REVIEW_AUTHORS`, `REVIEW_MODEL`,
-`REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS`)
-and the repository secrets `RUNNER_TOKEN` plus the API key(s) and any custom `*_BASE_URL` matching your chosen
-model provider (`ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL`, `OPENAI_API_KEY` / `OPENAI_BASE_URL`,
-`GOOGLE_GENERATIVE_AI_API_KEY` / `GOOGLE_BASE_URL`, or `MODEL_API_KEY` / `MODEL_BASE_URL`).
+into it, set the repository variable `WORKER_URL` and the repository secret `RUNNER_TOKEN`. Model selection,
+API keys, `BOT_SLUG`, `REVIEW_AUTHORS`, `REVIEW_VERIFY`, and `REVIEW_DIAGRAM` are pushed automatically from
+`/admin` over authenticated HTTPS/WebSocket and masked with `::add-mask::` in Actions logs (never placed in
+`workflow_dispatch` inputs). You can still define any repository variable/secret locally to override `/admin`.
 
 - **Warm pool (`pool: true` or `{ idleTimeoutSec, maxRuntimeSec, minIdle }`)**: instead of booting a fresh VM
   per review, the Worker dispatches the same workflow in `mode=pool`. The Actions VM connects back to the

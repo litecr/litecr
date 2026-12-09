@@ -2,8 +2,14 @@
 # Use a private runner repository if you review private repos (public Actions logs are visible to everyone).
 # For public-only review workloads, you can pair a public runner repo (`visibility: "public"`) with a
 # private runner repo (`visibility: "private"`) inside a cascade.
-# Repository variables: WORKER_URL, BOT_SLUG, and optionally REVIEW_AUTHORS, REVIEW_MODEL (e.g. anthropic:claude-sonnet-5-5 / openai:gpt-5 / google:gemini-2.5-pro / compatible:...), REVIEW_VERIFY, REVIEW_VERIFY_MODEL, REVIEW_DIAGRAM, REVIEW_DIAGRAM_MODEL, REVIEW_MAX_STEPS.
-# Repository secrets: RUNNER_TOKEN, plus the API key(s) and any custom *_BASE_URL for the provider(s) you use (ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL, OPENAI_API_KEY / OPENAI_BASE_URL, GOOGLE_GENERATIVE_AI_API_KEY / GOOGLE_BASE_URL, or MODEL_API_KEY / MODEL_BASE_URL).
+#
+# Minimal setup (everything else is configured centrally in your Worker's /admin panel):
+#   Repository variable: WORKER_URL
+#   Repository secret:   RUNNER_TOKEN
+#
+# Optional local overrides (take precedence over Worker /admin settings when set):
+#   Variables: BOT_SLUG, REVIEW_AUTHORS, REVIEW_MODEL, REVIEW_VERIFY, REVIEW_VERIFY_MODEL, REVIEW_DIAGRAM, REVIEW_DIAGRAM_MODEL, REVIEW_MAX_STEPS
+#   Secrets:   ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL, OPENAI_API_KEY / OPENAI_BASE_URL, GOOGLE_GENERATIVE_AI_API_KEY / GOOGLE_BASE_URL, MODEL_API_KEY / MODEL_BASE_URL
 name: review
 run-name: ${{ inputs.mode == 'pool' && format('review pool ({0})', inputs.pool_group) || format('review task {0}', inputs.task_id) }}
 on:
