@@ -8,6 +8,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import { getExplicitEnvKeys } from '../core/config.ts';
 import { claimAndRunTask } from './runtime.ts';
 import type { runTask } from '../core/review.ts';
 import type { LogFn, RunnerConfig } from '../core/types.ts';
@@ -57,7 +58,7 @@ export interface HttpRunnerServerOptions {
   workerUrl: string;
   runnerToken: string;
   config: RunnerConfig;
-  explicitKeys: ReadonlySet<string>;
+  explicitKeys?: ReadonlySet<string>;
   capacity?: number;
   via?: string;
   heartbeatIntervalMs?: number;
@@ -77,7 +78,7 @@ export function createHttpRunnerServer({
   workerUrl,
   runnerToken,
   config,
-  explicitKeys,
+  explicitKeys = getExplicitEnvKeys(config),
   capacity = 1,
   via = 'http',
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_MS,

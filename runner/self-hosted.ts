@@ -1,6 +1,6 @@
 // Self-hosted provider: a long-running process that holds a WebSocket to the Worker and reviews the
 // tasks it is handed, up to RUNNER_CAPACITY at a time. Needs outbound HTTPS only.
-import { mergeRunnerRuntimeConfig, validateRunnerEffectiveConfig } from '../core/config.ts';
+import { getExplicitEnvKeys, mergeRunnerRuntimeConfig, validateRunnerEffectiveConfig } from '../core/config.ts';
 import { runTask } from '../core/review.ts';
 import { collectRuntimeSecrets, maskGitHubSecrets } from './runtime.ts';
 import type { LogFn, RunnerConfig, RunnerRuntimeConfig, TaskExecutionResult, TaskPayload } from '../core/types.ts';
@@ -84,7 +84,7 @@ export function startSelfHosted({
   jobDeadlineMs = 0,
   drainAckTimeoutMs = 5000,
   config,
-  explicitKeys = new Set<string>(),
+  explicitKeys = getExplicitEnvKeys(config),
   notify,
   log = console.log,
   wsResultMaxBytes = WS_RESULT_MAX_BYTES,

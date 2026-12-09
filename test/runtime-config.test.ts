@@ -4,6 +4,7 @@ import http from 'node:http';
 import { scopeModelEnv, validateModelSpec } from '../core/llm.ts';
 import {
   detectExplicitEnvKeys,
+  getExplicitEnvKeys,
   loadConfig,
   mergeRunnerRuntimeConfig,
   validateRunnerEffectiveConfig,
@@ -132,6 +133,13 @@ test('mergeRunnerRuntimeConfig enforces local explicit env > Worker /admin > def
   // Non-local OPENAI_API_KEY + OPENAI_BASE_URL still accepted from Worker
   assert.equal(mergedOverride.modelEnv.OPENAI_API_KEY, 'sk-oai-worker');
   assert.equal(mergedOverride.modelEnv.OPENAI_BASE_URL, 'https://oai-proxy.example.com');
+  const diagLocal = loadConfig({ BOT_SLUG: 'local-bot', REVIEW_DIAGRAM: 'always' });
+  const mergedDiag = mergeRunnerRuntimeConfig(diagLocal, getExplicitEnvKeys(diagLocal), {
+    bot: 'worker-bot',
+    diagram: 'off',
+  });
+  assert.equal(mergedDiag.bot, 'local-bot');
+  assert.equal(mergedDiag.diagram, 'always');
 });
 
 test('maskGitHubSecrets masks multi-line secrets only under GITHUB_ACTIONS=true', () => {

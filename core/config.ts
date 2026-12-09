@@ -28,6 +28,8 @@ const MODEL_CRED_PAIRS = [
   ['MODEL_API_KEY', 'MODEL_BASE_URL'],
 ] as const;
 
+const explicitKeysByConfig = new WeakMap<RunnerConfig, ReadonlySet<string>>();
+
 export function detectExplicitEnvKeys(
   env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
 ): Set<string> {
@@ -37,6 +39,10 @@ export function detectExplicitEnvKeys(
     if (typeof value === 'string' && value.trim() !== '') keys.add(key);
   }
   return keys;
+}
+
+export function getExplicitEnvKeys(config: RunnerConfig): ReadonlySet<string> {
+  return explicitKeysByConfig.get(config) ?? new Set<string>();
 }
 
 export interface LoadConfigOptions {
@@ -59,7 +65,7 @@ export function loadConfig(
   const rawDiagramTimeout = Number(env.REVIEW_DIAGRAM_TIMEOUT_MS);
   const rawMaxSteps = Number(env.REVIEW_MAX_STEPS);
   const rawMaxTokens = Number(env.REVIEW_MAX_TOKENS);
-  return {
+  const config: RunnerConfig = {
     bot,
     botLogin: bot ? `${bot}[bot]` : '',
     command: mention ? `@${mention} review` : '',
@@ -84,6 +90,8 @@ export function loadConfig(
     diagramTimeoutMs: Number.isFinite(rawDiagramTimeout) && rawDiagramTimeout > 0 ? rawDiagramTimeout : Math.min(timeoutMs, 5 * 60 * 1000),
     maxDiffBytes: Number(env.REVIEW_MAX_DIFF_BYTES || 2 * 1024 * 1000),
   };
+  explicitKeysByConfig.set(config, detectExplicitEnvKeys(env));
+  return config;
 }
 
 /**

@@ -1,6 +1,6 @@
 // Shared runner helpers: claiming tasks from the Worker, applying /admin runtimeConfig with
 // `local explicit env > Worker /admin > defaults` precedence, and masking pushed secrets in CI logs.
-import { mergeRunnerRuntimeConfig, validateRunnerEffectiveConfig } from '../core/config.ts';
+import { getExplicitEnvKeys, mergeRunnerRuntimeConfig, validateRunnerEffectiveConfig } from '../core/config.ts';
 import { runTask } from '../core/review.ts';
 import type { LogFn, RunnerConfig, RunnerRuntimeConfig, TaskExecutionResult, TaskPayload } from '../core/types.ts';
 
@@ -53,7 +53,7 @@ export interface ClaimAndRunTaskOptions {
   runnerToken: string;
   taskId: number;
   baseConfig: RunnerConfig;
-  explicitKeys: ReadonlySet<string>;
+  explicitKeys?: ReadonlySet<string>;
   via: string;
   log?: LogFn;
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
@@ -72,7 +72,7 @@ export async function claimAndRunTask({
   runnerToken,
   taskId,
   baseConfig,
-  explicitKeys,
+  explicitKeys = getExplicitEnvKeys(baseConfig),
   via,
   log = console.log,
   env = process.env,
