@@ -2496,8 +2496,8 @@ test('POST /admin/api/http-pairing, status polling, and settings pairing-field f
     RUNNER_TOKEN: 'worker-runner-secret-1234',
   };
   const hubCalls: Array<{ path: string; method: string; body?: Record<string, unknown> }> = [];
-  const fakeHub: AdminHubBinding = {
-    async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const fakeHub = {
+    async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
       const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
       const method = init?.method || 'GET';
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
