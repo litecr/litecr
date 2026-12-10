@@ -41,6 +41,7 @@ export interface GitHubActionsPoolConfig {
 export interface ProviderHub<TTask extends SchedulableTask = SchedulableTask, TRunner = unknown> {
   env: WorkerEnvVars;
   modelEnv?(): ModelEnv;
+  defaultModel?(): string;
   freeRunner(group?: string): TRunner | null;
   runnerCount(group?: string): number;
   lastRunnerSeen(): number;
@@ -293,7 +294,7 @@ export class InWorker<TTask extends SchedulableTask = SchedulableTask, TRunner =
   path: string;
   kind: 'worker' = 'worker';
   leaseMs = 15 * MIN;
-  model: string;
+  private explicitModel: string | null;
   max: number;
   maxDiffBytes: number;
   visibility: RepoVisibility | null;
@@ -301,10 +302,14 @@ export class InWorker<TTask extends SchedulableTask = SchedulableTask, TRunner =
   constructor(spec: ProviderSpec, hub: ProviderHub<TTask, TRunner>, path: string) {
     this.hub = hub;
     this.path = path;
-    this.model = spec.model || 'claude-sonnet-5-5';
+    this.explicitModel = spec.model ? String(spec.model).trim() || null : null;
     this.max = Number(spec.maxConcurrency ?? 2);
     this.maxDiffBytes = Number(spec.maxDiffKB ?? 300) * 1024;
     this.visibility = parseVisibility(spec.visibility);
+  }
+
+  get model(): string {
+    return this.explicitModel || this.hub.defaultModel?.() || 'claude-sonnet-5-5';
   }
 
   accepts(task: TTask): boolean {
