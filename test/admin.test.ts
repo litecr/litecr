@@ -3130,6 +3130,14 @@ test('dashboard auto-fetches models from API endpoint + key into dropdown and mi
   assert.equal(sel.value, 'anthropic/claude-sonnet-4');
   assert.equal(getEl('ai-model-custom').classes.has('hidden'), true);
 
+  // Cache-hit provider switch: switch away to openai and back to compatible -> auto-selects first cached model (not placeholder) without another network fetch
+  getEl('ai-provider').value = 'openai';
+  for (const fn of getEl('ai-provider').listeners.change || []) fn();
+  getEl('ai-provider').value = 'compatible';
+  for (const fn of getEl('ai-provider').listeners.change || []) fn();
+  assert.equal(modelCalls.length, 1, 'cache hit avoids duplicate network fetch');
+  assert.equal(getEl('ai-model-select').value, 'anthropic/claude-sonnet-4');
+
   // User picks a model from the dropdown and saves
   sel.value = 'openai/gpt-5';
   for (const fn of sel.listeners.change || []) fn();
@@ -3147,6 +3155,129 @@ test('dashboard auto-fetches models from API endpoint + key into dropdown and mi
     JSON.parse(String(savedSettings[0]!.PROVIDER)),
     { type: 'worker', maxConcurrency: 2, maxDiffKB: 300 },
   );
+});
+
+test('dashboard migrates legacy PROVIDER.worker.model to REVIEW_MODEL when switching execution mode without changing model', async () => {
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.legacy',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-legacy',
+    ADMIN_USERS: 'stkevintan',
+    PROVIDER: JSON.stringify({ type: 'worker', model: 'openai:gpt-5', maxConcurrency: 2, maxDiffKB: 300 }),
+  };
+  const fakeHub = createFakeHub(env);
+  const { cookie } = await makeOAuthSession(env);
+  const res = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+  assert.ok(stateMatch);
+  const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+  const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+  type MockEl = {
+    id: string;
+    value: string;
+    checked: boolean;
+    textContent: string;
+    className: string;
+    placeholder: string;
+    disabled: boolean;
+    style: Record<string, string>;
+    children: MockEl[];
+    listeners: Record<string, Array<(e?: unknown) => unknown>>;
+    attrs: Record<string, string>;
+    classes: Set<string>;
+    classList: { toggle(c: string, f?: boolean): void; add(c: string): void; remove(c: string): void };
+    setAttribute(k: string, v: string): void;
+    getAttribute(k: string): string | null;
+    addEventListener(ev: string, fn: (e?: unknown) => unknown): void;
+    appendChild(c: MockEl): MockEl;
+    removeChild(c: MockEl): MockEl;
+    focus(): void;
+    firstChild: MockEl | null;
+  };
+  const elements = new Map<string, MockEl>();
+  const makeEl = (id = ''): MockEl => {
+    const classes = new Set<string>();
+    const el: MockEl = {
+      id,
+      value: '',
+      checked: false,
+      textContent: '',
+      className: '',
+      placeholder: '',
+      disabled: false,
+      style: {},
+      children: [],
+      listeners: {},
+      attrs: {},
+      classes,
+      classList: {
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      getAttribute(k) { return el.attrs[k] ?? null; },
+      addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+      appendChild(c) { el.children.push(c); return c; },
+      removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+      focus() {},
+      get firstChild() { return el.children[0] ?? null; },
+    };
+    return el;
+  };
+  const getEl = (id: string): MockEl => {
+    let el = elements.get(id);
+    if (!el) { el = makeEl(id); elements.set(id, el); }
+    return el;
+  };
+  getEl('initial-state').textContent = stateMatch![1]!;
+
+  const modeCards = ['worker', 'http', 'self-hosted', 'github-actions', 'cascade', 'custom'].map(m => {
+    const c = makeEl(`mode-${m}`);
+    c.setAttribute('data-mode', m);
+    return c;
+  });
+
+  const savedSettings: Array<Record<string, unknown>> = [];
+  const sandbox = {
+    console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, URL, parseInt, encodeURIComponent,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    fetch: async (url: string, init?: { body?: string }) => {
+      const payload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      if (url === '/admin/api/settings') {
+        savedSettings.push(payload);
+        const st = sampleHubState(mergeValidatedOverrides({}, payload, env), env);
+        return { ok: true, status: 200, json: async () => ({ ok: true, config: st.config, aiSecrets: st.aiSecrets }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl(),
+      createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+      querySelector: () => makeEl(),
+      querySelectorAll: (sel: string) => {
+        if (sel === '#mode-choices .choice-card') return modeCards;
+        return [];
+      },
+    },
+    window: { location: { href: 'https://bot.example.com/admin', origin: 'https://bot.example.com' } },
+  };
+  vm.runInNewContext(inlineScript, sandbox);
+
+  // Switch execution mode from worker -> self-hosted without touching AI Model card
+  modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!.listeners.click![0]!();
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+
+  assert.equal(savedSettings.length, 1);
+  assert.deepEqual(
+    JSON.parse(String(savedSettings[0]!.PROVIDER)),
+    { type: 'self-hosted', offlineAfter: 60 },
+  );
+  assert.equal(savedSettings[0]!.REVIEW_MODEL, 'openai:gpt-5');
 });
 
 

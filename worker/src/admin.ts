@@ -1766,6 +1766,9 @@ function renderDashboardPage(payload: {
 
         if (!opts.force && fetchedModelsCache[cacheKey]) {
           currentFetchedModels = fetchedModelsCache[cacheKey];
+          if (currentFetchedModels.length > 0 && !modelExplicitlySet && !currentFetchedModels.some(function (m) { return m.id === selectedAiModelId; })) {
+            selectedAiModelId = currentFetchedModels[0].id;
+          }
           useCustomModelInput = false;
           renderModelPicker();
           setModelsStatus(
@@ -4792,6 +4795,9 @@ function renderDashboardPage(payload: {
           }
           if (normProvider(builtProvider) !== normProvider(eff.PROVIDER)) {
             patch.PROVIDER = builtProvider;
+            if (!patch.REVIEW_MODEL && !String(eff.REVIEW_MODEL || '').trim() && legacyWorkerModel && !extractLegacyWorkerModel(builtProvider)) {
+              patch.REVIEW_MODEL = vPrimaryModel;
+            }
           }
         }
 
