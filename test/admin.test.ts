@@ -545,7 +545,10 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   assert.ok(!dashHtml.includes('AI Model &amp; Credentials'), 'standalone AI Model card heading should be removed');
   assert.ok(dashHtml.includes('id="card-execution"'));
   assert.ok(dashHtml.includes('data-mode="worker"'));
+  assert.ok(dashHtml.includes('data-mode="container"'));
   assert.ok(dashHtml.includes('data-mode="self-hosted"'));
+  assert.ok(!dashHtml.includes('diff-only'), 'Worker mode description should reflect full-repo GitHub API reviews');
+  assert.ok(!dashHtml.includes('sh-protocol-spec'), 'Self-Hosted panel should not include verbose raw protocol dump');
   assert.ok(!dashHtml.includes('data-mode="http"'));
   assert.ok(!dashHtml.includes('data-mode="github-actions"'));
   assert.ok(!dashHtml.includes('data-mode="cascade"'));
@@ -2385,12 +2388,12 @@ test('dashboard Self-Hosted mode shows Worker endpoints, protocol interface, and
   };
   getEl('initial-state').textContent = stateMatch![1]!;
 
-  const modeCards = ['worker', 'self-hosted'].map(m => {
+  const modeCards = ['worker', 'container', 'self-hosted'].map(m => {
     const c = makeEl('card-' + m);
     c.setAttribute('data-mode', m);
     return c;
   });
-  const shCmdTabs = ['docker', 'node'].map(tab => {
+  const shCmdTabs = ['docker', 'npx'].map(tab => {
     const b = makeEl('sh-tab-' + tab);
     b.setAttribute('data-sh-tab', tab);
     return b;
@@ -2429,29 +2432,45 @@ test('dashboard Self-Hosted mode shows Worker endpoints, protocol interface, and
 
   // Worker mode is active by default with inline AI credentials
   assert.equal(getEl('mode-panel-worker').classes.has('hidden'), false);
+  assert.equal(getEl('mode-panel-container').classes.has('hidden'), true);
+  assert.equal(getEl('mode-panel-ai').classes.has('hidden'), false);
   assert.equal(getEl('mode-panel-self-hosted').classes.has('hidden'), true);
   assert.deepEqual(getEl('ai-primary-creds').children.map(c => c.getAttribute('data-ai-provider')), ['anthropic']);
 
-  // Self-Hosted endpoints, protocol spec, and quick-start commands are populated with Worker origin
-  assert.equal(getEl('sh-worker-url').textContent, 'https://bot.example.com');
-  assert.equal(getEl('sh-ws-url').textContent, 'wss://bot.example.com/connect');
-  assert.equal(getEl('sh-result-url').textContent, 'POST https://bot.example.com/tasks/:id/result');
-  assert.equal(getEl('sh-ops-urls').textContent, 'POST https://bot.example.com/status  ·  POST https://bot.example.com/reconcile');
-  assert.match(getEl('sh-protocol-spec').textContent, /"type":"hello"/);
-  assert.match(getEl('sh-protocol-spec').textContent, /"type":"task"/);
-  assert.match(getEl('sh-protocol-spec').textContent, /"type":"result"/);
-  assert.match(getEl('sh-protocol-spec').textContent, /"type":"draining"/);
+  // Self-Hosted panel shows concise online pill and single Docker / npx command
   assert.equal(getEl('sh-connected-pill').textContent, '1 online: devbox1');
   assert.match(getEl('sh-run-cmd').textContent, /docker run[\s\S]*WORKER_URL=https:\/\/bot\.example\.com[\s\S]*REVIEW_MODEL=/);
   assert.ok(html.includes('https://github.com/litecr/litecr#option-b-self-hosted-runner'));
-  assert.ok(html.includes('https://github.com/litecr/litecr/blob/main/docs/DESIGN.md'));
 
-  shCmdTabs.find(b => b.getAttribute('data-sh-tab') === 'node')!.listeners.click![0]!();
-  assert.match(getEl('sh-run-cmd').textContent, /WORKER_URL=https:\/\/bot\.example\.com[\s\S]*node cli\.ts runner/);
+  shCmdTabs.find(b => b.getAttribute('data-sh-tab') === 'npx')!.listeners.click![0]!();
+  assert.match(getEl('sh-run-cmd').textContent, /npx @litecr\/runner[\s\S]*--worker-url=https:\/\/bot\.example\.com[\s\S]*--token=/);
 
-  // Switching to Self-Hosted hides Worker AI model panel, clears AI credential inputs, and saves cleanly
+  // Switching to Cloudflare Containers keeps AI model panel visible and saves container config
+  modeCards.find(c => c.getAttribute('data-mode') === 'container')!.listeners.click![0]!();
+  assert.equal(getEl('mode-panel-worker').classes.has('hidden'), true);
+  assert.equal(getEl('mode-panel-container').classes.has('hidden'), false);
+  assert.equal(getEl('mode-panel-ai').classes.has('hidden'), false);
+  assert.equal(getEl('mode-panel-self-hosted').classes.has('hidden'), true);
+  assert.equal(getEl('c-binding-pill').textContent, 'Requires wrangler.containers.jsonc');
+
+  getEl('c-concurrency').value = '3';
+  getEl('c-sleep').value = '180';
+  getEl('c-instance').value = 'basic';
+  getEl('c-concurrency').listeners.input![0]!();
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(postedPatches.length, 1);
+  assert.deepEqual(JSON.parse(String(postedPatches[0]!.PROVIDER)), {
+    type: 'container',
+    maxConcurrency: 3,
+    sleepAfterSec: 180,
+    instance: 'basic',
+  });
+
+  // Switching to Self-Hosted hides AI model panel, clears AI credential inputs, and saves cleanly
   modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!.listeners.click![0]!();
   assert.equal(getEl('mode-panel-worker').classes.has('hidden'), true);
+  assert.equal(getEl('mode-panel-container').classes.has('hidden'), true);
+  assert.equal(getEl('mode-panel-ai').classes.has('hidden'), true);
   assert.equal(getEl('mode-panel-self-hosted').classes.has('hidden'), false);
   assert.deepEqual(getEl('ai-primary-creds').children, []);
 
@@ -2460,12 +2479,12 @@ test('dashboard Self-Hosted mode shows Worker endpoints, protocol interface, and
 
   await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
   assert.equal(postedAiSecrets.length, 0);
-  assert.equal(postedPatches.length, 1);
-  assert.deepEqual(JSON.parse(String(postedPatches[0]!.PROVIDER)), {
+  assert.equal(postedPatches.length, 2);
+  assert.deepEqual(JSON.parse(String(postedPatches[1]!.PROVIDER)), {
     type: 'self-hosted',
     offlineAfter: 90,
   });
-  assert.equal(postedPatches[0]!.REVIEW_MODEL, undefined);
+  assert.equal(postedPatches[1]!.REVIEW_MODEL, undefined);
 });
 
 test('POST /admin/api/verify-http-runner and /admin/api/settings forward httpRunnerToken and workerOrigin with auth/CSRF', async () => {
