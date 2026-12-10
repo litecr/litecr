@@ -540,8 +540,14 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   assert.equal(dashRes.status, 200);
   const dashHtml = await dashRes.text();
   assert.ok(dashHtml.includes('Review Behavior'));
-  assert.ok(dashHtml.includes('AI Model &amp; Credentials'));
+  assert.ok(!dashHtml.includes('id="card-ai-model"'), 'standalone AI Model card should be removed');
+  assert.ok(!dashHtml.includes('AI Model &amp; Credentials'), 'standalone AI Model card heading should be removed');
   assert.ok(dashHtml.includes('id="card-execution"'));
+  assert.ok(dashHtml.includes('data-mode="worker"'));
+  assert.ok(dashHtml.includes('data-mode="self-hosted"'));
+  assert.ok(!dashHtml.includes('data-mode="http"'));
+  assert.ok(!dashHtml.includes('data-mode="github-actions"'));
+  assert.ok(!dashHtml.includes('data-mode="cascade"'));
   assert.ok(dashHtml.includes('@stkevintan'));
   assert.ok(!dashHtml.includes('sk-ant-do-not-leak'));
   // Ensure raw env-var names are not shown as user-facing form labels
@@ -1549,63 +1555,58 @@ test('dashboard execution-mode editor round-trips hidden PROVIDER fields lossles
     return JSON.parse(String(postedSettings[0]!.PROVIDER)) as Record<string, unknown>;
   }
 
-  // Case 1: Cascade with hidden github-actions workflow/ref/pool-object and hidden worker maxConcurrency/maxDiffKB
-  const cascadeResult = await runDashboardProviderEdit(
+  // Case 1: Worker mode preserves model and hidden fields when editing concurrency
+  const workerResult = await runDashboardProviderEdit(
     {
-      type: 'cascade',
-      after: 180,
-      providers: [
-        { type: 'self-hosted', offlineAfter: 45 },
-        {
-          type: 'github-actions',
-          repo: 'me/runner',
-          workflow: 'pr.yml',
-          ref: 'release',
-          maxConcurrency: 4,
-          pool: { idleTimeoutSec: 900, minIdle: 2, maxRuntimeSec: 1200 },
-        },
-        { type: 'worker', model: 'openai:gpt-5', maxConcurrency: 6, maxDiffKB: 512 },
-      ],
+      type: 'worker',
+      model: 'openai:gpt-5',
+      maxConcurrency: 2,
+      maxDiffKB: 512,
+      note: 'edge-default',
     },
-    { id: 'c-after', value: '120' },
+    { id: 'w-concurrency', value: '4' },
   );
-  assert.deepEqual(cascadeResult, {
+  assert.deepEqual(workerResult, {
+    type: 'worker',
+    model: 'openai:gpt-5',
+    maxConcurrency: 4,
+    maxDiffKB: 512,
+    note: 'edge-default',
+  });
+
+  // Case 2: Self-hosted mode preserves hidden fields (e.g. group) when editing offlineAfter
+  const shResult = await runDashboardProviderEdit(
+    {
+      type: 'self-hosted',
+      offlineAfter: 60,
+      group: 'gpu-runners',
+    },
+    { id: 'sh-offline', value: '120' },
+  );
+  assert.deepEqual(shResult, {
+    type: 'self-hosted',
+    offlineAfter: 120,
+    group: 'gpu-runners',
+  });
+
+  // Case 3: Legacy complex PROVIDER JSON (e.g. cascade) opens in custom mode and round-trips losslessly
+  const complexSpec = {
     type: 'cascade',
     after: 120,
     providers: [
       { type: 'self-hosted', offlineAfter: 45 },
-      {
-        type: 'github-actions',
-        repo: 'me/runner',
-        workflow: 'pr.yml',
-        ref: 'release',
-        maxConcurrency: 4,
-        pool: { idleTimeoutSec: 900, minIdle: 2, maxRuntimeSec: 1200 },
-      },
       { type: 'worker', model: 'openai:gpt-5', maxConcurrency: 6, maxDiffKB: 512 },
     ],
-  });
-
-  // Case 2: Standalone github-actions with hidden pool.maxRuntimeSec and pool.startupTimeoutSec
-  const gaResult = await runDashboardProviderEdit(
+  };
+  const customResult = await runDashboardProviderEdit(
     {
-      type: 'github-actions',
-      repo: 'me/runner',
-      workflow: 'custom.yml',
-      ref: 'stable',
-      maxConcurrency: 3,
-      pool: { idleTimeoutSec: 300, minIdle: 1, maxRuntimeSec: 1800, startupTimeoutSec: 90 },
+      type: 'cascade',
+      after: 180,
+      providers: complexSpec.providers,
     },
-    { id: 'gh-pool-idle', value: '600' },
+    { id: 'f-provider-raw', value: JSON.stringify(complexSpec) },
   );
-  assert.deepEqual(gaResult, {
-    type: 'github-actions',
-    repo: 'me/runner',
-    workflow: 'custom.yml',
-    ref: 'stable',
-    maxConcurrency: 3,
-    pool: { idleTimeoutSec: 600, minIdle: 1, maxRuntimeSec: 1800, startupTimeoutSec: 90 },
-  });
+  assert.deepEqual(customResult, complexSpec);
 });
 
 test('dashboard renders only the API key for the selected AI model and hides unrelated providers', async () => {
@@ -1694,7 +1695,7 @@ test('dashboard renders only the API key for the selected AI model and hides unr
   getEl('initial-state').textContent = stateMatch[1]!;
 
   // Track mode choice cards so we can simulate clicking execution mode buttons
-  const modeCards = ['worker', 'self-hosted', 'github-actions', 'cascade'].map(mode => {
+  const modeCards = ['worker', 'self-hosted'].map(mode => {
     const card = makeEl();
     card.setAttribute('data-mode', mode);
     return card;
@@ -1741,14 +1742,14 @@ test('dashboard renders only the API key for the selected AI model and hides unr
   assert.deepEqual(renderedProviders('ai-primary-creds'), ['openai']);
   assert.equal(getEl('other-saved-keys').classList.contains('hidden'), true);
 
-  // 3. Switching Execution mode to Self-Hosted Runner keeps the decoupled AI Provider & credentials untouched
+  // 3. Switching Execution mode to Self-Hosted clears AI Provider & credentials (runners configure their own AI)
   const selfHostedCard = modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!;
   for (const fn of selfHostedCard.listeners.click || []) fn();
-  assert.deepEqual(renderedProviders('ai-primary-creds'), ['openai']);
+  assert.deepEqual(renderedProviders('ai-primary-creds'), []);
   assert.deepEqual(renderedProviders('ai-extra-creds'), []);
   assert.equal(getEl('other-saved-keys').classList.contains('hidden'), true);
 
-  // 4. Custom routing referencing google + anthropic renders those extra providers alongside primary OpenAI
+  // 4. Custom routing referencing google + anthropic worker nodes renders those credentials in custom slot only
   const toggleCustom = getEl('btn-toggle-custom');
   for (const fn of toggleCustom.listeners.click || []) fn();
   const rawEl = getEl('f-provider-raw');
@@ -1760,7 +1761,7 @@ test('dashboard renders only the API key for the selected AI model and hides unr
     ],
   });
   for (const fn of rawEl.listeners.input || []) fn();
-  assert.deepEqual(renderedProviders('ai-primary-creds'), ['openai']);
+  assert.deepEqual(renderedProviders('ai-primary-creds'), []);
   assert.deepEqual(renderedProviders('ai-extra-creds'), ['google', 'anthropic']);
   assert.equal(getEl('other-saved-keys').classList.contains('hidden'), true);
 });
@@ -2305,7 +2306,7 @@ test('POST /admin/api/verify-http-runner enforces auth/CSRF and forwards validat
   assert.match(redirectRunnerRes.error, /redirect/i);
 });
 
-test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly and deduplicate cascade provider cards', async () => {
+test('dashboard Self-Hosted mode shows Worker endpoints, protocol interface, and quick-start without AI model config', async () => {
   const env: WorkerEnvVars = {
     GITHUB_OAUTH_CLIENT_ID: 'Iv1.runner-ui',
     GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-runner-ui',
@@ -2383,7 +2384,7 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
   };
   getEl('initial-state').textContent = stateMatch![1]!;
 
-  const modeCards = ['worker', 'http', 'self-hosted', 'github-actions', 'cascade'].map(m => {
+  const modeCards = ['worker', 'self-hosted'].map(m => {
     const c = makeEl('card-' + m);
     c.setAttribute('data-mode', m);
     return c;
@@ -2394,26 +2395,19 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
     return b;
   });
   const postedPatches: Array<Record<string, unknown>> = [];
+  const postedAiSecrets: Array<Record<string, unknown>> = [];
   const sandbox = {
     console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, URL, parseInt,
     fetch: async (url: string, init?: { body?: string }) => {
+      if (url === '/admin/api/ai-secrets') {
+        postedAiSecrets.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
       if (url === '/admin/api/settings') {
         const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
         postedPatches.push(patch);
         const st = sampleHubState(mergeValidatedOverrides({}, patch, env), env);
         return { ok: true, status: 200, json: async () => ({ ok: true, config: st.config, aiSecrets: st.aiSecrets }) };
-      }
-      if (url === '/admin/api/verify-http-runner') {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            ok: true,
-            status: 200,
-            latencyMs: 18,
-            runner: { mode: 'http', busy: 1, capacity: 3, workerUrlConfigured: true },
-          }),
-        };
       }
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     },
@@ -2432,75 +2426,45 @@ test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly an
   };
   vm.runInNewContext(inlineScript, sandbox);
 
-  // AI Model & Credentials card is always visible and decoupled from Execution mode
+  // Worker mode is active by default with inline AI credentials
+  assert.equal(getEl('mode-panel-worker').classes.has('hidden'), false);
+  assert.equal(getEl('mode-panel-self-hosted').classes.has('hidden'), true);
   assert.deepEqual(getEl('ai-primary-creds').children.map(c => c.getAttribute('data-ai-provider')), ['anthropic']);
-  assert.match(getEl('http-gcloud-cmd').textContent, /WORKER_URL=https:\/\/bot\.example\.com/);
+
+  // Self-Hosted endpoints, protocol spec, and quick-start commands are populated with Worker origin
   assert.equal(getEl('sh-worker-url').textContent, 'https://bot.example.com');
   assert.equal(getEl('sh-ws-url').textContent, 'wss://bot.example.com/connect');
-  assert.equal(getEl('gh-worker-url').textContent, 'https://bot.example.com');
-  assert.equal(getEl('c-sh-worker-url').textContent, 'https://bot.example.com');
+  assert.equal(getEl('sh-result-url').textContent, 'POST https://bot.example.com/tasks/:id/result');
+  assert.equal(getEl('sh-ops-urls').textContent, 'POST https://bot.example.com/status  ·  POST https://bot.example.com/reconcile');
+  assert.match(getEl('sh-protocol-spec').textContent, /"type":"hello"/);
+  assert.match(getEl('sh-protocol-spec').textContent, /"type":"task"/);
+  assert.match(getEl('sh-protocol-spec').textContent, /"type":"result"/);
+  assert.match(getEl('sh-protocol-spec').textContent, /"type":"draining"/);
   assert.equal(getEl('sh-connected-pill').textContent, '1 online: devbox1');
-  assert.match(getEl('sh-run-cmd').textContent, /docker run[\s\S]*WORKER_URL=https:\/\/bot\.example\.com/);
+  assert.match(getEl('sh-run-cmd').textContent, /docker run[\s\S]*WORKER_URL=https:\/\/bot\.example\.com[\s\S]*REVIEW_MODEL=/);
   assert.ok(html.includes('https://github.com/litecr/litecr#option-b-self-hosted-runner'));
   assert.ok(html.includes('https://github.com/litecr/litecr/blob/main/docs/DESIGN.md'));
-  assert.ok(html.includes('https://github.com/litecr/litecr/blob/main/examples/runner-repo/.github/workflows/review.yml'));
 
   shCmdTabs.find(b => b.getAttribute('data-sh-tab') === 'node')!.listeners.click![0]!();
   assert.match(getEl('sh-run-cmd').textContent, /WORKER_URL=https:\/\/bot\.example\.com[\s\S]*node cli\.ts runner/);
 
-  modeCards.find(c => c.getAttribute('data-mode') === 'http')!.listeners.click![0]!();
-  assert.equal(getEl('mode-panel-http').classes.has('hidden'), false);
-  assert.deepEqual(getEl('ai-primary-creds').children.map(c => c.getAttribute('data-ai-provider')), ['anthropic']);
+  // Switching to Self-Hosted hides Worker AI model panel, clears AI credential inputs, and saves cleanly
+  modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!.listeners.click![0]!();
+  assert.equal(getEl('mode-panel-worker').classes.has('hidden'), true);
+  assert.equal(getEl('mode-panel-self-hosted').classes.has('hidden'), false);
+  assert.deepEqual(getEl('ai-primary-creds').children, []);
 
-  // Default REVIEW_MAX_STEPS matches core/agent.ts DEFAULT_MAX_STEPS (40)
-  assert.equal(getEl('rr-max-steps').value, '40');
-
-  getEl('http-url').value = 'https://litecr-runner-xyz.a.run.app';
-  getEl('btn-verify-http').listeners.click![0]!();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(getEl('http-verify-result').textContent, '✓ Connected · capacity 3 (1 busy) · 18ms');
-
-  getEl('http-concurrency').value = '3';
-  getEl('http-timeout').value = '1200';
-  getEl('ai-provider').value = 'google';
-  getEl('ai-provider').listeners.change![0]!();
-  getEl('ai-model-custom').value = 'gemini-2.5-pro';
-  getEl('ai-model-custom').listeners.input![0]!();
-  getEl('rr-verify').value = 'all';
-  getEl('rr-verify-model').value = 'openai:gpt-5-mini';
-  getEl('rr-verify-model').listeners.input![0]!();
-  getEl('rr-diagram').value = 'auto';
-  // Explicitly setting REVIEW_MAX_STEPS to 20 from unset default (40) must be included in patch
-  getEl('rr-max-steps').value = '20';
-
-  assert.deepEqual(
-    getEl('ai-primary-creds').children.map(c => c.getAttribute('data-ai-provider')),
-    ['google'],
-  );
-  assert.deepEqual(
-    getEl('ai-extra-creds').children.map(c => c.getAttribute('data-ai-provider')),
-    ['openai'],
-  );
+  getEl('sh-offline').value = '90';
+  getEl('sh-offline').listeners.input![0]!();
 
   await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(postedAiSecrets.length, 0);
   assert.equal(postedPatches.length, 1);
   assert.deepEqual(JSON.parse(String(postedPatches[0]!.PROVIDER)), {
-    type: 'http',
-    url: 'https://litecr-runner-xyz.a.run.app',
-    maxConcurrency: 3,
-    timeoutSec: 1200,
+    type: 'self-hosted',
+    offlineAfter: 90,
   });
-  assert.equal(postedPatches[0]!.REVIEW_MODEL, 'google:gemini-2.5-pro');
-  assert.equal(postedPatches[0]!.REVIEW_VERIFY, 'all');
-  assert.equal(postedPatches[0]!.REVIEW_VERIFY_MODEL, 'openai:gpt-5-mini');
-  assert.equal(postedPatches[0]!.REVIEW_DIAGRAM, 'auto');
-  assert.equal(postedPatches[0]!.REVIEW_MAX_STEPS, '20');
-
-  // Switching to cascade keeps the single decoupled primary + extra provider cards without duplication
-  modeCards.find(c => c.getAttribute('data-mode') === 'cascade')!.listeners.click![0]!();
-  getEl('c-use-w').checked = true;
-  assert.deepEqual(getEl('ai-primary-creds').children.map(c => c.getAttribute('data-ai-provider')), ['google']);
-  assert.deepEqual(getEl('ai-extra-creds').children.map(c => c.getAttribute('data-ai-provider')), ['openai']);
+  assert.equal(postedPatches[0]!.REVIEW_MODEL, undefined);
 });
 
 test('POST /admin/api/verify-http-runner and /admin/api/settings forward httpRunnerToken and workerOrigin with auth/CSRF', async () => {
@@ -2566,145 +2530,6 @@ test('POST /admin/api/verify-http-runner and /admin/api/settings forward httpRun
   assert.deepEqual(settingsCall!.body!.patch, {
     PROVIDER: JSON.stringify({ type: 'http', url: 'https://litecr-runner-abc.run.app' }),
   });
-});
-
-test('dashboard Cloud Run button targets deploy/cloudrun subdir and URL#token paste verifies & saves token', async () => {
-  const env: WorkerEnvVars = {
-    GITHUB_OAUTH_CLIENT_ID: 'Iv1.cloudrunui',
-    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-cloudrunui',
-    ADMIN_USERS: 'stkevintan',
-    RUNNER_TOKEN: 'worker-runner-secret-1234',
-  };
-  const fakeHub = createFakeHub(env);
-  const { cookie } = await makeOAuthSession(env);
-  const res = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
-  assert.equal(res.status, 200);
-  const html = await res.text();
-  assert.match(
-    html,
-    /id="btn-deploy-cloudrun"[^>]*href="https:\/\/deploy\.cloud\.run\/\?git_repo=https:\/\/github\.com\/litecr\/litecr&amp;dir=deploy\/cloudrun"/,
-  );
-  const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
-  assert.ok(stateMatch);
-  const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
-  const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
-
-  type MockEl = {
-    id: string;
-    value: string;
-    checked: boolean;
-    textContent: string;
-    className: string;
-    placeholder: string;
-    disabled: boolean;
-    style: Record<string, string>;
-    children: MockEl[];
-    listeners: Record<string, Array<(e?: unknown) => unknown>>;
-    attrs: Record<string, string>;
-    classes: Set<string>;
-    classList: { toggle(c: string, f?: boolean): void; add(c: string): void; remove(c: string): void };
-    setAttribute(k: string, v: string): void;
-    getAttribute(k: string): string | null;
-    addEventListener(ev: string, fn: (e?: unknown) => unknown): void;
-    appendChild(c: MockEl): MockEl;
-    removeChild(c: MockEl): MockEl;
-    focus(): void;
-    firstChild: MockEl | null;
-  };
-  const elements = new Map<string, MockEl>();
-  const makeEl = (id = ''): MockEl => {
-    const classes = new Set<string>();
-    const el: MockEl = {
-      id,
-      value: '',
-      checked: false,
-      textContent: '',
-      className: '',
-      placeholder: '',
-      disabled: false,
-      style: {},
-      children: [],
-      listeners: {},
-      attrs: {},
-      classes,
-      classList: {
-        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
-        add(c) { classes.add(c); },
-        remove(c) { classes.delete(c); },
-      },
-      setAttribute(k, v) { el.attrs[k] = String(v); },
-      getAttribute(k) { return el.attrs[k] ?? null; },
-      addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
-      appendChild(c) { el.children.push(c); return c; },
-      removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
-      focus() {},
-      get firstChild() { return el.children[0] ?? null; },
-    };
-    return el;
-  };
-  const getEl = (id: string): MockEl => {
-    let el = elements.get(id);
-    if (!el) { el = makeEl(id); elements.set(id, el); }
-    return el;
-  };
-  getEl('initial-state').textContent = stateMatch![1]!;
-
-  const modeCards = ['worker', 'http', 'self-hosted', 'github-actions', 'cascade'].map(m => {
-    const c = makeEl('card-' + m);
-    c.setAttribute('data-mode', m);
-    return c;
-  });
-  const postedVerify: Array<Record<string, unknown>> = [];
-  const postedSettings: Array<Record<string, unknown>> = [];
-
-  const sandbox = {
-    console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, URL, parseInt, encodeURIComponent,
-    fetch: async (url: string, init?: { body?: string }) => {
-      const payload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-      if (url === '/admin/api/verify-http-runner') {
-        postedVerify.push(payload);
-        return { ok: true, status: 200, json: async () => ({ ok: true, latencyMs: 19, runner: { capacity: 2, busy: 0 } }) };
-      }
-      if (url === '/admin/api/settings') {
-        postedSettings.push(payload);
-        const st = sampleHubState(mergeValidatedOverrides({}, { PROVIDER: payload.PROVIDER }, env), env);
-        return { ok: true, status: 200, json: async () => ({ ok: true, config: st.config, aiSecrets: st.aiSecrets }) };
-      }
-      return { ok: true, status: 200, json: async () => ({ ok: true }) };
-    },
-    document: {
-      getElementById: getEl,
-      createElement: () => makeEl(),
-      createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
-      querySelector: () => makeEl(),
-      querySelectorAll: (sel: string) => (sel === '#mode-choices .choice-card' ? modeCards : []),
-    },
-    window: { location: { href: 'https://bot.example.com/admin', origin: 'https://bot.example.com', protocol: 'https:' } },
-  };
-  vm.runInNewContext(inlineScript, sandbox);
-
-  modeCards.find(c => c.getAttribute('data-mode') === 'http')!.listeners.click![0]!();
-  getEl('http-url').value = 'https://litecr-runner-live.a.run.app/#sec-tok-999';
-  for (const fn of getEl('http-url').listeners.input || []) fn();
-
-  assert.equal(getEl('http-url').value, 'https://litecr-runner-live.a.run.app');
-  assert.equal(getEl('http-token-pill').textContent, 'Token parsed · ready to save');
-  assert.equal(getEl('http-token-pill').classes.has('hidden'), false);
-
-  await getEl('btn-verify-http').listeners.click![0]!();
-  assert.equal(postedVerify.length, 1);
-  assert.deepEqual(postedVerify[0], {
-    url: 'https://litecr-runner-live.a.run.app',
-    token: 'sec-tok-999',
-  });
-
-  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
-  assert.equal(postedSettings.length, 1);
-  assert.equal(postedSettings[0]!.httpRunnerToken, 'sec-tok-999');
-  assert.deepEqual(
-    JSON.parse(String(postedSettings[0]!.PROVIDER)),
-    { type: 'http', url: 'https://litecr-runner-live.a.run.app', maxConcurrency: 2, timeoutSec: 900 },
-  );
 });
 
 test('InWorker uses unified Hub.defaultModel (REVIEW_MODEL) when spec.model is omitted and honors explicit spec.model', () => {
@@ -2957,7 +2782,7 @@ test('POST /admin/api/models enforces auth/CSRF and forwards provider, apiKey, a
   });
 });
 
-test('dashboard auto-fetches models from API endpoint + key into dropdown and migrates legacy worker.model on save', async () => {
+test('dashboard Worker mode auto-fetches models from API endpoint + key into dropdown and saves into PROVIDER.model', async () => {
   const env: WorkerEnvVars = {
     GITHUB_OAUTH_CLIENT_ID: 'Iv1.modelpick',
     GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-modelpick',
@@ -3149,15 +2974,14 @@ test('dashboard auto-fetches models from API endpoint + key into dropdown and mi
     baseUrls: { MODEL_BASE_URL: 'https://ai-gateway.vercel.sh/v1' },
   });
   assert.equal(savedSettings.length, 1);
-  assert.equal(savedSettings[0]!.REVIEW_MODEL, 'compatible:openai/gpt-5');
-  // Legacy PROVIDER.model stripped so InWorker dynamically follows REVIEW_MODEL
+  assert.equal(savedSettings[0]!.REVIEW_MODEL, undefined);
   assert.deepEqual(
     JSON.parse(String(savedSettings[0]!.PROVIDER)),
-    { type: 'worker', maxConcurrency: 2, maxDiffKB: 300 },
+    { type: 'worker', model: 'compatible:openai/gpt-5', maxConcurrency: 2, maxDiffKB: 300 },
   );
 });
 
-test('dashboard migrates legacy PROVIDER.worker.model to REVIEW_MODEL when switching execution mode without changing model', async () => {
+test('dashboard switching from worker to self-hosted cancels model auto-fetch and saves without AI config', async () => {
   const env: WorkerEnvVars = {
     GITHUB_OAUTH_CLIENT_ID: 'Iv1.legacy',
     GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-legacy',
@@ -3234,19 +3058,42 @@ test('dashboard migrates legacy PROVIDER.worker.model to REVIEW_MODEL when switc
   };
   getEl('initial-state').textContent = stateMatch![1]!;
 
-  const modeCards = ['worker', 'http', 'self-hosted', 'github-actions', 'cascade', 'custom'].map(m => {
+  const findByAttr = (root: MockEl, attr: string): MockEl[] => {
+    const out: MockEl[] = [];
+    const walk = (node: MockEl) => {
+      if (node.getAttribute(attr) !== null) out.push(node);
+      for (const c of node.children) walk(c);
+    };
+    walk(root);
+    return out;
+  };
+
+  const modeCards = ['worker', 'self-hosted'].map(m => {
     const c = makeEl(`mode-${m}`);
     c.setAttribute('data-mode', m);
     return c;
   });
 
   const savedSettings: Array<Record<string, unknown>> = [];
+  const savedAiSecrets: Array<Record<string, unknown>> = [];
+  const modelCalls: Array<Record<string, unknown>> = [];
+  let clearedTimers = 0;
+  let nextTimerId = 1;
+  const activeTimers = new Map<number, () => void>();
   const sandbox = {
     console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, URL, parseInt, encodeURIComponent,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
+    setTimeout: (fn: () => void) => { const id = nextTimerId++; activeTimers.set(id, fn); return id; },
+    clearTimeout: (id: number) => { if (activeTimers.delete(id)) clearedTimers++; },
     fetch: async (url: string, init?: { body?: string }) => {
       const payload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      if (url === '/admin/api/models') {
+        modelCalls.push(payload);
+        return { ok: true, status: 200, json: async () => ({ ok: true, models: [{ id: 'gpt-5' }] }) };
+      }
+      if (url === '/admin/api/ai-secrets') {
+        savedAiSecrets.push(payload);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
       if (url === '/admin/api/settings') {
         savedSettings.push(payload);
         const st = sampleHubState(mergeValidatedOverrides({}, payload, env), env);
@@ -3261,6 +3108,8 @@ test('dashboard migrates legacy PROVIDER.worker.model to REVIEW_MODEL when switc
       querySelector: () => makeEl(),
       querySelectorAll: (sel: string) => {
         if (sel === '#mode-choices .choice-card') return modeCards;
+        if (sel === '[data-ai-key]') return findByAttr(getEl('ai-primary-creds'), 'data-ai-key');
+        if (sel === '[data-ai-url]') return findByAttr(getEl('ai-primary-creds'), 'data-ai-url');
         return [];
       },
     },
@@ -3268,16 +3117,27 @@ test('dashboard migrates legacy PROVIDER.worker.model to REVIEW_MODEL when switc
   };
   vm.runInNewContext(inlineScript, sandbox);
 
-  // Switch execution mode from worker -> self-hosted without touching AI Model card
+  // Type an API key while in worker mode (schedules debounced model fetch), then switch to self-hosted
+  const keyInput = findByAttr(getEl('ai-primary-creds'), 'data-ai-key')[0]!;
+  keyInput.value = 'sk-openai-draft-unsaved';
+  for (const fn of keyInput.listeners.input || []) fn();
+  assert.equal(activeTimers.size, 1);
+
   modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!.listeners.click![0]!();
+  assert.equal(clearedTimers, 1, 'leaving worker mode cancels pending model fetch timer');
+  assert.equal(activeTimers.size, 0);
+  assert.deepEqual(getEl('ai-primary-creds').children, []);
+
   await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
 
+  assert.equal(modelCalls.length, 0);
+  assert.equal(savedAiSecrets.length, 0);
   assert.equal(savedSettings.length, 1);
   assert.deepEqual(
     JSON.parse(String(savedSettings[0]!.PROVIDER)),
     { type: 'self-hosted', offlineAfter: 60 },
   );
-  assert.equal(savedSettings[0]!.REVIEW_MODEL, 'openai:gpt-5');
+  assert.equal(savedSettings[0]!.REVIEW_MODEL, undefined);
 });
 
 
