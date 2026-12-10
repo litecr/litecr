@@ -506,9 +506,9 @@ export class Hub extends DurableObject<WorkerEnv> {
           signal: AbortSignal.timeout(15_000),
         });
         const latencyMs = Date.now() - started;
-        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        if (res.status >= 300 && res.status < 400) {
           await res.body?.cancel().catch(() => {});
-          return parseHttpRunnerVerifyResponse(res.status || 302, false, '', latencyMs);
+          return parseHttpRunnerVerifyResponse(res.status, false, '', latencyMs);
         }
         const text = await res.text();
         last = parseHttpRunnerVerifyResponse(res.status, res.ok, text, latencyMs);
@@ -1526,10 +1526,10 @@ export class Hub extends DurableObject<WorkerEnv> {
     }
     clearTimeout(connectTimer);
 
-    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {});
       revertIfUnclaimed();
-      throw new Error(`HTTP ${res.status || 302} redirect (redirects are not allowed)`);
+      throw new Error(`HTTP ${res.status} redirect (redirects are not allowed)`);
     }
     if (res.status === 503 || res.status === 429) {
       await res.body?.cancel().catch(() => {});
