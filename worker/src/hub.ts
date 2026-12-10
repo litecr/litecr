@@ -59,6 +59,7 @@ import {
   type EncryptedSecretEnvelope,
 } from './secrets.ts';
 import { reviewWithModel, reviewWithModelWithUsage, type ModelEnv } from './llm.ts';
+import { fetchProviderModels, resolveModelListCredentials } from './models.ts';
 import { DEFAULT_REVIEW_MODEL, scopeModelEnv } from '../../core/llm.ts';
 import type { RunnerRuntimeConfig } from '../../core/types.ts';
 import { publishDiagram } from './assets.ts';
@@ -572,6 +573,10 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   modelEnv(): ModelEnv {
     return buildEffectiveModelEnv(this.env, this.overrides, this.aiSecretValues);
+  }
+
+  defaultModel(): string {
+    return this.cfg.reviewModel || DEFAULT_REVIEW_MODEL;
   }
 
   /**
@@ -1137,6 +1142,41 @@ export class Hub extends DurableObject<WorkerEnv> {
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
       }
+    }
+    if (p === '/admin/models' && req.method === 'POST') {
+      let body: { provider?: unknown; apiKey?: unknown; baseUrl?: unknown };
+      try {
+        body = await req.json<typeof body>();
+      } catch {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      let resolved: { provider: 'anthropic' | 'openai' | 'google' | 'compatible'; apiKey: string; baseUrl: string };
+      try {
+        resolved = resolveModelListCredentials({
+          provider: body?.provider,
+          apiKey: body?.apiKey,
+          baseUrl: body?.baseUrl,
+          env: this.env,
+          effectiveModelEnv: this.modelEnv(),
+          aiSecretValues: this.aiSecretValues,
+        });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      }
+      const result = await fetchProviderModels({
+        provider: resolved.provider,
+        apiKey: resolved.apiKey,
+        baseUrl: resolved.baseUrl || undefined,
+      });
+      if (!result.ok) {
+        return Response.json({ ok: false, error: result.error }, { status: result.status });
+      }
+      return Response.json({
+        ok: true,
+        provider: result.provider,
+        models: result.models,
+        truncated: result.truncated,
+      });
     }
     if (p === '/admin/verify-http-runner' && req.method === 'POST') {
       let body: { url?: unknown; token?: unknown; workerOrigin?: unknown };

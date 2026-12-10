@@ -698,11 +698,98 @@ function renderDashboardPage(payload: {
           </div>
         </section>
 
-        <section class="card">
+        <section class="card" id="card-ai-model">
           <div class="card-head">
             <div>
-              <h2>Execution &amp; AI Model</h2>
-              <p class="sub">Choose where pull request reviews run, configure your AI model &amp; review settings, and manage encrypted API keys.</p>
+              <h2>AI Model &amp; Credentials</h2>
+              <p class="sub">Configure your AI provider, encrypted API credentials, and model once — shared across Cloudflare Worker, Cloud Run, Self-Hosted, and GitHub Actions.</p>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-head"><label for="ai-provider">AI Provider</label></div>
+            <select id="ai-provider">
+              <option value="anthropic">Anthropic</option>
+              <option value="openai">OpenAI</option>
+              <option value="google">Google Gemini</option>
+              <option value="compatible">OpenAI-Compatible</option>
+            </select>
+          </div>
+
+          <div id="ai-primary-creds" class="ai-inline-slot"></div>
+
+          <div class="field">
+            <div class="field-head">
+              <label for="ai-model-select">Primary model</label>
+              <span class="pill hidden" id="ai-models-count-pill"></span>
+            </div>
+            <input id="ai-model-filter" class="hidden" type="text" placeholder="Filter available models…" aria-label="Filter available models" style="margin-bottom:8px">
+            <div class="owner-add-row">
+              <select id="ai-model-select" class="mono-input" aria-label="Primary model"></select>
+              <button class="btn btn-sec btn-sm" type="button" id="btn-fetch-models">Fetch models</button>
+            </div>
+            <input id="ai-model-custom" class="mono-input hidden" type="text" placeholder="claude-sonnet-5-5" aria-label="Custom primary model ID" style="margin-top:8px">
+            <div class="hint" id="ai-models-status">Enter your API key (and endpoint URL if applicable) to automatically load available models.</div>
+          </div>
+
+          <datalist id="ai-models-datalist"></datalist>
+
+          <div class="subpanel" id="cfg-review-advanced">
+            <div class="subpanel-title">Runner Verification &amp; Review Settings</div>
+            <div class="hint" style="margin:0 0 12px">Applied when running on external runners (Cloud Run, Self-Hosted, GitHub Actions) and pushed over authenticated HTTPS / WebSocket. Local runner environment variables override these values when set.</div>
+            <div class="row-2 field">
+              <div>
+                <div class="field-head"><label for="rr-verify">Verification pass</label></div>
+                <select id="rr-verify">
+                  <option value="blocking">Blocking issues only (recommended)</option>
+                  <option value="all">All issues (thorough)</option>
+                  <option value="off">Off (faster)</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-head"><label for="rr-verify-model">Verifier model (optional)</label></div>
+                <input id="rr-verify-model" class="mono-input" type="text" list="ai-models-datalist" placeholder="Same as primary (e.g. openai:gpt-5-mini)">
+              </div>
+            </div>
+            <div class="row-2 field">
+              <div>
+                <div class="field-head"><label for="rr-diagram">Runner diagrams</label></div>
+                <select id="rr-diagram">
+                  <option value="off">Off</option>
+                  <option value="auto">Auto (substantial PRs)</option>
+                  <option value="always">Always</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-head"><label for="rr-diagram-model">Diagram model (optional)</label></div>
+                <input id="rr-diagram-model" class="mono-input" type="text" list="ai-models-datalist" placeholder="Same as primary (e.g. google:gemini-2.5-flash)">
+              </div>
+            </div>
+            <div class="row-2">
+              <div>
+                <div class="field-head"><label for="rr-max-steps">Max agentic tool steps</label></div>
+                <input id="rr-max-steps" type="number" min="4" max="100" value="40">
+              </div>
+              <div>
+                <div class="hint" style="margin-top:26px">Caps repository exploration tool calls per review round (4–100).</div>
+              </div>
+            </div>
+            <div id="ai-extra-creds" class="ai-inline-slot" style="margin-bottom:0"></div>
+          </div>
+
+          <div class="card-footer-row">
+            <details id="other-saved-keys" class="other-keys hidden">
+              <summary id="other-saved-keys-summary"></summary>
+              <div id="other-saved-keys-list" class="other-keys-list"></div>
+            </details>
+          </div>
+        </section>
+
+        <section class="card" id="card-execution">
+          <div class="card-head">
+            <div>
+              <h2>Execution</h2>
+              <p class="sub">Choose where pull request reviews run. All modes use the AI model and credentials configured above.</p>
             </div>
           </div>
 
@@ -734,23 +821,8 @@ function renderDashboardPage(payload: {
           </div>
 
           <div class="subpanel hidden" id="mode-panel-worker">
-            <div class="subpanel-title">Cloudflare Worker Model</div>
-            <div class="row-2 field">
-              <div>
-                <div class="field-head"><label for="w-provider">AI Provider</label></div>
-                <select id="w-provider">
-                  <option value="anthropic">Anthropic</option>
-                  <option value="openai">OpenAI</option>
-                  <option value="google">Google Gemini</option>
-                  <option value="compatible">OpenAI-Compatible</option>
-                </select>
-              </div>
-              <div>
-                <div class="field-head"><label for="w-model">Model name</label></div>
-                <input id="w-model" class="mono-input" type="text" placeholder="claude-sonnet-5-5">
-              </div>
-            </div>
-            <div id="worker-ai-creds" class="ai-inline-slot"></div>
+            <div class="subpanel-title">Cloudflare Worker Settings</div>
+            <div class="hint" style="margin:0 0 12px">Runs fast diff-only reviews directly inside Cloudflare Workers using the AI model configured above.</div>
             <div class="row-2">
               <div>
                 <div class="field-head"><label for="w-concurrency">Max concurrent reviews</label></div>
@@ -837,7 +909,7 @@ function renderDashboardPage(payload: {
                 </div>
               </div>
               <div class="hint" style="margin-top:8px">
-                Point your runner at <code>WORKER_URL</code> with your Worker's <code>RUNNER_TOKEN</code> secret (authenticated via <code>Authorization: Bearer &lt;RUNNER_TOKEN&gt;</code>). AI model, encrypted API keys, and review flags configured below are pushed automatically when it connects — any env vars set locally on the runner override <code>/admin</code>.
+                Point your runner at <code>WORKER_URL</code> with your Worker's <code>RUNNER_TOKEN</code> secret (authenticated via <code>Authorization: Bearer &lt;RUNNER_TOKEN&gt;</code>). AI model, encrypted API keys, and review flags configured above are pushed automatically when it connects — any env vars set locally on the runner override <code>/admin</code>.
               </div>
               <div class="step-head" style="margin-top:12px;margin-bottom:6px;flex-wrap:wrap;gap:8px">
                 <span style="font-weight:600;font-size:12.5px;color:var(--muted)">Quick-start command</span>
@@ -869,7 +941,7 @@ function renderDashboardPage(payload: {
                 </div>
               </div>
               <div class="hint" style="margin-top:6px">
-                Add <code>RUNNER_TOKEN</code> (Repository Secret) and <code>WORKER_URL</code> = <code id="gh-worker-url"></code> (Repository Variable) to your runner repository, then grant this GitHub App access to it. AI model &amp; keys configured below are delivered securely at claim time and automatically masked in Actions logs.
+                Add <code>RUNNER_TOKEN</code> (Repository Secret) and <code>WORKER_URL</code> = <code id="gh-worker-url"></code> (Repository Variable) to your runner repository, then grant this GitHub App access to it. AI model &amp; keys configured above are delivered securely at claim time and automatically masked in Actions logs.
               </div>
             </div>
             <div class="field">
@@ -985,22 +1057,7 @@ function renderDashboardPage(payload: {
                 <span class="pill">Zero-server fallback</span>
               </div>
               <div class="step-body hidden" id="c-w-body">
-                <div class="row-2">
-                  <div>
-                    <div class="field-head"><label for="c-w-provider">AI Provider</label></div>
-                    <select id="c-w-provider">
-                      <option value="anthropic">Anthropic</option>
-                      <option value="openai">OpenAI</option>
-                      <option value="google">Google Gemini</option>
-                      <option value="compatible">OpenAI-Compatible</option>
-                    </select>
-                  </div>
-                  <div>
-                    <div class="field-head"><label for="c-w-model">Model name</label></div>
-                    <input id="c-w-model" class="mono-input" type="text" placeholder="claude-sonnet-5-5">
-                  </div>
-                </div>
-                <div id="cascade-ai-creds" class="ai-inline-slot" style="margin-bottom:0"></div>
+                <div class="hint" style="margin:0">Uses the AI model and credentials configured above for zero-server diff-only fallback when external runners are unavailable.</div>
               </div>
             </div>
             <div class="field" style="margin-top:12px">
@@ -1013,72 +1070,9 @@ function renderDashboardPage(payload: {
             <div class="subpanel-title">Custom Routing Rule</div>
             <textarea id="f-provider-raw" spellcheck="false"></textarea>
             <div class="hint" id="custom-routing-hint">Used for advanced rules such as splitting public and private repositories.</div>
-            <div id="custom-ai-creds" class="ai-inline-slot" style="margin-bottom:0"></div>
-          </div>
-
-          <div class="subpanel hidden" id="cfg-runner-runtime">
-            <div class="subpanel-title">Runner AI Model &amp; Review Settings</div>
-            <div class="hint" style="margin:0 0 12px">Pushed securely from this Worker to external runners (Cloud Run, Self-Hosted, GitHub Actions) over authenticated HTTPS / WebSocket. Local runner environment variables override these values when set.</div>
-            <div class="row-2 field">
-              <div>
-                <div class="field-head"><label for="rr-provider">Primary AI Provider</label></div>
-                <select id="rr-provider">
-                  <option value="anthropic">Anthropic</option>
-                  <option value="openai">OpenAI</option>
-                  <option value="google">Google Gemini</option>
-                  <option value="compatible">OpenAI-Compatible</option>
-                </select>
-              </div>
-              <div>
-                <div class="field-head"><label for="rr-model">Primary model name</label></div>
-                <input id="rr-model" class="mono-input" type="text" placeholder="claude-sonnet-5-5">
-              </div>
-            </div>
-            <div id="runner-ai-creds" class="ai-inline-slot"></div>
-            <div class="row-2 field">
-              <div>
-                <div class="field-head"><label for="rr-verify">Verification pass</label></div>
-                <select id="rr-verify">
-                  <option value="blocking">Blocking issues only (recommended)</option>
-                  <option value="all">All issues (thorough)</option>
-                  <option value="off">Off (faster)</option>
-                </select>
-              </div>
-              <div>
-                <div class="field-head"><label for="rr-verify-model">Verifier model (optional)</label></div>
-                <input id="rr-verify-model" class="mono-input" type="text" placeholder="Same as primary (e.g. openai:gpt-5-mini)">
-              </div>
-            </div>
-            <div class="row-2 field">
-              <div>
-                <div class="field-head"><label for="rr-diagram">Runner diagrams</label></div>
-                <select id="rr-diagram">
-                  <option value="off">Off</option>
-                  <option value="auto">Auto (substantial PRs)</option>
-                  <option value="always">Always</option>
-                </select>
-              </div>
-              <div>
-                <div class="field-head"><label for="rr-diagram-model">Diagram model (optional)</label></div>
-                <input id="rr-diagram-model" class="mono-input" type="text" placeholder="Same as primary (e.g. google:gemini-2.5-flash)">
-              </div>
-            </div>
-            <div class="row-2">
-              <div>
-                <div class="field-head"><label for="rr-max-steps">Max agentic tool steps</label></div>
-                <input id="rr-max-steps" type="number" min="4" max="100" value="40">
-              </div>
-              <div>
-                <div class="hint" style="margin-top:26px">Caps repository exploration tool calls per review round (4–100).</div>
-              </div>
-            </div>
           </div>
 
           <div class="card-footer-row">
-            <details id="other-saved-keys" class="other-keys hidden">
-              <summary id="other-saved-keys-summary"></summary>
-              <div id="other-saved-keys-list" class="other-keys-list"></div>
-            </details>
             <button class="btn-link" type="button" id="btn-toggle-custom">Advanced custom routing…</button>
           </div>
         </section>
@@ -1493,6 +1487,15 @@ function renderDashboardPage(payload: {
       var state = JSON.parse(document.getElementById('initial-state').textContent || '{}');
       var selectedCheck = 'info';
       var selectedMode = 'worker';
+      var selectedAiProvider = 'anthropic';
+      var selectedAiModelId = 'claude-sonnet-5-5';
+      var modelExplicitlySet = true;
+      var useCustomModelInput = false;
+      var CUSTOM_MODEL_VALUE = '__custom__';
+      var currentFetchedModels = [];
+      var fetchedModelsCache = {};
+      var modelFetchSeq = 0;
+      var modelFetchTimer = null;
       var originalProviderSpec = null;
       var providerDirty = false;
       var formDirty = false;
@@ -1501,7 +1504,6 @@ function renderDashboardPage(payload: {
       var draftAiUrls = {};
       var renderedAiSignature = '';
       var lastCustomProviders = [];
-      var lastCustomHasExternal = false;
       var OWNER_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
       var allowedOwnersWildcard = false;
       var allowedOwnersList = [];
@@ -1579,32 +1581,263 @@ function renderDashboardPage(payload: {
         return p + ':' + m;
       }
 
-      function updateModelPlaceholder(selectId, inputId) {
-        var p = document.getElementById(selectId).value;
-        document.getElementById(inputId).placeholder = MODEL_PLACEHOLDERS[p] || 'model-id';
-      }
-
       function isDefaultModelName(val) {
         var v = String(val || '').trim();
         if (!v) return true;
         return Object.keys(MODEL_PLACEHOLDERS).some(function (k) { return MODEL_PLACEHOLDERS[k] === v; });
       }
 
-      function handleProviderSelectChange(selectId, inputId) {
-        var p = document.getElementById(selectId).value;
-        var inp = document.getElementById(inputId);
-        if (isDefaultModelName(inp.value)) {
-          inp.value = MODEL_PLACEHOLDERS[p] || '';
+      function getPrimaryModelId() {
+        var sel = document.getElementById('ai-model-select');
+        var custom = document.getElementById('ai-model-custom');
+        if (useCustomModelInput || !sel || !sel.value || sel.value === CUSTOM_MODEL_VALUE) {
+          return String((custom && custom.value) || selectedAiModelId || '').trim() || (MODEL_PLACEHOLDERS[selectedAiProvider] || '');
         }
-        updateModelPlaceholder(selectId, inputId);
-        providerDirty = true;
-        setDirty(true);
-        syncAiProviders();
+        return String(sel.value || '').trim() || (MODEL_PLACEHOLDERS[selectedAiProvider] || '');
+      }
+
+      function getAiProviderItem(provider) {
+        var items = state.aiSecrets || [];
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].provider === provider) return items[i];
+        }
+        return null;
+      }
+
+      function getEffectiveAiUrl(provider) {
+        if (draftAiUrls[provider] !== undefined) return String(draftAiUrls[provider] || '').trim();
+        var item = getAiProviderItem(provider);
+        var eff = (state.config && state.config.effective) || {};
+        return item ? String(eff[item.baseUrlKey] || '').trim() : '';
+      }
+
+      function setModelsStatus(text, colorVar) {
+        var el = document.getElementById('ai-models-status');
+        if (!el) return;
+        el.textContent = text;
+        el.style.color = colorVar || '';
+      }
+
+      function renderModelsDatalist(provider, models) {
+        var dl = document.getElementById('ai-models-datalist');
+        if (!dl) return;
+        clearChildren(dl);
+        for (var i = 0; i < models.length; i++) {
+          var opt = document.createElement('option');
+          opt.value = provider + ':' + models[i].id;
+          dl.appendChild(opt);
+        }
+      }
+
+      function renderModelPicker() {
+        var sel = document.getElementById('ai-model-select');
+        var custom = document.getElementById('ai-model-custom');
+        var filterEl = document.getElementById('ai-model-filter');
+        var countPill = document.getElementById('ai-models-count-pill');
+        if (!sel || !custom) return;
+
+        var provider = selectedAiProvider;
+        custom.placeholder = MODEL_PLACEHOLDERS[provider] || 'model-id';
+        var allModels = currentFetchedModels || [];
+        renderModelsDatalist(provider, allModels);
+
+        if (countPill) {
+          if (allModels.length > 0) {
+            countPill.textContent = String(allModels.length) + (allModels.length === 1 ? ' model' : ' models');
+            countPill.className = 'pill pill-ok';
+          } else {
+            countPill.className = 'pill hidden';
+          }
+        }
+
+        var showFilter = allModels.length > 15;
+        if (filterEl) {
+          filterEl.classList.toggle('hidden', !showFilter);
+          if (!showFilter) filterEl.value = '';
+        }
+        var q = (showFilter && filterEl) ? String(filterEl.value || '').trim().toLowerCase() : '';
+        var filtered = q
+          ? allModels.filter(function (m) {
+              return m.id.toLowerCase().indexOf(q) !== -1 || (m.label && m.label.toLowerCase().indexOf(q) !== -1);
+            })
+          : allModels;
+
+        var curId = String(selectedAiModelId || '').trim();
+        var inAll = allModels.some(function (m) { return m.id === curId; });
+        var inFiltered = filtered.some(function (m) { return m.id === curId; });
+
+        clearChildren(sel);
+        var addOpt = function (val, text) {
+          var opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = text;
+          sel.appendChild(opt);
+        };
+
+        if (allModels.length > 0) {
+          if (curId && !inFiltered && !useCustomModelInput) {
+            addOpt(curId, curId + (inAll ? ' (selected)' : ' (current)'));
+          }
+          for (var i = 0; i < filtered.length; i++) {
+            var m = filtered[i];
+            var text = (m.label && m.label !== m.id) ? (m.id + ' — ' + m.label) : m.id;
+            addOpt(m.id, text);
+          }
+          addOpt(CUSTOM_MODEL_VALUE, 'Custom model ID…');
+          if (useCustomModelInput) {
+            sel.value = CUSTOM_MODEL_VALUE;
+            custom.value = curId;
+            custom.classList.remove('hidden');
+          } else if (curId) {
+            sel.value = curId;
+            custom.value = curId;
+            custom.classList.add('hidden');
+          } else {
+            selectedAiModelId = filtered[0] ? filtered[0].id : allModels[0].id;
+            sel.value = selectedAiModelId;
+            custom.value = selectedAiModelId;
+            custom.classList.add('hidden');
+          }
+        } else {
+          if (curId && !useCustomModelInput) {
+            addOpt(curId, curId + ' (current)');
+          }
+          addOpt(CUSTOM_MODEL_VALUE, 'Custom model ID…');
+          sel.value = CUSTOM_MODEL_VALUE;
+          custom.value = curId;
+          custom.classList.remove('hidden');
+        }
+      }
+
+      function canAutoFetchModels(provider) {
+        var item = getAiProviderItem(provider);
+        var draftKey = String(draftAiKeys[provider] || '').trim();
+        var hasSavedKey = Boolean(item && item.configured && !item.overrideUnreadable);
+        if (!draftKey && !hasSavedKey) return false;
+        var url = getEffectiveAiUrl(provider);
+        if (provider === 'compatible') {
+          return /^https:\\/\\/[^\\/\\s]+/i.test(url);
+        }
+        if (draftAiUrls[provider] !== undefined && url) {
+          if (!/^https:\\/\\/[^\\/\\s]+/i.test(url)) return false;
+          if (!draftKey && !(item && item.hasOverride)) return false;
+        }
+        return true;
+      }
+
+      function modelCacheKey(provider) {
+        var draftKey = String(draftAiKeys[provider] || '').trim();
+        var url = getEffectiveAiUrl(provider);
+        return provider + '|' + url + '|' + (draftKey ? ('d:' + draftKey.length + ':' + draftKey.slice(-4)) : 'saved');
+      }
+
+      function cancelScheduledModelFetch() {
+        if (modelFetchTimer && typeof clearTimeout === 'function') {
+          clearTimeout(modelFetchTimer);
+        }
+        modelFetchTimer = null;
+      }
+
+      function scheduleAutoFetchModels(provider) {
+        cancelScheduledModelFetch();
+        if (provider !== selectedAiProvider) return;
+        if (!canAutoFetchModels(provider)) {
+          if (provider === 'compatible') {
+            setModelsStatus('Enter your API key and HTTPS endpoint URL to automatically load available models.');
+          } else {
+            setModelsStatus('Enter your API key to automatically load available models, or type a custom model ID.');
+          }
+          return;
+        }
+        if (typeof setTimeout === 'function') {
+          modelFetchTimer = setTimeout(function () {
+            modelFetchTimer = null;
+            fetchAvailableModels({ silent: true });
+          }, 600);
+        }
+      }
+
+      async function fetchAvailableModels(opts) {
+        opts = opts || {};
+        cancelScheduledModelFetch();
+        var provider = selectedAiProvider;
+        var btn = document.getElementById('btn-fetch-models');
+        var cacheKey = modelCacheKey(provider);
+
+        if (!opts.force && fetchedModelsCache[cacheKey]) {
+          currentFetchedModels = fetchedModelsCache[cacheKey];
+          if (currentFetchedModels.length > 0 && !modelExplicitlySet && !currentFetchedModels.some(function (m) { return m.id === selectedAiModelId; })) {
+            selectedAiModelId = currentFetchedModels[0].id;
+          }
+          useCustomModelInput = false;
+          renderModelPicker();
+          setModelsStatus(
+            currentFetchedModels.length
+              ? ('✓ ' + currentFetchedModels.length + ' available models loaded.')
+              : 'Endpoint returned no models — enter a custom model ID below.',
+            currentFetchedModels.length ? 'var(--ok)' : ''
+          );
+          return;
+        }
+
+        if (opts.silent && !canAutoFetchModels(provider)) {
+          currentFetchedModels = [];
+          renderModelPicker();
+          setModelsStatus(
+            provider === 'compatible'
+              ? 'Enter your API key and HTTPS endpoint URL to automatically load available models.'
+              : 'Enter your API key to automatically load available models, or type a custom model ID.'
+          );
+          return;
+        }
+
+        var draftKey = String(draftAiKeys[provider] || '').trim();
+        var hasDraftUrl = draftAiUrls[provider] !== undefined;
+        var draftUrl = hasDraftUrl ? String(draftAiUrls[provider] || '').trim() : undefined;
+
+        var seq = ++modelFetchSeq;
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Loading…';
+        }
+        setModelsStatus('Fetching available models from ' + provider + ' endpoint…');
+
+        try {
+          var payload = { provider: provider };
+          if (draftKey) payload.apiKey = draftKey;
+          if (hasDraftUrl) payload.baseUrl = draftUrl;
+          var data = await apiPost('/admin/api/models', payload);
+          if (seq !== modelFetchSeq || provider !== selectedAiProvider) return;
+          var models = Array.isArray(data.models) ? data.models : [];
+          fetchedModelsCache[cacheKey] = models;
+          currentFetchedModels = models;
+          if (models.length > 0 && !modelExplicitlySet && !models.some(function (m) { return m.id === selectedAiModelId; })) {
+            selectedAiModelId = models[0].id;
+          }
+          useCustomModelInput = false;
+          renderModelPicker();
+          if (models.length > 0) {
+            var suffix = data.truncated ? ' (showing first ' + models.length + ')' : '';
+            setModelsStatus('✓ Loaded ' + models.length + (models.length === 1 ? ' model' : ' models') + suffix + '.', 'var(--ok)');
+          } else {
+            setModelsStatus('Endpoint returned 0 models — enter a custom model ID below.');
+          }
+        } catch (err) {
+          if (seq !== modelFetchSeq || provider !== selectedAiProvider) return;
+          currentFetchedModels = [];
+          renderModelPicker();
+          setModelsStatus('✗ ' + err.message + ' — you can still enter a custom model ID.', 'var(--danger)');
+        } finally {
+          if (btn && seq === modelFetchSeq) {
+            btn.disabled = false;
+            btn.textContent = 'Fetch models';
+          }
+        }
       }
 
       function collectWorkerProviders(node, out) {
         if (!node || typeof node !== 'object' || Array.isArray(node)) return;
-        if (node.type === 'worker') {
+        if (node.type === 'worker' && node.model) {
           var p = splitModel(node.model).provider;
           if (MODEL_PLACEHOLDERS[p] && out.indexOf(p) === -1) out.push(p);
           return;
@@ -1616,64 +1849,40 @@ function renderDashboardPage(payload: {
         }
       }
 
-      function nodeHasExternalRunner(node) {
-        if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
-        if (node.type === 'self-hosted' || node.type === 'http' || node.type === 'github-actions') return true;
-        if (Array.isArray(node.providers)) {
-          for (var i = 0; i < node.providers.length; i++) {
-            if (nodeHasExternalRunner(node.providers[i])) return true;
+      function extractLegacyWorkerModel(raw) {
+        var obj;
+        try { obj = JSON.parse(raw || '{}'); } catch (_) { return ''; }
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+        if (obj.type === 'worker' && typeof obj.model === 'string' && obj.model.trim()) return obj.model.trim();
+        if (obj.type === 'cascade' && Array.isArray(obj.providers)) {
+          for (var i = 0; i < obj.providers.length; i++) {
+            var c = obj.providers[i];
+            if (c && typeof c === 'object' && c.type === 'worker' && typeof c.model === 'string' && c.model.trim()) {
+              return c.model.trim();
+            }
           }
         }
-        return false;
+        return '';
       }
 
-      function hasActiveExternalRunner() {
-        if (selectedMode === 'http' || selectedMode === 'self-hosted' || selectedMode === 'github-actions') return true;
-        if (selectedMode === 'worker') return false;
-        if (selectedMode === 'cascade') {
-          return Boolean(
-            document.getElementById('c-use-sh').checked ||
-            document.getElementById('c-use-http').checked ||
-            document.getElementById('c-use-gh').checked
-          );
-        }
-        if (selectedMode === 'custom') {
-          var raw = document.getElementById('f-provider-raw').value;
-          try {
-            lastCustomHasExternal = nodeHasExternalRunner(JSON.parse(raw || '{}'));
-          } catch (_) {}
-          return lastCustomHasExternal;
-        }
-        return false;
-      }
-
-      function getRunnerAiProviders() {
-        if (!hasActiveExternalRunner()) return [];
+      function getExtraAiProviders() {
         var out = [];
+        var primary = selectedAiProvider;
         var add = function (p) {
-          if (MODEL_PLACEHOLDERS[p] && out.indexOf(p) === -1) out.push(p);
+          if (MODEL_PLACEHOLDERS[p] && p !== primary && out.indexOf(p) === -1) out.push(p);
         };
-        var rp = document.getElementById('rr-provider').value || 'anthropic';
-        add(rp);
-        var ver = document.getElementById('rr-verify').value || 'blocking';
-        var vm = String(document.getElementById('rr-verify-model').value || '').trim();
+        var verEl = document.getElementById('rr-verify');
+        var ver = (verEl && verEl.value) || 'blocking';
+        var vmEl = document.getElementById('rr-verify-model');
+        var vm = String((vmEl && vmEl.value) || '').trim();
         if (ver !== 'off' && vm) add(splitModel(vm).provider);
-        var dia = document.getElementById('rr-diagram').value || 'off';
-        var dm = String(document.getElementById('rr-diagram-model').value || '').trim();
-        if (dia !== 'off' && dm) add(splitModel(dm).provider);
-        return out;
-      }
 
-      function getActiveAiProviders() {
-        if (selectedMode === 'worker') {
-          var wp = document.getElementById('w-provider').value || 'anthropic';
-          return MODEL_PLACEHOLDERS[wp] ? [wp] : ['anthropic'];
-        }
-        if (selectedMode === 'cascade') {
-          if (!document.getElementById('c-use-w').checked) return [];
-          var cp = document.getElementById('c-w-provider').value || 'anthropic';
-          return MODEL_PLACEHOLDERS[cp] ? [cp] : ['anthropic'];
-        }
+        var diaEl = document.getElementById('rr-diagram');
+        var dia = (diaEl && diaEl.value) || 'off';
+        var dmEl = document.getElementById('rr-diagram-model');
+        var dm = String((dmEl && dmEl.value) || '').trim();
+        if (dia !== 'off' && dm) add(splitModel(dm).provider);
+
         if (selectedMode === 'custom') {
           var raw = document.getElementById('f-provider-raw').value;
           try {
@@ -1681,13 +1890,12 @@ function renderDashboardPage(payload: {
             var found = [];
             collectWorkerProviders(parsed, found);
             lastCustomProviders = found;
-            lastCustomHasExternal = nodeHasExternalRunner(parsed);
-            return found;
-          } catch (_) {
-            return lastCustomProviders.slice();
+          } catch (_) {}
+          for (var i = 0; i < lastCustomProviders.length; i++) {
+            add(lastCustomProviders[i]);
           }
         }
-        return [];
+        return out;
       }
 
       function cloneObj(o) {
@@ -1701,12 +1909,9 @@ function renderDashboardPage(payload: {
           return { mode: 'custom', raw: JSON.stringify(obj, null, 2) };
         }
         if (obj.type === 'worker') {
-          var wm = splitModel(obj.model);
           return {
             mode: 'worker',
             base: cloneObj(obj),
-            provider: wm.provider,
-            model: wm.id,
             maxConcurrency: obj.maxConcurrency || 2,
             maxDiffKB: obj.maxDiffKB || 300
           };
@@ -1752,7 +1957,6 @@ function renderDashboardPage(payload: {
             if (child.type === 'github-actions') gh = child;
             if (child.type === 'worker') wk = child;
           }
-          var cwm = splitModel(wk && wk.model);
           return {
             mode: 'cascade',
             base: cloneObj(obj),
@@ -1766,15 +1970,13 @@ function renderDashboardPage(payload: {
             ghRepo: (gh && gh.repo) || '',
             ghConcurrency: (gh && gh.maxConcurrency) || 2,
             ghPool: Boolean(gh && gh.pool),
-            useW: Boolean(wk),
-            wProvider: cwm.provider,
-            wModel: cwm.id
+            useW: Boolean(wk)
           };
         }
         return { mode: 'custom', raw: JSON.stringify(obj, null, 2) };
       }
 
-      function buildProviderFromForm() {
+      function buildProviderFromForm(clearWorkerModel) {
         if (selectedMode === 'custom') {
           var raw = document.getElementById('f-provider-raw').value.trim();
           var parsed;
@@ -1786,7 +1988,7 @@ function renderDashboardPage(payload: {
           var wDiff = Math.max(10, parseInt(document.getElementById('w-maxdiff').value, 10) || 300);
           var wSpec = (originalProviderSpec && originalProviderSpec.type === 'worker') ? cloneObj(originalProviderSpec) : {};
           wSpec.type = 'worker';
-          wSpec.model = joinModel(document.getElementById('w-provider').value, document.getElementById('w-model').value);
+          if (clearWorkerModel) delete wSpec.model;
           wSpec.maxConcurrency = wConc;
           wSpec.maxDiffKB = wDiff;
           return JSON.stringify(wSpec);
@@ -1874,7 +2076,7 @@ function renderDashboardPage(payload: {
           if (document.getElementById('c-use-w').checked) {
             var cWkSpec = origWk ? cloneObj(origWk) : {};
             cWkSpec.type = 'worker';
-            cWkSpec.model = joinModel(document.getElementById('c-w-provider').value, document.getElementById('c-w-model').value);
+            if (clearWorkerModel) delete cWkSpec.model;
             list.push(cWkSpec);
           }
           if (!list.length) throw new Error('Select at least one runner in Automatic Fallback.');
@@ -1914,8 +2116,6 @@ function renderDashboardPage(payload: {
         document.getElementById('c-http-body').classList.toggle('hidden', !document.getElementById('c-use-http').checked);
         document.getElementById('c-gh-body').classList.toggle('hidden', !document.getElementById('c-use-gh').checked);
         document.getElementById('c-w-body').classList.toggle('hidden', !document.getElementById('c-use-w').checked);
-        var runnerPanel = document.getElementById('cfg-runner-runtime');
-        if (runnerPanel) runnerPanel.classList.toggle('hidden', !hasActiveExternalRunner());
         syncAiProviders();
       }
 
@@ -2118,6 +2318,7 @@ function renderDashboardPage(payload: {
         keyInput.addEventListener('input', function () {
           draftAiKeys[item.provider] = keyInput.value;
           setDirty(true);
+          if (item.provider === selectedAiProvider) scheduleAutoFetchModels(item.provider);
         });
         keyRow.appendChild(keyInput);
 
@@ -2161,6 +2362,7 @@ function renderDashboardPage(payload: {
         epInput.addEventListener('input', function () {
           draftAiUrls[item.provider] = epInput.value;
           setDirty(true);
+          if (item.provider === selectedAiProvider) scheduleAutoFetchModels(item.provider);
         });
         epWrap.appendChild(epLabel);
         epWrap.appendChild(epInput);
@@ -2205,7 +2407,17 @@ function renderDashboardPage(payload: {
           delete expandedEndpoints[item.provider];
           delete draftAiKeys[item.provider];
           delete draftAiUrls[item.provider];
+          fetchedModelsCache = {};
           renderAiProviders();
+          if (item.provider === selectedAiProvider) {
+            currentFetchedModels = [];
+            renderModelPicker();
+            if (canAutoFetchModels(selectedAiProvider)) {
+              fetchAvailableModels({ silent: true });
+            } else {
+              setModelsStatus('API key removed. Enter a key to load available models.');
+            }
+          }
           showBanner('Removed saved API key for ' + item.label + '.', false);
         } catch (err) {
           showBanner(err.message, true);
@@ -2215,16 +2427,10 @@ function renderDashboardPage(payload: {
       }
 
       function renderAiProviders() {
-        var slots = {
-          worker: document.getElementById('worker-ai-creds'),
-          cascade: document.getElementById('cascade-ai-creds'),
-          custom: document.getElementById('custom-ai-creds')
-        };
-        var runnerSlot = document.getElementById('runner-ai-creds');
-        Object.keys(slots).forEach(function (k) {
-          if (slots[k]) clearChildren(slots[k]);
-        });
-        if (runnerSlot) clearChildren(runnerSlot);
+        var primarySlot = document.getElementById('ai-primary-creds');
+        var extraSlot = document.getElementById('ai-extra-creds');
+        if (primarySlot) clearChildren(primarySlot);
+        if (extraSlot) clearChildren(extraSlot);
 
         var cfg = state.config || {};
         var eff = cfg.effective || {};
@@ -2232,20 +2438,17 @@ function renderDashboardPage(payload: {
         var byProvider = {};
         items.forEach(function (it) { byProvider[it.provider] = it; });
 
-        var activeProviders = getActiveAiProviders();
-        var runnerProviders = getRunnerAiProviders();
-        renderedAiSignature = selectedMode + '|' + activeProviders.join(',') + '|' + runnerProviders.join(',');
-        var targetSlot = slots[selectedMode];
-        if (targetSlot) {
-          activeProviders.forEach(function (p) {
-            if (byProvider[p]) targetSlot.appendChild(buildAiCard(byProvider[p], eff));
-          });
+        var extraProviders = getExtraAiProviders();
+        renderedAiSignature = selectedAiProvider + '|' + extraProviders.join(',');
+        var allRendered = [];
+        if (primarySlot && byProvider[selectedAiProvider]) {
+          primarySlot.appendChild(buildAiCard(byProvider[selectedAiProvider], eff));
+          allRendered.push(selectedAiProvider);
         }
-        var allRendered = activeProviders.slice();
-        if (runnerSlot) {
-          runnerProviders.forEach(function (p) {
+        if (extraSlot) {
+          extraProviders.forEach(function (p) {
             if (allRendered.indexOf(p) === -1 && byProvider[p]) {
-              runnerSlot.appendChild(buildAiCard(byProvider[p], eff));
+              extraSlot.appendChild(buildAiCard(byProvider[p], eff));
               allRendered.push(p);
             }
           });
@@ -2294,7 +2497,7 @@ function renderDashboardPage(payload: {
       }
 
       function syncAiProviders() {
-        var sig = selectedMode + '|' + getActiveAiProviders().join(',') + '|' + getRunnerAiProviders().join(',');
+        var sig = selectedAiProvider + '|' + getExtraAiProviders().join(',');
         if (sig !== renderedAiSignature) renderAiProviders();
       }
 
@@ -2361,11 +2564,8 @@ function renderDashboardPage(payload: {
         var pf = parseProviderToForm(raw);
         originalProviderSpec = pf.base || null;
         document.getElementById('f-provider-raw').value = pf.raw || raw;
-        document.getElementById('w-provider').value = pf.mode === 'worker' ? pf.provider : 'anthropic';
-        document.getElementById('w-model').value = pf.mode === 'worker' ? pf.model : 'claude-sonnet-5-5';
         document.getElementById('w-concurrency').value = String(pf.mode === 'worker' ? pf.maxConcurrency : 2);
         document.getElementById('w-maxdiff').value = String(pf.mode === 'worker' ? pf.maxDiffKB : 300);
-        updateModelPlaceholder('w-provider', 'w-model');
 
         document.getElementById('http-url').value = pf.mode === 'http' ? pf.url : '';
         document.getElementById('http-concurrency').value = String(pf.mode === 'http' ? pf.maxConcurrency : 2);
@@ -2393,9 +2593,6 @@ function renderDashboardPage(payload: {
         document.getElementById('c-gh-concurrency').value = String(pf.mode === 'cascade' ? pf.ghConcurrency : 2);
         document.getElementById('c-gh-pool').checked = pf.mode === 'cascade' ? pf.ghPool : true;
         document.getElementById('c-use-w').checked = pf.mode === 'cascade' ? pf.useW : true;
-        document.getElementById('c-w-provider').value = pf.mode === 'cascade' ? pf.wProvider : 'anthropic';
-        document.getElementById('c-w-model').value = pf.mode === 'cascade' ? pf.wModel : 'claude-sonnet-5-5';
-        updateModelPlaceholder('c-w-provider', 'c-w-model');
         selectMode(fallbackToWorker && pf.mode === 'custom' ? 'worker' : pf.mode);
       }
 
@@ -2643,14 +2840,15 @@ function renderDashboardPage(payload: {
         if (ownerAddEl) ownerAddEl.value = '';
         loadAllowedOwners(eff.ALLOWED_OWNERS || '');
 
-        var rm = splitModel(eff.REVIEW_MODEL || 'anthropic:claude-sonnet-5-5');
-        var rrProv = document.getElementById('rr-provider');
-        var rrMod = document.getElementById('rr-model');
-        if (rrProv && rrMod) {
-          rrProv.value = rm.provider;
-          rrMod.value = rm.id;
-          updateModelPlaceholder('rr-provider', 'rr-model');
-        }
+        var effectiveModelStr = String(eff.REVIEW_MODEL || '').trim() || extractLegacyWorkerModel(eff.PROVIDER) || 'anthropic:claude-sonnet-5-5';
+        var pm = splitModel(effectiveModelStr);
+        selectedAiProvider = pm.provider;
+        selectedAiModelId = pm.id;
+        modelExplicitlySet = true;
+        useCustomModelInput = false;
+        var aiProvEl = document.getElementById('ai-provider');
+        if (aiProvEl) aiProvEl.value = selectedAiProvider;
+
         var rrVer = document.getElementById('rr-verify');
         if (rrVer) rrVer.value = eff.REVIEW_VERIFY || 'blocking';
         var rrVerMod = document.getElementById('rr-verify-model');
@@ -2665,6 +2863,18 @@ function renderDashboardPage(payload: {
 
         applyProviderForm(eff.PROVIDER || '{"type":"worker"}', false);
         syncConditionalPanels();
+        renderAiProviders();
+        currentFetchedModels = fetchedModelsCache[modelCacheKey(selectedAiProvider)] || [];
+        renderModelPicker();
+        if (canAutoFetchModels(selectedAiProvider)) {
+          fetchAvailableModels({ silent: true });
+        } else {
+          setModelsStatus(
+            selectedAiProvider === 'compatible'
+              ? 'Enter your API key and HTTPS endpoint URL to automatically load available models.'
+              : 'Enter your API key to automatically load available models, or type a custom model ID.'
+          );
+        }
         providerDirty = false;
         setDirty(false);
       }
@@ -4251,32 +4461,89 @@ function renderDashboardPage(payload: {
         setDirty(true);
       });
 
-      document.getElementById('w-provider').addEventListener('change', function () {
-        handleProviderSelectChange('w-provider', 'w-model');
-      });
-      document.getElementById('c-w-provider').addEventListener('change', function () {
-        handleProviderSelectChange('c-w-provider', 'c-w-model');
-      });
-      var rrProvEl = document.getElementById('rr-provider');
-      if (rrProvEl) {
-        rrProvEl.addEventListener('change', function () {
-          var p = rrProvEl.value;
-          var inp = document.getElementById('rr-model');
-          if (inp && isDefaultModelName(inp.value)) inp.value = MODEL_PLACEHOLDERS[p] || '';
-          updateModelPlaceholder('rr-provider', 'rr-model');
-          setDirty(true);
-          syncAiProviders();
+      var aiProvEl = document.getElementById('ai-provider');
+      if (aiProvEl) {
+        aiProvEl.addEventListener('change', function () {
+          var nextP = aiProvEl.value || 'anthropic';
+          if (nextP !== selectedAiProvider) {
+            selectedAiProvider = nextP;
+            selectedAiModelId = MODEL_PLACEHOLDERS[nextP] || '';
+            modelExplicitlySet = false;
+            useCustomModelInput = false;
+            currentFetchedModels = fetchedModelsCache[modelCacheKey(nextP)] || [];
+            setDirty(true);
+            renderAiProviders();
+            renderModelPicker();
+            if (canAutoFetchModels(nextP)) {
+              fetchAvailableModels({ silent: true });
+            } else {
+              setModelsStatus(
+                nextP === 'compatible'
+                  ? 'Enter your API key and HTTPS endpoint URL to automatically load available models.'
+                  : 'Enter your API key to automatically load available models, or type a custom model ID.'
+              );
+            }
+          }
         });
       }
 
-      ['w-model', 'w-concurrency', 'w-maxdiff', 'http-url', 'http-concurrency', 'http-timeout', 'sh-offline', 'gh-repo', 'gh-workflow', 'gh-ref', 'gh-concurrency', 'gh-pool', 'gh-pool-idle', 'gh-pool-min', 'c-after', 'c-use-sh', 'c-sh-offline', 'c-use-http', 'c-http-url', 'c-http-concurrency', 'c-use-gh', 'c-gh-repo', 'c-gh-concurrency', 'c-gh-pool', 'c-use-w', 'c-w-model', 'f-provider-raw'].forEach(function (id) {
+      var aiModelSel = document.getElementById('ai-model-select');
+      if (aiModelSel) {
+        aiModelSel.addEventListener('change', function () {
+          var val = String(aiModelSel.value || '');
+          var custom = document.getElementById('ai-model-custom');
+          if (val === CUSTOM_MODEL_VALUE) {
+            useCustomModelInput = true;
+            if (custom) {
+              custom.classList.remove('hidden');
+              if (typeof custom.focus === 'function') custom.focus();
+            }
+          } else {
+            useCustomModelInput = false;
+            selectedAiModelId = val;
+            modelExplicitlySet = true;
+            if (custom) {
+              custom.value = val;
+              custom.classList.add('hidden');
+            }
+            setDirty(true);
+          }
+        });
+      }
+
+      var aiModelCustom = document.getElementById('ai-model-custom');
+      if (aiModelCustom) {
+        var onCustomModel = function () {
+          selectedAiModelId = String(aiModelCustom.value || '').trim();
+          modelExplicitlySet = true;
+          setDirty(true);
+        };
+        aiModelCustom.addEventListener('input', onCustomModel);
+        aiModelCustom.addEventListener('change', onCustomModel);
+      }
+
+      var aiModelFilter = document.getElementById('ai-model-filter');
+      if (aiModelFilter) {
+        aiModelFilter.addEventListener('input', function () {
+          renderModelPicker();
+        });
+      }
+
+      var fetchModelsBtn = document.getElementById('btn-fetch-models');
+      if (fetchModelsBtn) {
+        fetchModelsBtn.addEventListener('click', function () {
+          fetchAvailableModels({ force: true });
+        });
+      }
+
+      ['w-concurrency', 'w-maxdiff', 'http-url', 'http-concurrency', 'http-timeout', 'sh-offline', 'gh-repo', 'gh-workflow', 'gh-ref', 'gh-concurrency', 'gh-pool', 'gh-pool-idle', 'gh-pool-min', 'c-after', 'c-use-sh', 'c-sh-offline', 'c-use-http', 'c-http-url', 'c-http-concurrency', 'c-use-gh', 'c-gh-repo', 'c-gh-concurrency', 'c-gh-pool', 'c-use-w', 'f-provider-raw'].forEach(function (id) {
         var el = document.getElementById(id);
         if (!el) return;
         el.addEventListener('input', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
         el.addEventListener('change', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
       });
 
-      ['rr-model', 'rr-verify', 'rr-verify-model', 'rr-diagram', 'rr-diagram-model', 'rr-max-steps'].forEach(function (id) {
+      ['rr-verify', 'rr-verify-model', 'rr-diagram', 'rr-diagram-model', 'rr-max-steps'].forEach(function (id) {
         var el = document.getElementById(id);
         if (!el) return;
         el.addEventListener('input', function () { syncAiProviders(); setDirty(true); });
@@ -4487,13 +4754,14 @@ function renderDashboardPage(payload: {
           patch.WEEKLY_DIGEST = vWeeklyDigest;
         }
 
-        var rrProv = document.getElementById('rr-provider');
-        var rrMod = document.getElementById('rr-model');
-        if (rrProv && rrMod) {
-          var vRunnerModel = joinModel(rrProv.value, rrMod.value);
-          var effRm = splitModel(eff.REVIEW_MODEL || 'anthropic:claude-sonnet-5-5');
-          if (vRunnerModel !== joinModel(effRm.provider, effRm.id)) {
-            patch.REVIEW_MODEL = vRunnerModel;
+        var legacyWorkerModel = extractLegacyWorkerModel(eff.PROVIDER);
+        var effPrimaryStr = String(eff.REVIEW_MODEL || '').trim() || legacyWorkerModel || 'anthropic:claude-sonnet-5-5';
+        var effPm = splitModel(effPrimaryStr);
+        var vPrimaryModel = joinModel(selectedAiProvider, getPrimaryModelId());
+        if (vPrimaryModel !== joinModel(effPm.provider, effPm.id)) {
+          patch.REVIEW_MODEL = vPrimaryModel;
+          if (legacyWorkerModel && selectedMode !== 'custom') {
+            providerDirty = true;
           }
         }
         var rrVer = document.getElementById('rr-verify');
@@ -4520,13 +4788,16 @@ function renderDashboardPage(payload: {
         if (providerDirty) {
           var builtProvider;
           try {
-            builtProvider = buildProviderFromForm();
+            builtProvider = buildProviderFromForm(Boolean(patch.REVIEW_MODEL));
           } catch (err) {
             showBanner(err.message, true);
             return;
           }
           if (normProvider(builtProvider) !== normProvider(eff.PROVIDER)) {
             patch.PROVIDER = builtProvider;
+            if (!patch.REVIEW_MODEL && !String(eff.REVIEW_MODEL || '').trim() && legacyWorkerModel && !extractLegacyWorkerModel(builtProvider)) {
+              patch.REVIEW_MODEL = vPrimaryModel;
+            }
           }
         }
 
@@ -4572,6 +4843,7 @@ function renderDashboardPage(payload: {
             if (aiData.aiSecrets) state.aiSecrets = aiData.aiSecrets;
             draftAiKeys = {};
             draftAiUrls = {};
+            fetchedModelsCache = {};
             aiSaved = true;
           }
           if (hasSettingsChanges) {
@@ -4583,7 +4855,6 @@ function renderDashboardPage(payload: {
             analyticsState.loaded = false;
           }
           renderConfigForm();
-          renderAiProviders();
           showBanner('Settings saved and applied.', false);
         } catch (err) {
           if (aiSaved) renderAiProviders();
@@ -4604,9 +4875,9 @@ function renderDashboardPage(payload: {
           expandedEndpoints = {};
           draftAiKeys = {};
           draftAiUrls = {};
+          fetchedModelsCache = {};
           pendingHttpRunnerToken = null;
           renderConfigForm();
-          renderAiProviders();
           showBanner('All settings reset to defaults.', false);
         } catch (err) {
           showBanner(err.message, true);
@@ -4627,10 +4898,10 @@ function renderDashboardPage(payload: {
           expandedEndpoints = {};
           draftAiKeys = {};
           draftAiUrls = {};
+          fetchedModelsCache = {};
           renderStatus();
           renderSystem();
           renderConfigForm();
-          renderAiProviders();
           showBanner('Refreshed.', false);
         } catch (err) {
           showBanner(err.message, true);
@@ -4657,7 +4928,6 @@ function renderDashboardPage(payload: {
       renderStatus();
       renderSystem();
       renderConfigForm();
-      renderAiProviders();
     })();
   </script>
 </body></html>`;
@@ -4949,6 +5219,7 @@ export async function handleAdmin(
   if (
     path === '/admin/api/settings' ||
     path === '/admin/api/ai-secrets' ||
+    path === '/admin/api/models' ||
     path === '/admin/api/verify-http-runner' ||
     path === '/admin/api/reset' ||
     path === '/admin/api/reconcile' ||
@@ -4964,6 +5235,7 @@ export async function handleAdmin(
     if (
       path === '/admin/api/settings' ||
       path === '/admin/api/ai-secrets' ||
+      path === '/admin/api/models' ||
       path === '/admin/api/verify-http-runner' ||
       path === '/admin/api/analytics/backfill' ||
       path === '/admin/api/analytics/digest'
@@ -4985,6 +5257,24 @@ export async function handleAdmin(
     }
     const csrf = headerCsrf || (typeof bodyObj.csrf === 'string' ? bodyObj.csrf : '');
     if (!safeEqual(csrf, expectedCsrf)) return jsonResponse({ error: 'invalid csrf token' }, 403);
+
+    if (path === '/admin/api/models') {
+      const modelsPayload: Record<string, unknown> = {
+        provider: typeof bodyObj.provider === 'string' ? bodyObj.provider : '',
+      };
+      if (typeof bodyObj.apiKey === 'string') modelsPayload.apiKey = bodyObj.apiKey;
+      if (typeof bodyObj.baseUrl === 'string') modelsPayload.baseUrl = bodyObj.baseUrl;
+      const modelsRes = await hub.fetch('https://hub/admin/models', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(modelsPayload),
+      });
+      const text = await modelsRes.text();
+      return new Response(text, {
+        status: modelsRes.status,
+        headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+      });
+    }
 
     if (path === '/admin/api/verify-http-runner') {
       const verifyRes = await hub.fetch('https://hub/admin/verify-http-runner', {
