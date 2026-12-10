@@ -9,6 +9,7 @@ import {
   composeDiagramComment,
   webBaseFromApi,
 } from '../../core/diagram-shared.ts';
+import { composeMermaidComment, type ValidatedMermaidBundle } from '../../core/mermaid.ts';
 import type { DiagramBundle } from '../../core/types.ts';
 import { GitHubAppError, type GitHubApp } from './github.ts';
 
@@ -340,4 +341,51 @@ export async function publishDiagram({
   });
   const comment = await upsertStickyComment({ app, token: commentToken, repo, pr, bot, body });
   return { ...published, ...comment, branch: safeBranch };
+}
+
+export interface PublishMermaidDiagramOptions {
+  app: GitHubApp;
+  inst: number;
+  repo: string;
+  pr: number;
+  bot: string;
+  bundle: ValidatedMermaidBundle;
+}
+
+export interface MermaidPublishResult {
+  skipped?: string;
+  commentId?: number;
+  commentUrl?: string;
+}
+
+/**
+ * Publishes native GitHub Mermaid diagrams to the PR sticky comment.
+ * Unlike Archify asset publishing, this requires NO orphan branch and NO `contents: write` permission.
+ */
+export async function publishMermaidDiagram({
+  app,
+  inst,
+  repo,
+  pr,
+  bot,
+  bundle,
+}: PublishMermaidDiagramOptions): Promise<MermaidPublishResult> {
+  if (!bundle.diagrams.length) return { skipped: 'no valid mermaid diagrams' };
+
+  const { token: commentToken } = await app.installationToken(inst, repo, undefined, {
+    pull_requests: 'write',
+    issues: 'write',
+    metadata: 'read',
+  });
+
+  // Revision fence: do not post to a closed PR or overwrite a newer push's sticky diagram.
+  const prInfo = await app.request<{ state?: string; head?: { sha?: string } }>('GET', `/repos/${repo}/pulls/${pr}`, { token: commentToken });
+  if (prInfo?.state !== 'open') return { skipped: 'closed' };
+  if (prInfo?.head?.sha && prInfo.head.sha !== bundle.head) {
+    return { skipped: 'superseded by a newer head' };
+  }
+
+  const body = composeMermaidComment(bundle);
+  const comment = await upsertStickyComment({ app, token: commentToken, repo, pr, bot, body });
+  return comment;
 }

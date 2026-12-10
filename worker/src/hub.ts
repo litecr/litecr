@@ -5,9 +5,9 @@ import { GitHubApp } from './github.ts';
 import {
   buildProvider,
   GitHubActions,
+  InWorker,
   type CascadeStage,
   type HttpRunner,
-  type InWorker,
   type ProviderNode,
   type SchedulableTask,
 } from './providers.ts';
@@ -58,11 +58,17 @@ import {
   type EncryptedAiSecretsMap,
   type EncryptedSecretEnvelope,
 } from './secrets.ts';
-import { reviewWithModel, reviewWithModelWithUsage, type ModelEnv } from './llm.ts';
+import type { ModelEnv } from './llm.ts';
 import { fetchProviderModels, resolveModelListCredentials } from './models.ts';
 import { DEFAULT_REVIEW_MODEL, scopeModelEnv } from '../../core/llm.ts';
 import type { RunnerRuntimeConfig } from '../../core/types.ts';
 import { publishDiagram } from './assets.ts';
+import {
+  advanceWorkerRunStage,
+  runWorkerThreadReview,
+  type WorkerReviewConfig,
+  type WorkerRunState,
+} from './worker-runner.ts';
 import {
   backfillAnalyticsFromGitHub,
   initAnalyticsSchema,
@@ -74,32 +80,22 @@ import {
 import type { PrLifecycleEvent } from './events.ts';
 import {
   buildWeeklyDigest,
-  detectCodingAgent,
   normalizeVerdict,
   sanitizeReviewRoundMetrics,
   type AnalyticsDigestReport,
 } from '../../core/metrics.ts';
 import { github } from '../../core/github.ts';
-import { runReviewTask, runControlTask } from '../../core/task.ts';
-import { buildDiffPrompt, buildThreadDiffPrompt, THREAD_SCHEMA } from '../../core/prompt.ts';
-import { runThreadTask, threadText } from '../../core/thread.ts';
-import { previousSection, BASE_MERGED_NOTE } from '../../core/history.ts';
-import { formatLinkedIssues } from '../../core/issues.ts';
+import { runControlTask } from '../../core/task.ts';
 import {
-  filterDiff,
-  matchPathInstructions,
-  formatPathInstructions,
   parseCommand,
   lastPauseMarkerInfo,
   controlHandledInComments,
   isControlSuperseded,
 } from '../../core/repo-config.ts';
 import type {
-  ModelReviewOutput,
   TaskExecutionResult,
   TaskPayload,
   TaskTrigger,
-  ThreadModelOutput,
   Verdict,
 } from '../../core/types.ts';
 
@@ -113,6 +109,7 @@ const CLAIM_MS = 10 * 60 * 1000;        // a dispatched workflow that never clai
 const ORPHAN_MS = 2 * 60 * 1000;        // a task whose self-hosted runner dropped and did not come back is re-offered
 const POOL_ORPHAN_MS = 30 * 1000;       // ephemeral Actions pool VMs rarely reconnect after dropping
 const TICK_MS = 15 * 1000;              // alarm cadence while tasks are pending or assigned
+const WORKER_STAGE_DELAY_MS = 50;       // near-immediate alarm hop between staged in-Worker review phases
 const KEEP_MS = 14 * 24 * 3600 * 1000;  // finished tasks are kept this long
 const APP_OWNER_TTL_MS = 24 * 3600 * 1000; // cached GET /app owner login for default ALLOWED_OWNERS
 const TERMINAL: readonly TaskState[] = ['done', 'skipped', 'failed'];
@@ -411,6 +408,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS pool_boots (id TEXT PRIMARY KEY, provider TEXT NOT NULL, started_at INTEGER NOT NULL)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS worker_runs (task_id INTEGER PRIMARY KEY, state_json TEXT NOT NULL, updated_at INTEGER NOT NULL)');
     initAnalyticsSchema(this.sql);
     this.overrides = this.loadOverrides();
     this.cfg = settings(env, this.overrides);
@@ -1693,144 +1691,117 @@ export class Hub extends DurableObject<WorkerEnv> {
   }
 
   // ---------- in-Worker reviews ----------
+  workerReviewConfig(p: InWorker): WorkerReviewConfig {
+    return {
+      bot: this.cfg.bot,
+      botLogin: `${this.cfg.bot}[bot]`,
+      command: this.cfg.command,
+      authors: this.cfg.authors,
+      api: this.cfg.api,
+      via: 'worker',
+      model: p.model,
+      maxDiffBytes: p.maxDiffBytes,
+      maxSteps: this.cfg.reviewMaxSteps || 10,
+      verifyMode: this.cfg.reviewVerify,
+      verifyModel: this.cfg.reviewVerifyModel,
+      diagramMode: this.cfg.reviewDiagram,
+      diagramModel: this.cfg.reviewDiagramModel,
+      diagramsEnabled: this.cfg.diagrams,
+    };
+  }
+
   async reviewInWorker(t: LoadedTask, path: string, p: InWorker): Promise<void> {
     this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: Date.now(), claimed_at: null, orphan_at: null });
     const attempt = t.attempts;
-    const run = (async () => {
-      let res: TaskExecutionResult;
+    const config = this.workerReviewConfig(p);
+
+    if (t.trigger === 'thread') {
+      // Thread follow-ups are lightweight and finish in a single invocation with read-only GitHub API tools.
+      const run = (async () => {
+        let res: TaskExecutionResult;
+        try {
+          const token = await this.tokenFor(t);
+          const gh = github({ token, api: this.cfg.api, userAgent: this.cfg.bot });
+          res = await runWorkerThreadReview(
+            { ...this.taskBody(t), id: t.id },
+            { gh, modelEnv: this.modelEnv(), config, attempt: `${t.id}.${attempt}` },
+          );
+        } catch (e) { res = { status: 'failed', reason: e instanceof Error ? e.message : String(e) }; }
+        await this.result(t.id, { ...res, attempt }, row => row.provider === path);
+      })();
+      this.ctx.waitUntil(run);
+      return;
+    }
+
+    // PR reviews run through a persisted DO alarm state machine (prepare -> review -> verify -> diagram -> publish)
+    // so each stage gets a fresh CPU and subrequest budget on Cloudflare Workers Free Plan.
+    const initialState: WorkerRunState = {
+      taskId: t.id,
+      providerPath: path,
+      attempt,
+      stage: 'prepare',
+      task: { ...this.taskBody(t), id: t.id },
+    };
+    this.sql.exec(
+      'INSERT OR REPLACE INTO worker_runs (task_id, state_json, updated_at) VALUES (?, ?, ?)',
+      t.id,
+      JSON.stringify(initialState),
+      Date.now(),
+    );
+    await this.schedule();
+  }
+
+  async stepWorkerRuns(): Promise<void> {
+    const rows = this.sql.exec<{ task_id: number; state_json: string; updated_at: number }>(
+      'SELECT task_id, state_json, updated_at FROM worker_runs ORDER BY updated_at ASC',
+    ).toArray();
+    for (const row of rows) {
+      let state: WorkerRunState;
       try {
+        state = JSON.parse(row.state_json) as WorkerRunState;
+      } catch {
+        this.sql.exec('DELETE FROM worker_runs WHERE task_id = ?', row.task_id);
+        continue;
+      }
+      const taskRow = this.sql.exec<TaskRow>('SELECT * FROM tasks WHERE id = ?', state.taskId).toArray()[0];
+      const t = taskRow ? this.load(taskRow) : null;
+      const node = t ? this.nodeAt(t.provider) : null;
+      if (!t || t.state !== 'assigned' || t.provider !== state.providerPath || t.attempts !== state.attempt || !(node instanceof InWorker)) {
+        this.sql.exec('DELETE FROM worker_runs WHERE task_id = ?', row.task_id);
+        continue;
+      }
+
+      // Advance exactly one stage per alarm invocation to stay within Free Plan CPU/subrequest budgets.
+      try {
+        const inst = t.installation_id || await this.app.repoInstallation(t.repo);
         const token = await this.tokenFor(t);
         const gh = github({ token, api: this.cfg.api, userAgent: this.cfg.bot });
-        const config = {
-          bot: this.cfg.bot,
-          botLogin: `${this.cfg.bot}[bot]`,
-          command: this.cfg.command,
-          authors: this.cfg.authors,
-          api: this.cfg.api,
-          via: 'worker',
-          model: p.model,
-        };
-        const asText = (d: unknown): string => (typeof d === 'string' ? d : JSON.stringify(d));
-        if (t.trigger === 'thread') {
-          res = await runThreadTask({ ...this.taskBody(t), id: t.id }, {
-            gh,
-            config,
-            attempt: `${t.id}.${attempt}`,
-            produce: async ctx => {
-              const diff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true })).slice(0, p.maxDiffBytes / 2);
-              const file = await gh('GET', `/repos/${t.repo}/contents/${ctx.path.split('/').map(encodeURIComponent).join('/')}?ref=${ctx.pr.head.sha}`, { accept: 'application/vnd.github.raw', raw: true })
-                .then(asText, () => null);
-              return reviewWithModel<ThreadModelOutput>({
-                env: this.modelEnv(),
-                model: p.model,
-                schema: THREAD_SCHEMA,
-                prompt: buildThreadDiffPrompt({
-                  bot: this.cfg.bot,
-                  repo: t.repo,
-                  pr: ctx.pr,
-                  head: ctx.pr.head.sha,
-                  path: ctx.path,
-                  line: ctx.line,
-                  thread: threadText(ctx),
-                  file: file == null ? null : file.slice(0, p.maxDiffBytes / 2),
-                  diff,
-                }),
-              });
-            },
-          });
+        const config = this.workerReviewConfig(node);
+        const outcome = await advanceWorkerRunStage(state, {
+          gh,
+          app: this.app,
+          inst,
+          modelEnv: this.modelEnv(),
+          config,
+        });
+        if (outcome.done) {
+          this.sql.exec('DELETE FROM worker_runs WHERE task_id = ?', row.task_id);
+          await this.result(t.id, { ...outcome.result, attempt: state.attempt }, r => r.provider === state.providerPath);
         } else {
-          res = await runReviewTask({ ...this.taskBody(t), id: t.id }, {
-            gh,
-            config,
-            attempt: `${t.id}.${attempt}`,
-            produce: async (pr, previous, repoConfig, linkedIssues) => {
-              const rawDiff = asText(await gh('GET', `/repos/${t.repo}/pulls/${t.pr}`, { accept: 'application/vnd.github.diff', raw: true }));
-              const filtered = filterDiff(rawDiff, repoConfig?.path_filters);
-              if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
-                return { skipped: 'all changed files excluded by path_filters', allExcluded: filtered.excludedFiles.length };
-              }
-              let diff = filtered.diff;
-              const truncated = diff.length > p.maxDiffBytes;
-              if (truncated) diff = diff.slice(0, p.maxDiffBytes);
-              // What changed since the bot's previous review, only when that commit is still an ancestor of the head
-              // (after a rebase, compare would diff from the old fork point instead).
-              let since: string | null = null;
-              let rewritten = false;
-              let baseMerged = false;
-              let sinceFilteredOut = false;
-              if (previous?.lastSha && previous.lastSha !== pr.head.sha) {
-                const url = `/repos/${t.repo}/compare/${previous.lastSha}...${pr.head.sha}`;
-                const cmp = await gh<{ status?: string }>('GET', url).catch(() => null);
-                rewritten = cmp?.status === 'diverged' || cmp?.status === 'behind'; // a failed call is only "not available"
-                if (cmp?.status === 'ahead') {
-                  // A merge of the base branch in between would bring the base's changes into that diff.
-                  const mb = (sha: string): Promise<string | undefined> =>
-                    gh<{ merge_base_commit?: { sha?: string } }>('GET', `/repos/${t.repo}/compare/${pr.base.sha}...${sha}`)
-                      .then(c => c?.merge_base_commit?.sha, () => undefined);
-                  const [oldBase, newBase] = await Promise.all([mb(previous.lastSha), mb(pr.head.sha)]);
-                  if (oldBase && newBase && oldBase !== newBase) baseMerged = true;
-                  else if (oldBase && newBase) {
-                    const rawSince = await gh('GET', url, { accept: 'application/vnd.github.diff', raw: true }).then(asText, () => null);
-                    if (rawSince != null) {
-                      const fs = filterDiff(rawSince, repoConfig?.path_filters);
-                      if (rawSince.trim() && !fs.diff.trim() && fs.excludedFiles.length) sinceFilteredOut = true;
-                      else since = fs.diff;
-                    }
-                  }
-                }
-              }
-              // Both diffs share one budget: the since-last diff gets what the full diff left, and the model is
-              // told when it was cut (it is left out when nothing is left).
-              let sinceCut = false;
-              let sinceNote: string | null = baseMerged
-                ? BASE_MERGED_NOTE
-                : sinceFilteredOut
-                  ? 'Changes since the last review only touched files excluded by path_filters.'
-                  : null;
-              if (since && since.length > p.maxDiffBytes - diff.length) {
-                const room = p.maxDiffBytes - diff.length;
-                if (room < 2048) { since = null; sinceNote = 'The diff since then did not fit in this prompt; judge earlier findings against the full diff.'; }
-                else { since = since.slice(0, room); sinceCut = true; }
-              }
-              const prev = previousSection(previous, {
-                head: pr.head.sha,
-                sinceNote,
-                rewritten,
-                sinceDiff: since ? `the <since-last-review> block below${sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}` : null,
-              });
-              const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
-              const commitsPromise = gh<Array<{ commit?: { message?: string } }>>('GET', `/repos/${t.repo}/pulls/${t.pr}/commits?per_page=100`).catch(() => null);
-              const reviewStart = Date.now();
-              const { output: out, usage } = await reviewWithModelWithUsage<ModelReviewOutput>({
-                env: this.modelEnv(),
-                model: p.model,
-                prompt: buildDiffPrompt({
-                  bot: this.cfg.bot,
-                  repo: t.repo,
-                  pr,
-                  diff,
-                  truncated,
-                  previous: prev,
-                  since,
-                  pathInstructions,
-                  linkedIssues: formatLinkedIssues(linkedIssues, t.repo),
-                  excludedFiles: filtered.excludedFiles.length,
-                }),
-              });
-              const reviewMs = Date.now() - reviewStart;
-              const commits = await commitsPromise;
-              const commitMessages = Array.isArray(commits)
-                ? commits.map(c => c?.commit?.message || '').filter(Boolean)
-                : [];
-              const aiAgent = detectCodingAgent(commitMessages, pr.user?.login);
-              return { diff, ...out, usage, stages: { reviewMs, verifyMs: 0, diagramMs: 0 }, aiAgent };
-            },
-          });
+          this.sql.exec(
+            'INSERT OR REPLACE INTO worker_runs (task_id, state_json, updated_at) VALUES (?, ?, ?)',
+            state.taskId,
+            JSON.stringify(outcome.state),
+            Date.now(),
+          );
         }
-      } catch (e) { res = { status: 'failed', reason: e instanceof Error ? e.message : String(e) }; }
-      await this.result(t.id, { ...res, attempt }, row => row.provider === path);
-    })();
-    this.ctx.waitUntil(run);
+      } catch (e) {
+        this.sql.exec('DELETE FROM worker_runs WHERE task_id = ?', row.task_id);
+        const reason = e instanceof Error ? e.message : String(e);
+        await this.result(t.id, { status: 'failed', reason, attempt: state.attempt }, r => r.provider === state.providerPath);
+      }
+      return;
+    }
   }
 
   // ---------- results ----------
@@ -2024,15 +1995,18 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   // ---------- timers ----------
   async schedule(): Promise<void> {
+    const workerRuns = this.sql.exec<CountRow>('SELECT COUNT(*) AS n FROM worker_runs').one().n;
     const busy = this.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'assigned')`).one().n;
     const booting = this.sql.exec<CountRow>('SELECT COUNT(*) AS n FROM pool_boots').one().n;
-    const want = Date.now() + (busy || booting ? TICK_MS : 24 * 3600 * 1000);
+    const delay = workerRuns ? WORKER_STAGE_DELAY_MS : (busy || booting ? TICK_MS : 24 * 3600 * 1000);
+    const want = Date.now() + delay;
     const cur = await this.ctx.storage.getAlarm();
     if (!cur || cur > want) await this.ctx.storage.setAlarm(want);
   }
 
   override async alarm(): Promise<void> {
     const now = Date.now();
+    await this.stepWorkerRuns();
     for (const boot of this.sql.exec<PoolBootRow>('SELECT id, provider, started_at FROM pool_boots').toArray()) {
       const node = this.nodeAt(boot.provider);
       if (!(node instanceof GitHubActions) || !node.pool) {
@@ -2074,6 +2048,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     const last = Number(this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'cleaned'`).toArray()[0]?.v || 0);
     if (now - last > 24 * 3600 * 1000) {
       this.sql.exec(`DELETE FROM tasks WHERE state IN ('done', 'skipped', 'failed') AND updated_at < ?`, now - KEEP_MS);
+      this.sql.exec(`DELETE FROM worker_runs WHERE task_id NOT IN (SELECT id FROM tasks WHERE state = 'assigned')`);
       this.sql.exec('DELETE FROM deliveries WHERE at < ?', now - 3 * 24 * 3600 * 1000);
       this.sql.exec(`DELETE FROM kv WHERE k LIKE 'notified:%' AND CAST(v AS INTEGER) < ?`, now - 2 * 3600 * 1000);
       purgeExpiredAnalytics(this.sql, now);
