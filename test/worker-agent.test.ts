@@ -465,7 +465,15 @@ test('advanceWorkerRunStage progresses through prepare -> review -> verify -> di
     if (state.produced) {
       assert.equal('diff' in state.produced, false, 'produced review should not duplicate state.diff');
     }
+    if (state.stage === 'verify') {
+      assert.ok((state.includedFiles?.length ?? 0) > 0, 'includedFiles must remain available for verify path_instructions');
+    }
+    if (state.stage === 'diagram') {
+      assert.equal(state.includedFiles, undefined);
+      assert.equal(state.since, undefined);
+    }
     if (state.stage === 'publish') {
+      assert.equal(state.includedFiles, undefined);
       assert.equal(state.repoTree, undefined);
       assert.equal(state.changedFiles, undefined);
       assert.equal(state.since, undefined);

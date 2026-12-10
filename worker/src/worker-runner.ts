@@ -401,7 +401,6 @@ export async function advanceWorkerRunStage(
     const nextState: WorkerRunState = {
       ...state,
       produced,
-      includedFiles: undefined,
       usage: addUsageStats(state.usage, usage),
       estCostUsd: mergeCost(state.estCostUsd, config.model, usage),
       stages: {
@@ -416,9 +415,11 @@ export async function advanceWorkerRunStage(
       nextState.stage = 'verify';
     } else if (shouldDiagram(nextState, config)) {
       nextState.since = undefined;
+      nextState.includedFiles = undefined;
       nextState.stage = 'diagram';
     } else {
       nextState.since = undefined;
+      nextState.includedFiles = undefined;
       nextState.repoTree = undefined;
       nextState.changedFiles = undefined;
     }
@@ -496,6 +497,7 @@ export async function advanceWorkerRunStage(
       ...state,
       produced: updatedProduced,
       since: undefined,
+      includedFiles: undefined,
       usage: addUsageStats(state.usage, verifyUsage),
       estCostUsd,
       stages: {
