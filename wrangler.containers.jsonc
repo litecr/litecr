@@ -1,0 +1,36 @@
+// Optional Wrangler config for Cloudflare Workers Paid + Cloudflare Containers.
+// Deploy with: npx wrangler deploy -c wrangler.containers.jsonc
+// Gives every PR review a real git + ripgrep Linux container inside your Cloudflare account
+// with automatic scale-to-zero when idle, while keeping the root wrangler.jsonc 100% Free-Plan.
+{
+  "name": "litecr",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "keep_vars": true,
+  "containers": [
+    {
+      "class_name": "ReviewContainer",
+      "image": "./Dockerfile",
+      "max_instances": 4
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "HUB", "class_name": "Hub" },
+      { "name": "REVIEWER_CONTAINER", "class_name": "ReviewContainer" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Hub"] },
+    { "tag": "v2", "new_sqlite_classes": ["ReviewContainer"] }
+  ],
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "vars": {
+    "REVIEW_AUTHORS": "",
+    "CHECK": "info",
+    "DIAGRAMS": "off",
+    "DIAGRAM_BRANCH": "pr-review-bot-assets",
+    "PROVIDER": "{\"type\":\"container\"}"
+  }
+}

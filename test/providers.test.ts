@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildProvider, GitHubActions, HttpRunner, type CascadeStage, type ProviderHub, type SchedulableTask } from '../worker/src/providers.ts';
+import { buildProvider, ContainerRunner, HttpRunner, type CascadeStage, type ProviderHub, type SchedulableTask } from '../worker/src/providers.ts';
+import { handleContainerFetch, type ContainerLike } from '../worker/src/container-logic.ts';
 import { graphqlAuthorAllowed, reopenWaitMs } from '../worker/src/util.ts';
 import { computeAdmissionDeadlineMs, startSelfHosted } from '../runner/self-hosted.ts';
 import { loadConfig } from '../core/config.ts';
@@ -20,7 +21,7 @@ interface FakeHub extends ProviderHub<SchedulableTask, { st: { id: string } }> {
 }
 
 // A stand-in for the Hub: records what was assigned where, with the task's schedule as it was saved.
-function fakeHub({ runners = 0, actionsFail = false, apiKey = 'k' } = {}): FakeHub {
+function fakeHub({ runners = 0, containerFail = false, hasContainer = true, apiKey = 'k' } = {}): FakeHub {
   const hub: FakeHub = {
     env: { ANTHROPIC_API_KEY: apiKey },
     saved: [],
@@ -32,7 +33,8 @@ function fakeHub({ runners = 0, actionsFail = false, apiKey = 'k' } = {}): FakeH
     notify: (t: string) => { hub.notes.push(t); },
     save(t, where) { hub.saved.push({ where, sched: JSON.parse(JSON.stringify(t.sched)) as Record<string, CascadeStage> }); },
     async assignToRunner(t, path) { hub.save(t, path); },
-    async dispatchWorkflow(t, path) { if (actionsFail) throw new Error('403'); hub.save(t, path); },
+    hasContainerBinding: () => hasContainer,
+    async dispatchContainer(t, path) { if (containerFail) throw new Error('503'); hub.save(t, path); return 'assigned'; },
     async reviewInWorker(t, path) { hub.save(t, path); },
   };
   return hub;
@@ -49,7 +51,7 @@ const makeTask = (sched: Record<string, CascadeStage> = {}, updated_at = Date.no
 const tree = {
   type: 'cascade',
   after: 180,
-  providers: [{ type: 'self-hosted', offlineAfter: 60 }, { type: 'github-actions', repo: 'me/r' }, { type: 'worker' }],
+  providers: [{ type: 'self-hosted', offlineAfter: 60 }, { type: 'container' }, { type: 'worker' }],
 };
 
 test('cascade skips an offline self-hosted provider and saves its stage with the assignment', async () => {
@@ -84,11 +86,18 @@ test('waiting longer than `after` moves on; an online runner takes the task', as
   assert.equal(free.saved.at(-1)?.where, 'p.0');
 });
 
-test('the worker provider is unavailable without a model key; default tree is the worker provider', async () => {
+test('the worker provider is unavailable without a model key; container is unavailable without binding or on dispatch error', async () => {
   const hub = fakeHub({ apiKey: '' });
   assert.equal(await buildProvider({ type: 'worker' }, hub).offer(makeTask()), 'unavailable');
-  assert.equal(await buildProvider({ type: 'github-actions', repo: 'me/r' }, fakeHub({ actionsFail: true })).offer(makeTask()), 'unavailable');
+  assert.equal(await buildProvider({ type: 'container' }, fakeHub({ hasContainer: false })).offer(makeTask()), 'unavailable');
+  assert.equal(await buildProvider({ type: 'container' }, fakeHub({ containerFail: true })).offer(makeTask()), 'unavailable');
+  assert.throws(() => buildProvider({ type: 'github-actions', repo: 'me/r' } as unknown as Parameters<typeof buildProvider>[0], hub), /unknown provider/);
   assert.throws(() => buildProvider({ type: 'nope' }, hub), /unknown provider/);
+
+  // Cascade skips unbound container cleanly and falls back to worker (Free Plan compatibility)
+  const freePlanHub = fakeHub({ hasContainer: false });
+  assert.equal(await buildProvider(tree, freePlanHub).offer(makeTask()), 'assigned');
+  assert.equal(freePlanHub.saved.at(-1)?.where, 'p.2');
 
   // In-Worker provider uses hub.modelEnv() overrides (e.g. /admin encrypted keys) when env has no key
   const overrideHub = fakeHub({ apiKey: '' });
@@ -97,6 +106,171 @@ test('the worker provider is unavailable without a model key; default tree is th
     await buildProvider({ type: 'worker', model: 'openai:gpt-5' }, overrideHub).offer(makeTask()),
     'assigned',
   );
+});
+
+test('ContainerRunner respects maxConcurrency, sleepAfterSec, instance, and visibility routing', async () => {
+  const dispatched: Array<{ id: number; where: string; sleepAfterSec: number; instance?: string }> = [];
+  let inflightCount = 0;
+  let mode: 'ok' | 'wait' | 'fail' = 'ok';
+  const hub: FakeHub = {
+    ...fakeHub(),
+    inflight: () => inflightCount,
+    hasContainerBinding: () => true,
+    async dispatchContainer(t, where, provider) {
+      if (mode === 'wait') return 'wait';
+      if (mode === 'fail') throw new Error('container boot failed');
+      dispatched.push({ id: t.id, where, sleepAfterSec: provider.sleepAfterSec, instance: provider.instance });
+      hub.save(t, where);
+      return 'assigned';
+    },
+  };
+
+  const p = buildProvider({ type: 'container', maxConcurrency: 1, timeoutSec: 900, sleepAfterSec: 120, instance: 'standard-1' }, hub);
+  assert.ok(p instanceof ContainerRunner);
+  assert.equal(p.sleepAfterSec, 120);
+  assert.equal(p.instance, 'standard-1');
+  assert.equal(p.leaseMs, (900 + 300) * 1000);
+  assert.throws(() => buildProvider({ type: 'container', instance: 'huge' as unknown as 'lite' }, hub), /unknown container instance/);
+
+  assert.equal(await p.offer(makeTask()), 'assigned');
+  assert.deepEqual(dispatched[0], { id: 1, where: 'p', sleepAfterSec: 120, instance: 'standard-1' });
+
+  inflightCount = 1;
+  assert.equal(await p.offer(makeTask()), 'wait');
+
+  inflightCount = 0;
+  mode = 'wait';
+  assert.equal(await p.offer(makeTask()), 'wait');
+
+  mode = 'fail';
+  const cascade = buildProvider({ type: 'cascade', after: 60, providers: [{ type: 'container' }, { type: 'worker' }] }, hub);
+  assert.equal(await cascade.offer(makeTask()), 'assigned');
+  assert.equal(hub.saved.at(-1)?.where, 'p.1');
+  assert.equal(hub.notes.length, 1);
+
+  // Fail-closed visibility routing across container + worker
+  mode = 'ok';
+  const visTree = buildProvider({
+    type: 'cascade',
+    after: 180,
+    providers: [
+      { type: 'container', visibility: 'public' as const },
+      { type: 'container', visibility: 'private' as const },
+      { type: 'worker' },
+    ],
+  }, hub);
+  const pubTask: SchedulableTask = { ...makeTask(), id: 10, repo_private: 0 };
+  assert.equal(await visTree.offer(pubTask), 'assigned');
+  assert.equal(hub.saved.at(-1)?.where, 'p.0');
+
+  const unknownTask: SchedulableTask = { ...makeTask(), id: 11, repo_private: null };
+  assert.equal(await visTree.offer(unknownTask), 'assigned');
+  assert.equal(hub.saved.at(-1)?.where, 'p.1');
+
+  assert.equal(visTree.fail(pubTask, 'p.0'), true);
+  assert.equal(pubTask.sched.p?.i, 2);
+  assert.equal(await visTree.offer(pubTask), 'assigned');
+  assert.equal(hub.saved.at(-1)?.where, 'p.2');
+});
+
+test('ReviewContainer starts container with PORT=8080, sets inactivity timeout, waits for health, and forwards /run', async () => {
+  let startedOpts: Record<string, unknown> | null = null;
+  let inactivityMs: number | bigint | null = null;
+  let running = false;
+  let healthAttempts = 0;
+  let forwardedRun: { url: string; auth: string | null; body: string } | null = null;
+
+  const fakeContainer = {
+    get running() { return running; },
+    start(opts?: Record<string, unknown>) {
+      startedOpts = opts || null;
+      running = true;
+    },
+    async setInactivityTimeout(ms: number | bigint) {
+      inactivityMs = ms;
+    },
+    getTcpPort(port: number) {
+      assert.equal(port, 8080);
+      return {
+        async fetch(input: string | URL | Request) {
+          const req = input instanceof Request ? input : new Request(String(input));
+          if (req.url.endsWith('/healthz')) {
+            healthAttempts++;
+            return new Response(healthAttempts >= 2 ? 'ok' : 'starting', { status: healthAttempts >= 2 ? 200 : 503 });
+          }
+          forwardedRun = {
+            url: req.url,
+            auth: req.headers.get('authorization'),
+            body: await req.text(),
+          };
+          return new Response('{"type":"accepted"}\n', { status: 200, headers: { 'content-type': 'application/x-ndjson' } });
+        },
+      };
+    },
+  };
+
+  const env = { RUNNER_TOKEN: 'tok-container-123' };
+
+  const healthBefore = await handleContainerFetch(fakeContainer as ContainerLike, env, new Request('https://container/health'));
+  assert.deepEqual(await healthBefore.json(), { running: false });
+
+  const runRes = await handleContainerFetch(
+    fakeContainer as ContainerLike,
+    env,
+    new Request('https://container/run', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer tok-container-123',
+        'content-type': 'application/json',
+        'x-litecr-worker-url': 'https://litecr.example.workers.dev',
+        'x-litecr-sleep-after-ms': '180000',
+        'x-litecr-instance': 'basic',
+      },
+      body: JSON.stringify({ taskId: 42 }),
+    }),
+    { readyPollMs: 10 },
+  );
+  assert.equal(runRes.status, 200);
+  assert.equal(await runRes.text(), '{"type":"accepted"}\n');
+  assert.equal(healthAttempts, 2);
+  assert.equal(inactivityMs, 180000);
+  assert.deepEqual(startedOpts, {
+    enableInternet: true,
+    instance: 'basic',
+    env: {
+      PORT: '8080',
+      RUNNER_TOKEN: 'tok-container-123',
+      RUNNER_VIA: 'container',
+      RUNNER_CAPACITY: '2',
+      WORKER_URL: 'https://litecr.example.workers.dev',
+    },
+  });
+  assert.deepEqual(forwardedRun, {
+    url: 'http://container/run',
+    auth: 'Bearer tok-container-123',
+    body: '{"taskId":42}',
+  });
+
+  // Missing container binding returns 503
+  assert.equal((await handleContainerFetch(undefined, {}, new Request('https://container/run', { method: 'POST' }))).status, 503);
+
+  // Readiness timeout returns 502 (not 503) so Hub surfaces boot failure instead of looping as busy
+  const deadContainer: ContainerLike = {
+    get running() { return true; },
+    start() {},
+    async setInactivityTimeout() {},
+    getTcpPort() {
+      return { async fetch() { return new Response('not found', { status: 404 }); } };
+    },
+  };
+  const timeoutRes = await handleContainerFetch(
+    deadContainer,
+    env,
+    new Request('https://container/run', { method: 'POST', body: '{}' }),
+    { readyTimeoutMs: 25, readyPollMs: 5 },
+  );
+  assert.equal(timeoutRes.status, 502);
+  assert.match(await timeoutRes.text(), /not ready in time/);
 });
 
 test('graphqlAuthorAllowed strips only a literal [bot] suffix', () => {
@@ -115,176 +289,7 @@ test('reopenWaitMs gives failed tasks one 30-min reopen then backs off to 6 h an
   assert.equal(reopenWaitMs('failed', 10), 24 * 3600 * 1000);
 });
 
-interface PoolFakeHub extends FakeHub {
-  booted: string[];
-  poolRunners: Map<string, number>;
-  poolBoots: Map<string, number>;
-  poolDemand: Map<string, number>;
-  poolBackedOff: Set<string>;
-  resetSweep(): void;
-}
-
-function poolFakeHub({
-  selfHosted = 0,
-  actionsFail = false,
-  apiKey = 'k',
-} = {}): PoolFakeHub {
-  const poolRunners = new Map<string, number>();
-  const poolBoots = new Map<string, number>();
-  const poolDemand = new Map<string, number>();
-  const poolBackedOff = new Set<string>();
-  const booted: string[] = [];
-  const hub: PoolFakeHub = {
-    env: { ANTHROPIC_API_KEY: apiKey },
-    saved: [],
-    notes: [],
-    booted,
-    poolRunners,
-    poolBoots,
-    poolDemand,
-    poolBackedOff,
-    resetSweep() { poolDemand.clear(); },
-    freeRunner: (group = '') => {
-      const n = group ? (poolRunners.get(group) || 0) : selfHosted;
-      return n > 0 ? { st: { id: `${group || 'sh'}-1` } } : null;
-    },
-    runnerCount: (group = '') => (group ? (poolRunners.get(group) || 0) : selfHosted),
-    lastRunnerSeen: () => 0,
-    inflight: () => 0,
-    bootingWorkers: (path: string) => poolBoots.get(path) || 0,
-    notePoolDemand: (path: string) => {
-      const n = (poolDemand.get(path) || 0) + 1;
-      poolDemand.set(path, n);
-      return n;
-    },
-    isPoolBootBackedOff: (path: string) => poolBackedOff.has(path),
-    notify: (t: string) => { hub.notes.push(t); },
-    save(t, where) { hub.saved.push({ where, sched: JSON.parse(JSON.stringify(t.sched)) as Record<string, CascadeStage> }); },
-    async assignToRunner(t, path) { hub.save(t, path); },
-    async dispatchWorkflow(t, path) { if (actionsFail) throw new Error('403'); hub.save(t, path); },
-    async dispatchPoolWorker(path) {
-      if (actionsFail) throw new Error('403');
-      booted.push(path);
-      poolBoots.set(path, (poolBoots.get(path) || 0) + 1);
-    },
-    async reviewInWorker(t, path) { hub.save(t, path); },
-  };
-  return hub;
-}
-
-test('github-actions warm pool boots on demand up to maxConcurrency and reuses warm runners without re-dispatch', async () => {
-  const hub = poolFakeHub();
-  const p = buildProvider({ type: 'github-actions', repo: 'me/runner', maxConcurrency: 2, pool: true }, hub);
-
-  // Sweep 1: 1 task arrives -> boots 1 worker and waits
-  assert.equal(await p.offer(makeTask()), 'wait');
-  assert.deepEqual(hub.booted, ['p']);
-
-  // Sweep 2 (alarm tick): same 1 task still waiting -> does NOT boot a second worker
-  hub.resetSweep();
-  assert.equal(await p.offer(makeTask()), 'wait');
-  assert.equal(hub.booted.length, 1);
-
-  // Sweep 3: burst of 3 pending tasks -> boots a 2nd worker, caps 3rd at maxConcurrency=2
-  hub.resetSweep();
-  assert.equal(await p.offer(makeTask()), 'wait');
-  assert.equal(await p.offer(makeTask()), 'wait');
-  assert.equal(await p.offer(makeTask()), 'wait');
-  assert.equal(hub.booted.length, 2);
-
-  // Warm worker connects in group "pool:p" -> assigns immediately with zero new dispatches
-  hub.poolBoots.set('p', 0);
-  hub.poolRunners.set('pool:p', 1);
-  hub.resetSweep();
-  assert.equal(await p.offer(makeTask()), 'assigned');
-  assert.equal(hub.saved.at(-1)?.where, 'p');
-  assert.equal(hub.booted.length, 2);
-});
-
-test('github-actions warm pool returns unavailable on dispatch failure or backoff when no workers exist', async () => {
-  const failing = poolFakeHub({ actionsFail: true });
-  const pFail = buildProvider({ type: 'github-actions', repo: 'me/runner', pool: true }, failing);
-  assert.equal(await pFail.offer(makeTask()), 'unavailable');
-  assert.equal(failing.notes.length, 1);
-
-  const backedOff = poolFakeHub();
-  backedOff.poolBackedOff.add('p');
-  const pBack = buildProvider({ type: 'github-actions', repo: 'me/runner', pool: true }, backedOff);
-  assert.equal(await pBack.offer(makeTask()), 'unavailable');
-});
-
-test('visibility routing splits public and private repos fail-closed across cascade pools', async () => {
-  const hub = poolFakeHub();
-  const splitTree = {
-    type: 'cascade',
-    after: 180,
-    providers: [
-      { type: 'github-actions', repo: 'me/public-runner', visibility: 'public' as const, pool: true },
-      { type: 'github-actions', repo: 'me/private-runner', visibility: 'private' as const, pool: true },
-    ],
-  };
-  const p = buildProvider(splitTree, hub);
-
-  // Public repo -> routed ONLY to public pool (p.0)
-  const pubTask: SchedulableTask = { ...makeTask(), repo_private: 0 };
-  assert.equal(await p.offer(pubTask), 'wait');
-  assert.deepEqual(hub.booted, ['p.0']);
-
-  // Even after `after` expires, public task MUST NOT spill into private-only provider (p.1)
-  hub.resetSweep();
-  pubTask.sched.p = { i: 0, since: Date.now() - 300e3 };
-  assert.equal(await p.offer(pubTask), 'wait');
-  assert.equal(pubTask.sched.p.i, 0);
-  assert.deepEqual(hub.booted, ['p.0']);
-
-  // Private repo -> skips public pool immediately and boots private pool (p.1)
-  hub.resetSweep();
-  const privTask: SchedulableTask = { ...makeTask(), id: 2, repo_private: 1 };
-  assert.equal(await p.offer(privTask), 'wait');
-  assert.deepEqual(hub.booted, ['p.0', 'p.1']);
-  assert.equal(privTask.sched.p?.i, 1);
-
-  // Unknown visibility (null/undefined) -> fail-closed: NEVER sent to visibility:"public", routed to private pool (p.1)
-  hub.resetSweep();
-  hub.poolRunners.set('pool:p.0', 1);
-  hub.poolRunners.set('pool:p.1', 1);
-  const unknownTask: SchedulableTask = { ...makeTask(), id: 3, repo_private: null };
-  assert.equal(await p.offer(unknownTask), 'assigned');
-  assert.equal(hub.saved.at(-1)?.where, 'p.1');
-
-  // Public task with warm public runner -> assigned to p.0 immediately
-  const pubTask2: SchedulableTask = { ...makeTask(), id: 4, repo_private: 0 };
-  assert.equal(await p.offer(pubTask2), 'assigned');
-  assert.equal(hub.saved.at(-1)?.where, 'p.0');
-
-  // Cascade.fail on public task in [public-pool, private-pool, worker] jumps straight over private-pool to worker!
-  const withFallback = buildProvider({
-    type: 'cascade',
-    after: 180,
-    providers: [
-      { type: 'github-actions', repo: 'me/public-runner', visibility: 'public' as const, pool: true },
-      { type: 'github-actions', repo: 'me/private-runner', visibility: 'private' as const, pool: true },
-      { type: 'worker' },
-    ],
-  }, hub);
-  const pubFailTask: SchedulableTask = { ...makeTask(), id: 5, repo_private: 0 };
-  assert.equal(await withFallback.offer(pubFailTask), 'assigned');
-  assert.equal(hub.saved.at(-1)?.where, 'p.0');
-  assert.equal(withFallback.fail(pubFailTask, 'p.0'), true);
-  assert.equal(pubFailTask.sched.p?.i, 2);
-  assert.equal(await withFallback.offer(pubFailTask), 'assigned');
-  assert.equal(hub.saved.at(-1)?.where, 'p.2');
-});
-
-test('pool maxRuntimeSec is clamped and computeAdmissionDeadlineMs reserves room for an in-flight review', () => {
-  const hub = poolFakeHub();
-  const hi = buildProvider({ type: 'github-actions', repo: 'me/r', pool: { maxRuntimeSec: 99999 } }, hub);
-  const lo = buildProvider({ type: 'github-actions', repo: 'me/r', pool: { maxRuntimeSec: 5 } }, hub);
-  assert.ok(hi instanceof GitHubActions && hi.pool);
-  assert.ok(lo instanceof GitHubActions && lo.pool);
-  assert.equal(hi.pool.maxRuntimeSec, 3000);
-  assert.equal(lo.pool.maxRuntimeSec, 60);
-
+test('computeAdmissionDeadlineMs reserves room for an in-flight review', () => {
   // 85-min job deadline - 40-min review timeout = 45-min admission cutoff (caps 50-min maxRuntimeMs)
   assert.equal(computeAdmissionDeadlineMs({ maxRuntimeMs: 3000e3, jobDeadlineMs: 5100e3, taskTimeoutMs: 2400e3 }), 2700e3);
   // Longer review timeout (60 min) drains even earlier (25 min) so 25 + 60 = 85 min < 90-min job cap
@@ -363,8 +368,8 @@ test('draining runner with an in-flight task reconnects after socket drop with d
     const handle = startSelfHosted({
       workerUrl: 'https://worker.test',
       runnerToken: 'tok',
-      group: 'pool:p.0',
-      via: 'github-actions',
+      group: '',
+      via: 'self-hosted',
       config: cfg,
       notify: () => {},
       log: () => {},

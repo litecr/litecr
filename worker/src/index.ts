@@ -5,6 +5,7 @@ import { canRouteAdmin, handleAdmin } from './admin.ts';
 import { eventPrLifecycle, eventTask, type GitHubWebhookPayload, type PrLifecycleEvent, type WebhookTask } from './events.ts';
 export { eventPrLifecycle, eventTask, type GitHubWebhookPayload, type PrLifecycleEvent, type WebhookTask } from './events.ts';
 export { Hub, type WorkerEnv } from './hub.ts';
+export { ReviewContainer } from './container.ts';
 import type { WorkerEnv } from './hub.ts';
 
 const hub = (env: WorkerEnv): DurableObjectStub => env.HUB.get(env.HUB.idFromName('main'));

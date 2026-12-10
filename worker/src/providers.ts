@@ -1,11 +1,12 @@
 import { modelKeys, type ModelEnv } from './llm.ts';
+import { parseContainerInstanceType, type ContainerInstanceType } from './container-logic.ts';
 import type { WorkerEnvVars } from './util.ts';
 // Review providers. Each one answers an offer of a pending task with
 //   'assigned'     it took the task (the hub has marked it assigned to this provider)
 //   'wait'         it could take it later (busy, briefly offline)
 //   'unavailable'  it cannot take it now; a cascade moves on at once
 // The PROVIDER setting is a JSON tree of them (default: {"type":"worker"}), e.g.
-//   {"type":"cascade","after":180,"providers":[{"type":"self-hosted"},{"type":"github-actions","repo":"me/runner"}]}
+//   {"type":"cascade","after":180,"providers":[{"type":"self-hosted"},{"type":"container"},{"type":"worker"}]}
 
 export type OfferOutcome = 'assigned' | 'wait' | 'unavailable';
 export type RepoVisibility = 'public' | 'private';
@@ -24,20 +25,6 @@ export interface SchedulableTask {
   sched: Record<string, CascadeStage>;
 }
 
-export interface GitHubActionsPoolSpec {
-  idleTimeoutSec?: number;
-  maxRuntimeSec?: number;
-  minIdle?: number;
-  startupTimeoutSec?: number;
-}
-
-export interface GitHubActionsPoolConfig {
-  idleTimeoutSec: number;
-  maxRuntimeSec: number;
-  minIdle: number;
-  startupTimeoutSec: number;
-}
-
 export interface ProviderHub<TTask extends SchedulableTask = SchedulableTask, TRunner = unknown> {
   env: WorkerEnvVars;
   modelEnv?(): ModelEnv;
@@ -47,12 +34,9 @@ export interface ProviderHub<TTask extends SchedulableTask = SchedulableTask, TR
   lastRunnerSeen(): number;
   assignToRunner(task: TTask, path: string, runner: TRunner): Promise<void>;
   inflight(path: string): number;
-  dispatchWorkflow(task: TTask, path: string, provider: GitHubActions): Promise<void>;
   dispatchHttp?(task: TTask, path: string, provider: HttpRunner): Promise<'assigned' | 'wait'>;
-  bootingWorkers?(path: string): number;
-  notePoolDemand?(path: string): number;
-  isPoolBootBackedOff?(path: string): boolean;
-  dispatchPoolWorker?(path: string, provider: GitHubActions): Promise<void>;
+  hasContainerBinding?(): boolean;
+  dispatchContainer?(task: TTask, path: string, provider: ContainerRunner): Promise<'assigned' | 'wait'>;
   reviewInWorker(task: TTask, path: string, provider: InWorker): Promise<void>;
   notify(text: string, key?: string): void;
 }
@@ -63,11 +47,9 @@ export interface ProviderSpec {
   offlineAfter?: number;
   url?: string;
   timeoutSec?: number;
-  repo?: string;
-  workflow?: string;
-  ref?: string;
+  sleepAfterSec?: number;
+  instance?: ContainerInstanceType;
   maxConcurrency?: number;
-  pool?: boolean | GitHubActionsPoolSpec;
   model?: string;
   maxDiffKB?: number;
   after?: number;
@@ -76,7 +58,7 @@ export interface ProviderSpec {
 
 export interface ProviderNode<TTask extends SchedulableTask = SchedulableTask> {
   readonly path: string;
-  readonly kind: 'self-hosted' | 'http' | 'github-actions' | 'worker' | 'cascade';
+  readonly kind: 'self-hosted' | 'http' | 'container' | 'worker' | 'cascade';
   readonly leaseMs?: number;
   readonly children?: ProviderNode<TTask>[];
   accepts?(task: TTask): boolean;
@@ -97,24 +79,6 @@ export function matchesVisibility(visibility: RepoVisibility | null, repoPrivate
   return repoPrivate !== 0;
 }
 
-const MAX_POOL_RUNTIME_SEC = 3000; // 50 min cap, leaving headroom for in-flight reviews before the workflow timeout
-
-function parsePoolConfig(spec: ProviderSpec['pool'], max: number): GitHubActionsPoolConfig | null {
-  if (!spec) return null;
-  const raw: GitHubActionsPoolSpec = spec === true ? {} : spec;
-  const idleRaw = raw.idleTimeoutSec === undefined ? 300 : Number(raw.idleTimeoutSec);
-  if (!Number.isFinite(idleRaw) || idleRaw <= 0) return null;
-  const maxRuntimeRaw = raw.maxRuntimeSec === undefined ? 2700 : Number(raw.maxRuntimeSec);
-  const minIdleRaw = raw.minIdle === undefined ? 1 : Number(raw.minIdle);
-  const startupRaw = raw.startupTimeoutSec === undefined ? 300 : Number(raw.startupTimeoutSec);
-  return {
-    idleTimeoutSec: Math.max(10, Math.floor(idleRaw)),
-    maxRuntimeSec: Math.max(60, Math.min(MAX_POOL_RUNTIME_SEC, Math.floor(Number.isFinite(maxRuntimeRaw) ? maxRuntimeRaw : 2700))),
-    minIdle: Math.max(0, Math.min(max, Math.floor(Number.isFinite(minIdleRaw) ? minIdleRaw : 1))),
-    startupTimeoutSec: Math.max(30, Math.floor(Number.isFinite(startupRaw) ? startupRaw : 300)),
-  };
-}
-
 export function buildProvider<TTask extends SchedulableTask = SchedulableTask, TRunner = unknown>(
   spec: string | ProviderSpec,
   hub: ProviderHub<TTask, TRunner>,
@@ -124,7 +88,7 @@ export function buildProvider<TTask extends SchedulableTask = SchedulableTask, T
   switch (parsed.type) {
     case 'self-hosted': return new SelfHosted(parsed, hub, path);
     case 'http': return new HttpRunner(parsed, hub, path);
-    case 'github-actions': return new GitHubActions(parsed, hub, path);
+    case 'container': return new ContainerRunner(parsed, hub, path);
     case 'cascade': return new Cascade(parsed, hub, path);
     case 'worker': return new InWorker(parsed, hub, path);
     default: throw new Error(`unknown provider type ${parsed.type}`);
@@ -211,30 +175,34 @@ export class HttpRunner<TTask extends SchedulableTask = SchedulableTask, TRunner
   fail(): boolean { return false; }
 }
 
-export class GitHubActions<TTask extends SchedulableTask = SchedulableTask, TRunner = unknown> implements ProviderNode<TTask> {
+// Cloudflare Containers runner (Workers Paid, bound via REVIEWER_CONTAINER Durable Object).
+// Dispatches reviews to a DO-managed Linux container running `runner/http.ts` with full git + ripgrep.
+export class ContainerRunner<TTask extends SchedulableTask = SchedulableTask, TRunner = unknown> implements ProviderNode<TTask> {
   hub: ProviderHub<TTask, TRunner>;
   path: string;
-  kind: 'github-actions' = 'github-actions';
-  leaseMs = 60 * MIN; // counted from the run's claim; the job itself times out at 45–55 minutes
-  repo: string;
-  workflow: string;
-  ref: string;
+  kind: 'container' = 'container';
   max: number;
+  timeoutSec: number;
+  sleepAfterSec: number;
+  instance?: ContainerInstanceType;
+  leaseMs: number;
   visibility: RepoVisibility | null;
-  pool: GitHubActionsPoolConfig | null;
-  group: string;
 
   constructor(spec: ProviderSpec, hub: ProviderHub<TTask, TRunner>, path: string) {
-    if (!spec.repo) throw new Error('github-actions provider needs "repo" (owner/name of the runner repository)');
     this.hub = hub;
     this.path = path;
-    this.repo = spec.repo;
-    this.workflow = spec.workflow || 'review.yml';
-    this.ref = spec.ref || 'main';
     this.max = Math.max(1, Number(spec.maxConcurrency ?? 2));
+    const rawTimeout = Number(spec.timeoutSec ?? 2700);
+    this.timeoutSec = Math.max(30, Math.min(3600, Number.isFinite(rawTimeout) ? Math.floor(rawTimeout) : 2700));
+    const rawSleep = Number(spec.sleepAfterSec ?? 300);
+    this.sleepAfterSec = Math.max(10, Math.min(3600, Number.isFinite(rawSleep) ? Math.floor(rawSleep) : 300));
+    if (spec.instance !== undefined && spec.instance !== null && String(spec.instance) !== '') {
+      const parsed = parseContainerInstanceType(spec.instance);
+      if (!parsed) throw new Error(`unknown container instance "${String(spec.instance)}"`);
+      this.instance = parsed;
+    }
+    this.leaseMs = (this.timeoutSec + 300) * 1000;
     this.visibility = parseVisibility(spec.visibility);
-    this.pool = parsePoolConfig(spec.pool, this.max);
-    this.group = this.pool ? `pool:${path}` : '';
   }
 
   accepts(task: TTask): boolean {
@@ -243,45 +211,16 @@ export class GitHubActions<TTask extends SchedulableTask = SchedulableTask, TRun
 
   async offer(task: TTask): Promise<OfferOutcome> {
     if (!this.accepts(task)) return 'unavailable';
-    if (!this.pool) {
-      if (this.hub.inflight(this.path) >= this.max) return 'wait';
-      try {
-        await this.hub.dispatchWorkflow(task, this.path, this as unknown as GitHubActions);
-        return 'assigned';
-      } catch (e) {
-        this.hub.notify(`could not start the review workflow in ${this.repo}: ${e instanceof Error ? e.message : String(e)}`, `dispatch:${this.path}`);
-        return 'unavailable';
-      }
+    if (!this.hub.dispatchContainer || (this.hub.hasContainerBinding && !this.hub.hasContainerBinding())) {
+      return 'unavailable';
     }
-
-    // Warm pool mode: assign immediately to an already-warm WS runner in this pool's group when free.
     if (this.hub.inflight(this.path) >= this.max) return 'wait';
-    const runner = this.hub.freeRunner(this.group);
-    if (runner) {
-      await this.hub.assignToRunner(task, this.path, runner);
-      return 'assigned';
+    try {
+      return await this.hub.dispatchContainer(task, this.path, this as unknown as ContainerRunner);
+    } catch (e) {
+      this.hub.notify(`could not reach Cloudflare Container runner: ${e instanceof Error ? e.message : String(e)}`, `dispatch:${this.path}`);
+      return 'unavailable';
     }
-
-    const connected = this.hub.runnerCount(this.group);
-    const booting = this.hub.bootingWorkers ? this.hub.bootingWorkers(this.path) : 0;
-    const totalWorkers = connected + booting;
-    const demand = this.hub.notePoolDemand ? this.hub.notePoolDemand(this.path) : 1;
-
-    if (demand > booting && totalWorkers < this.max) {
-      if (this.hub.isPoolBootBackedOff?.(this.path)) {
-        return totalWorkers === 0 ? 'unavailable' : 'wait';
-      }
-      if (!this.hub.dispatchPoolWorker) {
-        return totalWorkers === 0 ? 'unavailable' : 'wait';
-      }
-      try {
-        await this.hub.dispatchPoolWorker(this.path, this as unknown as GitHubActions);
-      } catch (e) {
-        this.hub.notify(`could not start the pool workflow in ${this.repo}: ${e instanceof Error ? e.message : String(e)}`, `dispatch:${this.path}`);
-        if (totalWorkers === 0) return 'unavailable';
-      }
-    }
-    return 'wait';
   }
 
   fail(): boolean { return false; }

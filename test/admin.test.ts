@@ -390,13 +390,14 @@ test('validators enforce strict bounds on authors, webhooks, and provider JSON',
 
   assert.equal(validateProviderJson('{"type": "worker", "maxConcurrency": 2}'), '{"type":"worker","maxConcurrency":2}');
   assert.equal(
-    validateProviderJson('{"type":"cascade","after":120,"providers":[{"type":"self-hosted"},{"type":"github-actions","repo":"litecr/runner","pool":true,"visibility":"public"}]}'),
-    '{"type":"cascade","after":120,"providers":[{"type":"self-hosted"},{"type":"github-actions","repo":"litecr/runner","pool":true,"visibility":"public"}]}',
+    validateProviderJson('{"type":"cascade","after":120,"providers":[{"type":"self-hosted"},{"type":"container","maxConcurrency":2,"sleepAfterSec":180,"instance":"basic","visibility":"public"},{"type":"worker"}]}'),
+    '{"type":"cascade","after":120,"providers":[{"type":"self-hosted"},{"type":"container","maxConcurrency":2,"sleepAfterSec":180,"instance":"basic","visibility":"public"},{"type":"worker"}]}',
   );
   assert.throws(() => validateProviderJson('{bad json'));
   assert.throws(() => validateProviderJson('{"type":"unknown"}'));
-  assert.throws(() => validateProviderJson('{"type":"github-actions"}'), /repo/);
-  assert.throws(() => validateProviderJson('{"type":"github-actions","repo":"../bad"}'), /repo/);
+  assert.throws(() => validateProviderJson('{"type":"github-actions","repo":"litecr/runner"}'), /Unknown provider type/);
+  assert.throws(() => validateProviderJson('{"type":"container","instance":"invalid"}'), /container\.instance/);
+  assert.throws(() => validateProviderJson('{"type":"container","sleepAfterSec":5}'), /container\.sleepAfterSec/);
   assert.throws(() => validateProviderJson('{"type":"cascade","providers":[]}'), /1 to 16/);
   assert.throws(() => validateProviderJson('{"type":"worker","visibility":"internal"}'), /visibility/);
 });

@@ -848,7 +848,7 @@ function renderDashboardPage(payload: {
           <div class="subpanel hidden" id="mode-panel-custom">
             <div class="subpanel-title">Custom Routing Rule</div>
             <textarea id="f-provider-raw" spellcheck="false"></textarea>
-            <div class="hint" id="custom-routing-hint">Used for advanced JSON routing rules (e.g. cascade, HTTP push, GitHub Actions, or repo visibility rules).</div>
+            <div class="hint" id="custom-routing-hint">Used for advanced JSON routing rules (e.g. cascade, Cloudflare Containers, HTTP push, or repo visibility rules).</div>
             <div id="ai-extra-creds" class="ai-inline-slot" style="margin-top:12px;margin-bottom:0"></div>
           </div>
 
@@ -942,7 +942,7 @@ function renderDashboardPage(payload: {
         <div class="card-head">
           <div>
             <h2>Connected Runners</h2>
-            <p class="sub">Self-hosted machines and warm Actions workers currently ready to pick up reviews.</p>
+            <p class="sub">Self-hosted runners currently connected over WebSocket and ready to pick up reviews.</p>
           </div>
         </div>
         <div class="table-wrap">
@@ -1767,10 +1767,8 @@ function renderDashboardPage(payload: {
         }
 
         var bw = document.getElementById('booting-wrap');
-        if (st.booting && st.booting.length) {
-          bw.textContent = 'Starting warm-pool workers: ' + st.booting.map(function (b) {
-            return b.provider + ' (' + b.id.slice(0, 8) + ', started ' + fmtTime(b.started_at) + ')';
-          }).join('; ');
+        if (st.containerAvailable) {
+          bw.textContent = 'Cloudflare Containers binding (REVIEWER_CONTAINER) is enabled on this deployment.';
         } else {
           bw.textContent = '';
         }
