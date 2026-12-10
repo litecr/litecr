@@ -11,8 +11,8 @@ export interface ParsedCliArgs {
 const PROVIDER_KEY_ENV: Record<string, { apiKey: string; baseUrl: string }> = {
   anthropic: { apiKey: 'ANTHROPIC_API_KEY', baseUrl: 'ANTHROPIC_BASE_URL' },
   openai: { apiKey: 'OPENAI_API_KEY', baseUrl: 'OPENAI_BASE_URL' },
-  google: { apiKey: 'GOOGLE_GENERATIVE_AI_API_KEY', baseUrl: 'GOOGLE_GENERATIVE_AI_BASE_URL' },
-  compatible: { apiKey: 'OPENAI_COMPATIBLE_API_KEY', baseUrl: 'OPENAI_COMPATIBLE_BASE_URL' },
+  google: { apiKey: 'GOOGLE_GENERATIVE_AI_API_KEY', baseUrl: 'GOOGLE_BASE_URL' },
+  compatible: { apiKey: 'MODEL_API_KEY', baseUrl: 'MODEL_BASE_URL' },
 };
 
 const DIRECT_FLAG_MAP: Record<string, string> = {
