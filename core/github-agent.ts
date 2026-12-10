@@ -249,20 +249,54 @@ function clipOutput(text: string): string {
   return text.slice(0, MAX_TOOL_OUTPUT_CHARS) + `\n... (truncated at ${MAX_TOOL_OUTPUT_CHARS} chars)`;
 }
 
-function formatLineRange(content: string, startLine = 1, endLine?: number): string {
+interface ReadFileToolResult {
+  path: string;
+  start_line?: number;
+  end_line?: number;
+  total_lines?: number;
+  truncated?: boolean;
+  content?: string;
+  error?: string;
+}
+
+function formatLineRange(
+  relPath: string,
+  content: string,
+  startLine = 1,
+  endLine?: number,
+  maxLines?: number,
+): ReadFileToolResult {
   const lines = content.split(/\r?\n/);
   const total = lines.length;
   const start = Math.max(1, Math.min(total, Math.floor(Number(startLine) || 1)));
-  const defaultEnd = Math.min(total, start + 199);
+  const span = Math.max(1, Math.min(500, Math.floor(Number(maxLines) || 250)));
+  const defaultEnd = Math.min(total, start + span - 1);
   const end = endLine !== undefined
     ? Math.max(start, Math.min(total, Math.floor(Number(endLine) || defaultEnd)))
     : defaultEnd;
   const out: string[] = [];
+  let usedChars = 0;
+  let actualEnd = start - 1;
+  let truncated = false;
   for (let i = start; i <= end; i++) {
-    out.push(`${i}: ${lines[i - 1] ?? ''}`);
+    const formatted = `${i} | ${lines[i - 1] ?? ''}`;
+    if (usedChars + formatted.length + 1 > MAX_TOOL_OUTPUT_CHARS && out.length > 0) {
+      truncated = true;
+      break;
+    }
+    out.push(formatted);
+    usedChars += formatted.length + 1;
+    actualEnd = i;
   }
-  const suffix = end < total ? `\n... (${total - end} more lines; total ${total})` : '';
-  return clipOutput(out.join('\n') + suffix);
+  if (actualEnd < total) truncated = true;
+  return {
+    path: relPath,
+    start_line: start,
+    end_line: Math.max(start, actualEnd),
+    total_lines: total,
+    truncated,
+    content: out.join('\n'),
+  };
 }
 
 export interface GitHubToolContext {
@@ -356,30 +390,36 @@ function createGitHubToolsInternal(ctx: GitHubToolContext, stats: { apiCalls: nu
 
     read_file: tool({
       description: `Read numbered lines from a text file at the PR head commit (or ${DIFF_FILE} / ${SINCE_FILE}).`,
-      inputSchema: jsonSchema<{ path: string; start_line?: number; end_line?: number }>({
+      inputSchema: jsonSchema<{ path: string; start_line?: number; end_line?: number; max_lines?: number }>({
         type: 'object',
         additionalProperties: false,
         required: ['path'],
         properties: {
           path: { type: 'string', description: 'Relative path from repository root.' },
           start_line: { type: 'integer', description: '1-based start line (default 1).' },
-          end_line: { type: 'integer', description: '1-based inclusive end line (default start_line + 199).' },
+          end_line: { type: 'integer', description: '1-based inclusive end line (optional).' },
+          max_lines: { type: 'integer', description: 'Maximum lines to return (default 250, max 500).' },
         },
       }),
-      execute: async ({ path: rawPath, start_line, end_line }) => {
+      execute: async ({ path: rawPath, start_line, end_line, max_lines }): Promise<ReadFileToolResult> => {
         stats.toolCalls++;
         const norm = normalizeRepoPath(rawPath);
-        if (!norm.ok) return `Error: ${norm.error}`;
-        if (!norm.path) return 'Error: path must point to a file, not the repository root';
-        if (norm.path === DIFF_FILE) return formatLineRange(ctx.diff || '', start_line, end_line);
+        if (!norm.ok) return { path: String(rawPath || ''), error: norm.error };
+        if (!norm.path) return { path: '', error: 'path must point to a file, not the repository root' };
+        if (norm.path === DIFF_FILE) return formatLineRange(norm.path, ctx.diff || '', start_line, end_line, max_lines);
         if (norm.path === SINCE_FILE) {
-          return ctx.since ? formatLineRange(ctx.since, start_line, end_line) : 'No since-last-review diff is available.';
+          return ctx.since
+            ? formatLineRange(norm.path, ctx.since, start_line, end_line, max_lines)
+            : { path: norm.path, error: 'No since-last-review diff is available.' };
         }
 
         let content = fileCache.get(norm.path);
         if (content === undefined) {
           if (!consumeBudget()) {
-            return 'GitHub API subrequest budget reached for this step; synthesize your final answer from the files already read.';
+            return {
+              path: norm.path,
+              error: 'GitHub API subrequest budget reached for this step; synthesize your final answer from the files already read.',
+            };
           }
           try {
             const raw = await ctx.gh('GET', `/repos/${ctx.repo}/contents/${encodeContentPath(norm.path)}?ref=${encodeURIComponent(ctx.head)}`, {
@@ -389,7 +429,7 @@ function createGitHubToolsInternal(ctx: GitHubToolContext, stats: { apiCalls: nu
             const text = asText(raw);
             if (isLikelyBinary(text)) {
               fileCache.set(norm.path, null);
-              return `File "${norm.path}" appears to be binary and cannot be displayed.`;
+              return { path: norm.path, error: `File "${norm.path}" appears to be binary and cannot be displayed.` };
             }
             content = text.length > MAX_READ_FILE_BYTES ? text.slice(0, MAX_READ_FILE_BYTES) : text;
             fileCache.set(norm.path, content);
@@ -397,13 +437,13 @@ function createGitHubToolsInternal(ctx: GitHubToolContext, stats: { apiCalls: nu
             const st = typeof e === 'object' && e !== null && 'status' in e ? Number((e as { status?: unknown }).status) : 0;
             if (st === 404) {
               fileCache.set(norm.path, null);
-              return `File not found at head: ${norm.path}`;
+              return { path: norm.path, error: `File not found at head: ${norm.path}` };
             }
-            return `Could not read ${norm.path}: ${e instanceof Error ? e.message : String(e)}`;
+            return { path: norm.path, error: `Could not read ${norm.path}: ${e instanceof Error ? e.message : String(e)}` };
           }
         }
-        if (content === null) return `File not found or binary: ${norm.path}`;
-        return formatLineRange(content, start_line, end_line);
+        if (content === null) return { path: norm.path, error: `File not found or binary: ${norm.path}` };
+        return formatLineRange(norm.path, content, start_line, end_line, max_lines);
       },
     }),
 

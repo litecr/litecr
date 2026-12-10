@@ -129,15 +129,15 @@ test('createGitHubTools serves tree/diff from memory, caches files, enforces sub
   assert.equal(stats.apiCalls, 0);
 
   // Reading virtual diff file consumes 0 API subrequests.
-  const diffOut = await tools.read_file.execute!({ path: '.pr-review/changes.diff' }, toolCtx('3'));
-  assert.match(String(diffOut), /token = 42/);
+  const diffOut = await tools.read_file.execute!({ path: '.pr-review/changes.diff' }, toolCtx('3')) as { content?: string; error?: string };
+  assert.match(String(diffOut.content), /token = 42/);
   assert.equal(stats.apiCalls, 0);
 
   // Reading a repo file hits API once and caches subsequent reads.
-  const f1 = await tools.read_file.execute!({ path: 'src/a.ts', start_line: 1, end_line: 3 }, toolCtx('4'));
-  const f2 = await tools.read_file.execute!({ path: 'src/a.ts', start_line: 2, end_line: 2 }, toolCtx('5'));
-  assert.match(String(f1), /2: export const token = 42;/);
-  assert.match(String(f2), /2: export const token = 42;/);
+  const f1 = await tools.read_file.execute!({ path: 'src/a.ts', start_line: 1, end_line: 3 }, toolCtx('4')) as { content?: string; error?: string };
+  const f2 = await tools.read_file.execute!({ path: 'src/a.ts', start_line: 2, end_line: 2 }, toolCtx('5')) as { content?: string; error?: string };
+  assert.match(String(f1.content), /2 \| export const token = 42;/);
+  assert.match(String(f2.content), /2 \| export const token = 42;/);
   assert.equal(contentReads, 1);
   assert.equal(stats.apiCalls, 1);
 
@@ -147,8 +147,8 @@ test('createGitHubTools serves tree/diff from memory, caches files, enforces sub
   assert.equal(stats.apiCalls, 2);
 
   // Further uncached read_file respects budget cap without throwing.
-  const capped = await tools.read_file.execute!({ path: 'src/b.ts' }, toolCtx('7'));
-  assert.match(String(capped), /budget reached/i);
+  const capped = await tools.read_file.execute!({ path: 'src/b.ts' }, toolCtx('7')) as { content?: string; error?: string };
+  assert.match(String(capped.error), /budget reached/i);
   assert.equal(stats.apiCalls, 2);
 });
 
