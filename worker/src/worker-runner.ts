@@ -31,6 +31,13 @@ import {
   type ValidatedMermaidBundle,
 } from '../../core/mermaid.ts';
 import {
+  buildSignedDiagramUrls,
+  buildStatelessDiagramPrompt,
+  STATELESS_DIAGRAM_SCHEMA,
+  type StatelessDiagramBundle,
+  type StatelessRenderedView,
+} from '../../core/stateless-svg.ts';
+import {
   addUsageStats,
   detectCodingAgent,
   estimateUsageCostUsd,
@@ -68,7 +75,7 @@ import {
   selectVerifyCandidates,
   validateVerifyResult,
 } from '../../core/verify.ts';
-import { publishMermaidDiagram } from './assets.ts';
+import { publishMermaidDiagram, publishStatelessSvgDiagram } from './assets.ts';
 import type { GitHubApp } from './github.ts';
 
 export type WorkerRunStage = 'prepare' | 'review' | 'verify' | 'diagram' | 'publish';
@@ -102,6 +109,15 @@ export interface WorkerReviewConfig extends TaskConfig {
   diagramMode: DiagramMode;
   diagramModel: string;
   diagramsEnabled: boolean;
+  workerOrigin?: string;
+  diagramSigningSecret?: string;
+}
+
+export interface PersistedStatelessSvgBundle {
+  title: string;
+  summary: string;
+  headSha: string;
+  views: StatelessRenderedView[];
 }
 
 export type PersistedProducedReview = Omit<ReviewProduceOutput, 'diff'>;
@@ -127,6 +143,7 @@ export interface WorkerRunState {
   repoTree?: string[];
   produced?: PersistedProducedReview;
   mermaidBundle?: ValidatedMermaidBundle;
+  statelessSvgBundle?: PersistedStatelessSvgBundle;
   usage?: UsageStats;
   stages?: StageTimings;
   estCostUsd?: number;
@@ -530,56 +547,132 @@ export async function advanceWorkerRunStage(
     let diagramUsage: UsageStats | undefined;
     let estCostUsd = state.estCostUsd;
     let mermaidBundle: ValidatedMermaidBundle | undefined;
+    let statelessSvgBundle: PersistedStatelessSvgBundle | undefined;
 
     try {
       const diagModel = config.diagramModel || config.model;
       const model = deps.modelOverride || languageModel(diagModel, modelEnv);
-      const prompt = buildMermaidDiagramPrompt({
-        bot: config.bot,
-        repo: task.repo,
-        pr: prep.pr,
-        head: prep.head,
-        diff: state.diff,
-        reviewSummary: state.produced?.summary,
-      });
-      const res = await generateText({
-        model,
-        prompt,
-        output: Output.object({ schema: jsonSchema<MermaidModelOutput>(MERMAID_SCHEMA) }),
-      });
-      const u1 = extractAiSdkUsage(res.totalUsage ?? res.usage);
-      diagramUsage = addUsageStats(diagramUsage, u1);
-      estCostUsd = mergeCost(estCostUsd, diagModel, u1);
+      const normalizedOrigin = (config.workerOrigin || '').trim().replace(/\/+$/, '');
+      const canStatelessSvg = Boolean(
+        normalizedOrigin
+        && /^https:\/\/[^/\s]+$/i.test(normalizedOrigin)
+        && config.diagramSigningSecret,
+      );
 
-      const first = validateMermaidOutput(res.output, prep.head);
-      if (first.bundle && !first.errors.length) {
-        mermaidBundle = first.bundle;
-      } else if (first.errors.length && res.output && !res.output.skip) {
-        // One lightweight repair pass for syntax errors.
+      let fallbackToMermaid = !canStatelessSvg;
+
+      if (canStatelessSvg) {
         try {
-          const repairPrompt = buildMermaidRepairPrompt(res.output, first.errors);
-          const repaired = await generateText({
-            model,
-            prompt: repairPrompt,
-            output: Output.object({ schema: jsonSchema<MermaidModelOutput>(MERMAID_SCHEMA) }),
+          const svgPrompt = buildStatelessDiagramPrompt({
+            bot: config.bot,
+            repo: task.repo,
+            pr: prep.pr,
+            head: prep.head,
+            diff: state.diff,
+            reviewSummary: state.produced?.summary,
           });
-          const u2 = extractAiSdkUsage(repaired.totalUsage ?? repaired.usage);
-          diagramUsage = addUsageStats(diagramUsage, u2);
-          estCostUsd = mergeCost(estCostUsd, diagModel, u2);
-          const second = validateMermaidOutput(repaired.output, prep.head);
-          if (second.bundle) {
-            mermaidBundle = second.bundle;
-          } else if (first.bundle) {
-            mermaidBundle = first.bundle;
+          const svgRes = await generateText({
+            model,
+            prompt: svgPrompt,
+            output: Output.object({ schema: jsonSchema<StatelessDiagramBundle>(STATELESS_DIAGRAM_SCHEMA) }),
+          });
+          const uSvg = extractAiSdkUsage(svgRes.totalUsage ?? svgRes.usage);
+          diagramUsage = addUsageStats(diagramUsage, uSvg);
+          estCostUsd = mergeCost(estCostUsd, diagModel, uSvg);
+
+          const out = svgRes.output;
+          if (out && !out.skip && Array.isArray(out.diagrams) && out.diagrams.length) {
+            const views: StatelessRenderedView[] = [];
+            for (const item of out.diagrams.slice(0, MAX_MERMAID_DIAGRAMS)) {
+              const built = await buildSignedDiagramUrls({
+                workerOrigin: normalizedOrigin,
+                secret: config.diagramSigningSecret!,
+                spec: item.spec,
+              });
+              if (built.ok) {
+                views.push({
+                  id: item.id,
+                  title: item.title || item.spec.title,
+                  caption: item.caption ?? null,
+                  collapsed: Boolean(item.collapsed),
+                  lightUrl: built.lightUrl,
+                  darkUrl: built.darkUrl,
+                });
+              } else {
+                log('worker stage=diagram stateless-svg view skipped:', item.id, built.reason);
+              }
+            }
+            if (views.length) {
+              statelessSvgBundle = {
+                title: out.title || 'PR Architecture Diagram',
+                summary: out.summary || '',
+                headSha: prep.head,
+                views,
+              };
+            } else {
+              // All candidate views exceeded Camo URL limits or failed validation: fall back to native Mermaid.
+              fallbackToMermaid = true;
+            }
           }
-        } catch (repairErr) {
-          log('worker stage=diagram repair failed:', repairErr instanceof Error ? repairErr.message : String(repairErr));
-          if (first.bundle) mermaidBundle = first.bundle;
+        } catch (svgErr) {
+          log('worker stage=diagram stateless-svg failed, falling back to mermaid:', svgErr instanceof Error ? svgErr.message : String(svgErr));
+          fallbackToMermaid = true;
         }
-      } else if (first.bundle) {
-        mermaidBundle = first.bundle;
       }
-      log('worker stage=diagram', `diagrams=${mermaidBundle?.diagrams.length ?? 0}`);
+
+      if (fallbackToMermaid) {
+        const prompt = buildMermaidDiagramPrompt({
+          bot: config.bot,
+          repo: task.repo,
+          pr: prep.pr,
+          head: prep.head,
+          diff: state.diff,
+          reviewSummary: state.produced?.summary,
+        });
+        const res = await generateText({
+          model,
+          prompt,
+          output: Output.object({ schema: jsonSchema<MermaidModelOutput>(MERMAID_SCHEMA) }),
+        });
+        const u1 = extractAiSdkUsage(res.totalUsage ?? res.usage);
+        diagramUsage = addUsageStats(diagramUsage, u1);
+        estCostUsd = mergeCost(estCostUsd, diagModel, u1);
+
+        const first = validateMermaidOutput(res.output, prep.head);
+        if (first.bundle && !first.errors.length) {
+          mermaidBundle = first.bundle;
+        } else if (first.errors.length && res.output && !res.output.skip) {
+          // One lightweight repair pass for syntax errors.
+          try {
+            const repairPrompt = buildMermaidRepairPrompt(res.output, first.errors);
+            const repaired = await generateText({
+              model,
+              prompt: repairPrompt,
+              output: Output.object({ schema: jsonSchema<MermaidModelOutput>(MERMAID_SCHEMA) }),
+            });
+            const u2 = extractAiSdkUsage(repaired.totalUsage ?? repaired.usage);
+            diagramUsage = addUsageStats(diagramUsage, u2);
+            estCostUsd = mergeCost(estCostUsd, diagModel, u2);
+            const second = validateMermaidOutput(repaired.output, prep.head);
+            if (second.bundle) {
+              mermaidBundle = second.bundle;
+            } else if (first.bundle) {
+              mermaidBundle = first.bundle;
+            }
+          } catch (repairErr) {
+            log('worker stage=diagram repair failed:', repairErr instanceof Error ? repairErr.message : String(repairErr));
+            if (first.bundle) mermaidBundle = first.bundle;
+          }
+        } else if (first.bundle) {
+          mermaidBundle = first.bundle;
+        }
+      }
+      log(
+        'worker stage=diagram',
+        statelessSvgBundle
+          ? `statelessSvg=${statelessSvgBundle.views.length}`
+          : `mermaid=${mermaidBundle?.diagrams.length ?? 0}`,
+      );
     } catch (e) {
       log('worker stage=diagram error (fail-safe):', e instanceof Error ? e.message : String(e));
     }
@@ -592,6 +685,7 @@ export async function advanceWorkerRunStage(
         repoTree: undefined,
         changedFiles: undefined,
         mermaidBundle,
+        statelessSvgBundle,
         usage: addUsageStats(state.usage, diagramUsage),
         estCostUsd,
         stages: {
@@ -629,7 +723,25 @@ export async function advanceWorkerRunStage(
     attempt: `${state.taskId}.${state.attempt}`,
   });
 
-  if (result.status === 'done' && state.mermaidBundle?.diagrams.length) {
+  if (result.status === 'done' && state.statelessSvgBundle?.views.length) {
+    try {
+      const pub = await publishStatelessSvgDiagram({
+        app,
+        inst,
+        repo: task.repo,
+        pr: task.pr,
+        bot: config.botLogin,
+        bundle: state.statelessSvgBundle,
+      });
+      if (pub.commentId) {
+        log('worker stateless svg diagram published', pub.commentId);
+      } else if (pub.skipped) {
+        log('worker stateless svg diagram skipped:', pub.skipped);
+      }
+    } catch (e) {
+      log('worker stateless svg diagram publish failed (non-fatal):', e instanceof Error ? e.message : String(e));
+    }
+  } else if (result.status === 'done' && state.mermaidBundle?.diagrams.length) {
     try {
       const pub = await publishMermaidDiagram({
         app,
