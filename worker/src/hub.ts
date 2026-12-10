@@ -496,14 +496,20 @@ export class Hub extends DurableObject<WorkerEnv> {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const started = Date.now();
       try {
+        // Cloudflare Workers rejects error-mode redirects unless fetch_redirect_error is enabled;
+        // redirect: 'manual' prevents following redirects or forwarding Bearer tokens everywhere.
         const res = await fetch(`${cleanUrl}/verify`, {
           method: 'POST',
           headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
           body: '{}',
-          redirect: 'error',
+          redirect: 'manual',
           signal: AbortSignal.timeout(15_000),
         });
         const latencyMs = Date.now() - started;
+        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+          await res.body?.cancel().catch(() => {});
+          return parseHttpRunnerVerifyResponse(res.status || 302, false, '', latencyMs);
+        }
         const text = await res.text();
         last = parseHttpRunnerVerifyResponse(res.status, res.ok, text, latencyMs);
         if (last.ok || (res.status !== 502 && res.status !== 503 && res.status !== 504)) {
@@ -1510,7 +1516,7 @@ export class Hub extends DurableObject<WorkerEnv> {
         method: 'POST',
         headers: { authorization: `Bearer ${dispatchToken}`, 'content-type': 'application/json' },
         body: JSON.stringify(runPayload),
-        redirect: 'error',
+        redirect: 'manual',
         signal: ac.signal,
       });
     } catch (err) {
@@ -1520,6 +1526,11 @@ export class Hub extends DurableObject<WorkerEnv> {
     }
     clearTimeout(connectTimer);
 
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel().catch(() => {});
+      revertIfUnclaimed();
+      throw new Error(`HTTP ${res.status || 302} redirect (redirects are not allowed)`);
+    }
     if (res.status === 503 || res.status === 429) {
       await res.body?.cancel().catch(() => {});
       revertIfUnclaimed();

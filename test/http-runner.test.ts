@@ -393,3 +393,15 @@ test('HTTP runner without static WORKER_URL accepts dynamic workerUrl + callback
     });
   }
 });
+
+test('Worker HTTP runner fetch calls use redirect: manual instead of redirect: error for Cloudflare Workers compatibility', () => {
+  const hubSource = fs.readFileSync(new URL('../worker/src/hub.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(
+    hubSource,
+    /redirect\s*:\s*['"]error['"]/,
+    'Cloudflare Workers rejects fetch redirect: "error" without fetch_redirect_error compatibility flag',
+  );
+  assert.match(hubSource, /\/verify[\s\S]{0,250}redirect\s*:\s*['"]manual['"]/);
+  assert.match(hubSource, /\/run[\s\S]{0,250}redirect\s*:\s*['"]manual['"]/);
+});
+
