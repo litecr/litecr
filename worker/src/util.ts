@@ -1089,7 +1089,9 @@ export function parseHttpRunnerVerifyResponse(
       ? 'RUNNER_TOKEN mismatch: the runner rejected this Worker\'s RUNNER_TOKEN.'
       : status === 404
         ? 'Endpoint returned 404 on POST /verify. Make sure the service is running LiteCR HTTP runner (`serve`).'
-        : `Runner returned HTTP ${status}${data?.error ? `: ${String(data.error)}` : ''}`;
+        : status >= 300 && status < 400
+          ? `Endpoint returned HTTP ${status} redirect (redirects are not allowed for HTTP runner endpoints).`
+          : `Runner returned HTTP ${status}${data?.error ? `: ${String(data.error)}` : ''}`;
     return { ok: false, status, latencyMs, error: hint };
   }
   if (!data || data.ok !== true) {

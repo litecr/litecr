@@ -2292,6 +2292,11 @@ test('POST /admin/api/verify-http-runner enforces auth/CSRF and forwards validat
   const unauthRunnerRes = parseHttpRunnerVerifyResponse(401, false, '{"error":"unauthorized"}', 9);
   assert.equal(unauthRunnerRes.ok, false);
   assert.match(unauthRunnerRes.error, /RUNNER_TOKEN mismatch/);
+
+  const redirectRunnerRes = parseHttpRunnerVerifyResponse(302, false, '', 7);
+  assert.equal(redirectRunnerRes.ok, false);
+  assert.equal(redirectRunnerRes.status, 302);
+  assert.match(redirectRunnerRes.error, /redirect/i);
 });
 
 test('dashboard Cloud Run / HTTP mode & unified Runner AI config save cleanly and deduplicate cascade provider cards', async () => {
