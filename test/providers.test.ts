@@ -194,7 +194,7 @@ test('ReviewContainer starts container with PORT=8080, sets inactivity timeout, 
       return {
         async fetch(input: string | URL | Request) {
           const req = input instanceof Request ? input : new Request(String(input));
-          if (req.url.endsWith('/health')) {
+          if (req.url.endsWith('/healthz')) {
             healthAttempts++;
             return new Response(healthAttempts >= 2 ? 'ok' : 'starting', { status: healthAttempts >= 2 ? 200 : 503 });
           }
@@ -253,6 +253,24 @@ test('ReviewContainer starts container with PORT=8080, sets inactivity timeout, 
 
   // Missing container binding returns 503
   assert.equal((await handleContainerFetch(undefined, {}, new Request('https://container/run', { method: 'POST' }))).status, 503);
+
+  // Readiness timeout returns 502 (not 503) so Hub surfaces boot failure instead of looping as busy
+  const deadContainer: ContainerLike = {
+    get running() { return true; },
+    start() {},
+    async setInactivityTimeout() {},
+    getTcpPort() {
+      return { async fetch() { return new Response('not found', { status: 404 }); } };
+    },
+  };
+  const timeoutRes = await handleContainerFetch(
+    deadContainer,
+    env,
+    new Request('https://container/run', { method: 'POST', body: '{}' }),
+    { readyTimeoutMs: 25, readyPollMs: 5 },
+  );
+  assert.equal(timeoutRes.status, 502);
+  assert.match(await timeoutRes.text(), /not ready in time/);
 });
 
 test('graphqlAuthorAllowed strips only a literal [bot] suffix', () => {

@@ -56,7 +56,7 @@ async function waitUntilReady(
   let lastError = 'container did not become ready';
   while (Date.now() < deadlineMs) {
     try {
-      const res = await port.fetch('http://container/health');
+      const res = await port.fetch('http://container/healthz');
       if (res.ok) {
         await res.body?.cancel().catch(() => {});
         return;
@@ -118,7 +118,7 @@ export async function handleContainerFetch(
         opts.readyPollMs ?? READY_POLL_MS,
       );
     } catch (err) {
-      return new Response(err instanceof Error ? err.message : String(err), { status: 503 });
+      return new Response(err instanceof Error ? err.message : String(err), { status: 502 });
     }
 
     const headers = new Headers();
