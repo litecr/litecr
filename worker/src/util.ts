@@ -201,9 +201,7 @@ export const OVERRIDE_KEYS = [
 
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?$/;
 const ADMIN_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
-const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const WORKFLOW_RE = /^[A-Za-z0-9._-]{1,128}$/;
-const REF_RE = /^[A-Za-z0-9._/-]{1,128}$/;
+const CONTAINER_INSTANCES = new Set(['lite', 'basic', 'standard-1', 'standard-2', 'standard-3', 'standard-4']);
 
 export function parseAdminUserLogins(raw: unknown): string[] {
   const seen = new Set<string>();
@@ -630,30 +628,14 @@ function validateProviderNode(node: unknown, depth: number): void {
       assertFiniteRange(spec.maxConcurrency, 'http.maxConcurrency', 1, 32);
       assertFiniteRange(spec.timeoutSec, 'http.timeoutSec', 30, 3600);
       break;
-    case 'github-actions':
-      if (typeof spec.repo !== 'string' || !REPO_RE.test(spec.repo) || spec.repo.includes('..')) {
-        throw new Error('github-actions provider requires "repo" in "owner/name" format');
-      }
-      if (spec.workflow !== undefined) {
-        if (typeof spec.workflow !== 'string' || !WORKFLOW_RE.test(spec.workflow) || spec.workflow.includes('..')) {
-          throw new Error('github-actions provider "workflow" must be a safe filename');
+    case 'container':
+      assertFiniteRange(spec.maxConcurrency, 'container.maxConcurrency', 1, 32);
+      assertFiniteRange(spec.timeoutSec, 'container.timeoutSec', 30, 3600);
+      assertFiniteRange(spec.sleepAfterSec, 'container.sleepAfterSec', 10, 3600);
+      if (spec.instance !== undefined && spec.instance !== null && spec.instance !== '') {
+        if (typeof spec.instance !== 'string' || !CONTAINER_INSTANCES.has(spec.instance)) {
+          throw new Error('container.instance must be one of: lite, basic, standard-1, standard-2, standard-3, standard-4');
         }
-      }
-      if (spec.ref !== undefined) {
-        if (typeof spec.ref !== 'string' || !REF_RE.test(spec.ref) || spec.ref.includes('..')) {
-          throw new Error('github-actions provider "ref" must be a valid git ref');
-        }
-      }
-      assertFiniteRange(spec.maxConcurrency, 'github-actions.maxConcurrency', 1, 32);
-      if (spec.pool !== undefined && spec.pool !== false && spec.pool !== true) {
-        if (!spec.pool || typeof spec.pool !== 'object' || Array.isArray(spec.pool)) {
-          throw new Error('github-actions "pool" must be a boolean or object');
-        }
-        const pool = spec.pool as Record<string, unknown>;
-        assertFiniteRange(pool.idleTimeoutSec, 'pool.idleTimeoutSec', 0, 3600);
-        assertFiniteRange(pool.maxRuntimeSec, 'pool.maxRuntimeSec', 60, 3000);
-        assertFiniteRange(pool.minIdle, 'pool.minIdle', 0, 32);
-        assertFiniteRange(pool.startupTimeoutSec, 'pool.startupTimeoutSec', 30, 1800);
       }
       break;
     case 'cascade':

@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 // pr-review-bot runner CLI.
 //   runner            self-hosted provider: connect to the Worker via WebSocket and review pushed tasks
-//   serve             HTTP serverless provider (Cloud Run, Fly.io, Render): listen on $PORT for POST /run
+//   serve             HTTP / Cloudflare Container provider: listen on $PORT for POST /run
 //   auto              container default: run `serve` when $PORT is set, otherwise `runner`
-//   run-task <id>     one task (GitHub Actions provider): claim it from the Worker, review, report
 import { detectExplicitEnvKeys, loadConfig } from './core/config.ts';
 import { checkGitVersion } from './core/review.ts';
 import { startSelfHosted } from './runner/self-hosted.ts';
 import { createHttpRunnerServer } from './runner/http.ts';
-import { claimAndRunTask } from './runner/runtime.ts';
 import { makeNotify } from './runner/notify.ts';
 
 const log = (...a: unknown[]): void => console.log(new Date().toISOString(), ...a);
@@ -18,7 +16,7 @@ const need = (k: string): string => {
   return v;
 };
 
-const [rawCmd, arg] = process.argv.slice(2);
+const [rawCmd] = process.argv.slice(2);
 const cmd = rawCmd === 'auto' ? (process.env.PORT ? 'serve' : 'runner') : rawCmd;
 const explicitKeys = detectExplicitEnvKeys(process.env);
 const config = loadConfig(process.env, { requireBot: false });
@@ -73,25 +71,7 @@ if (cmd === 'runner') {
   for (const s of ['SIGINT', 'SIGTERM'] as const) {
     process.on(s, async () => { log('stopping http runner'); await srv.stop(); process.exit(0); });
   }
-} else if (cmd === 'run-task' && arg) {
-  const workerUrl = need('WORKER_URL').replace(/\/$/, '');
-  checkGitVersion();
-  const taskId = Number(arg);
-  if (!Number.isInteger(taskId) || taskId <= 0) {
-    console.error(`invalid task id "${arg}"`);
-    process.exit(2);
-  }
-  const outcome = await claimAndRunTask({
-    workerUrl,
-    runnerToken,
-    taskId,
-    baseConfig: config,
-    explicitKeys,
-    via: 'github-actions',
-    log,
-  });
-  process.exit(!outcome.claimed || outcome.result.status === 'failed' ? 1 : 0);
 } else {
-  console.error('usage: pr-review-bot runner | serve | auto | run-task <task-id>');
+  console.error('usage: pr-review-bot runner | serve | auto');
   process.exit(2);
 }

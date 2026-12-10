@@ -2,7 +2,7 @@
 
 > 原名 `pr-review-bot`；官网：[https://litecr.github.io/](https://litecr.github.io/)
 
-一个用 GitHub App 身份、由 LLM 做代码审查的 PR review bot。入口在 Cloudflare Worker，审查交给可插拔的 provider（自建 runner、GitHub Actions……）执行。开源（MIT），不依赖 still.fail。
+一个用 GitHub App 身份、由 LLM 做代码审查的 PR review bot。入口在 Cloudflare Worker，审查交给可插拔的 provider（Worker 内置代理、Cloudflare Containers、无状态 HTTP runner、WebSocket self-hosted runner）执行。开源（MIT），不依赖 still.fail。
 
 ## 1. 目标与行为
 
@@ -25,11 +25,11 @@ GitHub App webhook
 │ Cron（每 15 分钟）：对账，补出漏掉的任务                           │
 │ 唯一持有 App 私钥：给每个任务签发 1 小时的 installation token       │
 └───────┬───────────────────────────────────────────┬──────────────┘
-        │ WebSocket /connect（推任务）               │ workflow_dispatch
+        │ WebSocket /connect（推任务）               │ POST /run（DO Container / HTTPS）
         ▼                                           ▼
- self-hosted provider                         github-actions provider
- （Docker 或 Node 常驻进程，                    （私有 runner 仓库里的一个 workflow，
-   能出站即可，无需公网地址）                      每个任务一次运行）
+ self-hosted provider                         container / http provider
+ （Docker 或 Node 常驻进程，                    （Cloudflare Containers 或
+   能出站即可，无需公网地址）                      Cloud Run 等 scale-to-zero 容器）
         │                                           │
         └──────────────► 审查核心（同一份代码 / 同一个镜像）◄─┘
                          clone → LLM 审查（只读）→ 以 App 身份发 review → 回报结果
@@ -39,16 +39,14 @@ GitHub App webhook
 
 ```
 litecr/                   （公开，MIT）
-  worker/                 Worker + DO：入口、调度（providers.ts）、对账、token 签发
+  worker/                 Worker + DO：入口、调度（providers.ts）、ReviewContainer、对账、token 签发
   core/                   审查核心：runTask(task, {token, config}) → 发 review
-  runner/                 self-hosted provider：WebSocket 客户端 + 并发控制 + 通知
-  cli.ts                  `runner`（self-hosted 常驻）/ `run-task <id>`（Actions 里跑一个任务）
-  .github/workflows/review.yml   GitHub Actions provider：可复用 workflow（workflow_call）
-  examples/runner-repo/   runner 仓库的 workflow 示例
-  Dockerfile              core + runner + git（无需外部 CLI）
+  runner/                 checkout runner：WebSocket 客户端（self-hosted）+ HTTP 服务（http / container）
+  cli.ts                  `auto` / `runner`（WebSocket 常驻）/ `serve`（HTTP 容器）
+  wrangler.jsonc          免费版 Cloudflare Worker 部署配置（无 Container 绑定）
+  wrangler.containers.jsonc  Workers Paid + Cloudflare Containers 可选配置
+  Dockerfile              core + runner + git + ripgrep（无需外部 CLI）
   test/                   单元测试 + 端到端（wrangler dev + 假 GitHub）
-pr-review-runner/         （你自己的私有仓库）
-  .github/workflows/review.yml   on: workflow_dispatch → uses: litecr/litecr/.github/workflows/review.yml@main
 ```
 
 ## 3. 任务模型（DO 的 SQLite）
@@ -74,24 +72,25 @@ GitHub delivery id 另存一张表，同一投递重发直接忽略。
 - `wait`：以后可能接（忙满、刚断线）；
 - `unavailable`：现在接不了。
 
-内置三种：
+内置四种执行 provider + `cascade`：
 
 | type | 说明 | 参数 |
 |---|---|---|
-| `self-hosted` | 推给在线且有空位的 runner（WebSocket）。没有 runner 连着超过 `offlineAfter` 秒就是 unavailable，否则 wait | `offlineAfter`（默认 60） |
+| `worker` | **默认**。在 Cloudflare Worker 免费版内通过 GitHub API 全仓只读 Agent + 独立 Verifier + 原生 Mermaid 完成审查；没配模型 API Key 时 unavailable | `model`（默认 claude-sonnet-5-5）、`maxConcurrency`（默认 2）、`maxDiffKB`（默认 300）、`visibility`（可选） |
+| `container` | Cloudflare Containers（Workers Paid，经 `wrangler.containers.jsonc` 启用 `REVIEWER_CONTAINER` DO 绑定）。运行内置 `Dockerfile`（含 `git` + `ripgrep` + `runner/http.ts`），按需启动、复用热槽位、闲时按 `sleepAfterSec` 自动休眠。未绑定时（免费版）直接返回 `unavailable` 供 `cascade` 透明回退 | `maxConcurrency`（默认 2）、`timeoutSec`（默认 900）、`sleepAfterSec`（默认 300）、`instance`（可选 `lite`/`basic`/`standard-1..4`）、`visibility`（可选） |
 | `http` | 通用无状态 HTTPS runner（适配 GCP Cloud Run / Fly.io / 容器平台，scale-to-zero）。Worker `POST <url>/run`（`Authorization: Bearer <RUNNER_TOKEN>`），runner 立即返回 `200 application/x-ndjson` 流并定期输出心跳保持容器 CPU 分配，同时经 `POST /tasks/:id/claim` 向 Worker 领取短时 GitHub token 与 `/admin` 下发的运行时配置。支持 `/healthz` 与 `/verify`（`/admin` 一键验活）；并发满时返回 `503`（`wait`），错误进入退避并可降级到 cascade 下一级 | `url`（HTTPS，必填）、`maxConcurrency`（默认 2）、`timeoutSec`（默认 900）、`visibility`（可选） |
-| `github-actions` | 在 runner 仓库 dispatch workflow。默认 one-shot（每任务起一次）；开启 `pool` 后改为按需扩缩容的 **warm pool**（scale-to-zero）：空闲池化 runner 直接 WebSocket 复用，无空闲时按需求补起新 VM（不超过 `maxConcurrency`），空闲超过 `idleTimeoutSec` 或运行时长达到 `maxRuntimeSec` 时通过两阶段 `draining` / `drain_ack` 优雅退出，超出 `minIdle` 的多余空闲 VM 会立即回收 | `repo`（必填）、`workflow`（默认 review.yml）、`ref`（默认 main）、`maxConcurrency`（默认 2）、`visibility`（可选 `"public"` / `"private"`）、`pool`（可选 `true` 或 `{ idleTimeoutSec, maxRuntimeSec, minIdle, startupTimeoutSec }`） |
-| `worker` | **默认**。在 Worker 里用 GitHub API 取 diff、直接调模型 API（强制 tool 输出结构化结果）后发 review；只看得到 diff。没配 `ANTHROPIC_API_KEY` 时 unavailable | `model`（默认 claude-sonnet-5-5）、`maxConcurrency`（默认 2）、`maxDiffKB`（默认 300，超出截断并在 summary 里说明）、`visibility`（可选） |
+| `self-hosted` | 推给在线且有空位的 runner（WebSocket）。没有 runner 连着超过 `offlineAfter` 秒就是 unavailable，否则 wait | `offlineAfter`（默认 60）、`visibility`（可选） |
 | `cascade` | 按顺序尝试与任务 `visibility` 匹配的子 provider：当前级 unavailable，或 wait 超过 `after` 秒，就降到下一匹配级；某级接下后执行失败，重试从下一匹配级开始。本身也是 provider，可嵌套 | `providers`（列表）、`after`（默认 180）、`visibility`（可选） |
 
-> `visibility` 采用 fail-closed 策略：`"public"` 只接受明确为公开仓库的任务（`repo_private === 0`），未知可见性一律按私有处理，避免私有仓库任务落到公开 Actions 仓库并暴露运行日志。可将公开仓库与私有仓库分别路由到公开/私有 Actions 池化 runner。
+> `visibility` 采用 fail-closed 策略：`"public"` 只接受明确为公开仓库的任务（`repo_private === 0`），未知可见性一律按私有处理。
 
-例：self-hosted 优先、3 分钟没接就交给 Actions：
+例：self-hosted 优先、离线时走 Cloudflare Container，免费版未绑定容器时透明退回 Worker：
 
 ```json
 { "type": "cascade", "after": 180,
   "providers": [ { "type": "self-hosted" },
-                 { "type": "github-actions", "repo": "stkevintan/pr-review-runner" } ] }
+                 { "type": "container", "maxConcurrency": 2 },
+                 { "type": "worker" } ] }
 ```
 
 只用一种就直接写它，比如 `{ "type": "self-hosted" }`；不配置 `PROVIDER` 就是 `{ "type": "worker" }`。改了 `PROVIDER` 之后，挂在已不存在的 provider 上的任务会回到 pending，按新配置重新派发。

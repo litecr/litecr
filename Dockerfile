@@ -3,7 +3,7 @@
 #   Self-hosted WS:     docker run -e WORKER_URL=... -e RUNNER_TOKEN=... ghcr.io/litecr/litecr:latest
 # Model, review settings, and API keys are pushed automatically from the Worker's /admin panel (local env vars override them).
 FROM node:22-slim
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates ripgrep && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev

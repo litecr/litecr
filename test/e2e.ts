@@ -1,5 +1,5 @@
 // End to end: `wrangler dev` (the real Worker + Hub) against a fake GitHub and a local git remote,
-// with an in-process self-hosted runner and the run-task CLI standing in for GitHub Actions.
+// with an in-process self-hosted runner cascading through Cloudflare Containers (unbound skip) to in-Worker review.
 // Run: node test/e2e.ts
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -45,7 +45,11 @@ const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
 const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const pem = privateKey.export({ type: 'pkcs1', format: 'pem' }) as string;
 const envFile = path.join(os.tmpdir(), `prb-e2e-${process.pid}.env`);
-const provider = { type: 'cascade', after: 4, providers: [{ type: 'self-hosted', offlineAfter: 2 }, { type: 'github-actions', repo: 'acme/runner' }] };
+const provider = {
+  type: 'cascade',
+  after: 4,
+  providers: [{ type: 'self-hosted', offlineAfter: 2 }, { type: 'container' }, { type: 'worker' }],
+};
 const persist = fs.mkdtempSync(path.join(os.tmpdir(), 'prb-e2e-state-'));
 let wrangler: ChildProcess | null = null;
 let wlog = '';
@@ -114,25 +118,13 @@ function newHead(n: number | string): string {
   return head;
 }
 
-function runTaskCli(id: string | number): Promise<{ code: number | null; out: string }> {
-  return new Promise(resolve => {
-    const p = spawn(process.execPath, [path.join(root, 'cli.ts'), 'run-task', String(id)], {
-      env: {
-        ...process.env, WORKER_URL: BASE, RUNNER_TOKEN,
-        BOT_SLUG: BOT, GITHUB_API: gh.api, GITHUB_GIT_BASE: git.gitBase, WORK_DIR: path.join(git.root, 'wd-actions'),
-        ANTHROPIC_API_KEY: 'test-model-key', ANTHROPIC_BASE_URL: gh.api, REVIEW_AUTHORS: 'alice',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let out = '';
-    p.stdout.on('data', (d: Buffer | string) => { out += String(d); });
-    p.stderr.on('data', (d: Buffer | string) => { out += String(d); });
-    p.on('exit', code => resolve({ code, out }));
-  });
-}
-
 try {
-  await startWorker([`PROVIDER='${JSON.stringify(provider)}'`, 'ALLOWED_OWNERS=acme,broken,paused']);
+  await startWorker([
+    `PROVIDER='${JSON.stringify(provider)}'`,
+    'ALLOWED_OWNERS=acme,broken,paused',
+    'ANTHROPIC_API_KEY=test-model-key',
+    `ANTHROPIC_BASE_URL=${gh.api}`,
+  ]);
 
   // --- entry checks
   {
@@ -228,7 +220,7 @@ try {
     log('ok  thread follow-up');
   }
 
-  // --- runner offline: the cascade falls back to GitHub Actions
+  // --- runner offline: the cascade skips unbound container and falls back to in-Worker review
   await runner.stop(); runner = null;
   await until('runner gone', async () => (await status()).runners.length === 0);
   const head1b = newHead('1b');
@@ -240,18 +232,11 @@ try {
     assert.equal(c1b.conclusion, 'skipped');
     assert.match(c1b.output?.summary || '', /superseded/);
   }
-  const d = await until('workflow dispatch', () => gh.s.dispatches[0], 40000);
-  assert.equal(d.repo, 'acme/runner'); assert.equal(d.workflow, 'review.yml'); assert.equal(d.ref, 'main');
-  const dInputs = d.inputs as { task_id: string };
-  const run1 = await runTaskCli(dInputs.task_id);
-  assert.equal(run1.code, 0, run1.out);
-  assert.equal(reviews().at(-1)!.commit_id, head2);
-  assert.ok(reviews().at(-1)!.body.includes('**Previous findings**\n- ✅ fixed · #1 `app.js:2`'), 'Actions run continues from the earlier round');
-  assert.match(reviews().at(-1)!.body, /· github-actions · anthropic:claude-sonnet-5-5\. Comment/);
-  const st = await status();
-  assert.equal(st.recent.find(t => String(t.id) === dInputs.task_id)?.state, 'done');
-  assert.equal((await runTaskCli(dInputs.task_id)).code, 1);
-  log('ok  fallback to GitHub Actions');
+  await until('head2 reviewed via cascade fallback to worker', () => reviews().at(-1)!.commit_id === head2, 40000);
+  assert.ok(reviews().at(-1)!.body.includes('**Previous findings**\n- ✅ fixed · #1 `app.js:2`'), 'fallback run continues from the earlier round');
+  assert.match(reviews().at(-1)!.body, /· worker · anthropic:claude-sonnet-5-5\. Comment/);
+  await until('head2 task done', async () => (await status()).recent.find(t => t.head_sha === head2)?.state === 'done');
+  log('ok  fallback from offline self-hosted (skipping unbound container) to in-Worker');
 
   // --- reconciliation picks up a command whose webhook never arrived
   gh.s.prs['acme/app#2'] = { ...gh.s.prs['acme/app#1']!, number: 2, user: { login: 'Copilot' }, head: { sha: 'c'.repeat(40), ref: 'x' } };
@@ -262,10 +247,12 @@ try {
   const rec = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json() as { created: number };
   assert.equal(rec.created, 2);
   assert.equal((await status()).recent.filter(t => t.pr === 2).map(t => t.trigger).join(), 'command');
-  const ds = await until('two dispatches', () => (gh.s.dispatches.length >= 3 ? gh.s.dispatches.slice(1, 3) : null), 40000);
-  for (const d2 of ds) assert.equal((await runTaskCli((d2.inputs as { task_id: string }).task_id)).code, 0);
+  await until('reconciled command reviewed', () => reviews().length === before + 1, 40000);
+  await until('reconciled PR #2 task settled', async () => {
+    const t2 = (await status()).recent.find(t => t.pr === 2);
+    return t2 && (t2.state === 'done' || t2.state === 'skipped');
+  }, 40000);
   delete gh.s.prs['acme/app#2'];
-  assert.equal(reviews().length, before + 1);
   assert.deepEqual(gh.s.reactions[String(c2)]!.map(x => x.content), ['eyes']);
   const rec2 = await (await fetch(BASE + '/reconcile', { method: 'POST', headers: { authorization: 'Bearer ' + RUNNER_TOKEN } })).json() as { created: number };
   assert.equal(rec2.created, 0);
@@ -278,12 +265,11 @@ try {
   await until('runner back', async () => (await status()).runners.length === 1);
   process.env.FAKE_LLM_FAIL = '1';
   await hook('pull_request', prEvent());
-  const d3 = await until('retry dispatched to Actions after the runner failed', () => gh.s.dispatches[3], 90000);
+  await until('runner failure notified', () => notes.some(n => /failed/.test(n)), 30000);
   delete process.env.FAKE_LLM_FAIL;
-  assert.ok(notes.some(n => /failed/.test(n)), 'runner failure notified');
-  assert.equal((await runTaskCli((d3.inputs as { task_id: string }).task_id)).code, 0);
-  assert.equal(reviews().at(-1)!.commit_id, head3);
-  log('ok  failure on self-hosted falls through to Actions');
+  await until('head3 retried in worker after self-hosted failed', () => reviews().at(-1)!.commit_id === head3, 60000);
+  assert.match(reviews().at(-1)!.body, /· worker · anthropic:claude-sonnet-5-5\. Comment/);
+  log('ok  failure on self-hosted falls through to in-Worker');
 
   // Without GitHub OAuth credentials, /admin stays disabled (404) even though RUNNER_TOKEN is set
   assert.equal((await fetch(BASE + '/admin')).status, 404);
@@ -566,113 +552,6 @@ try {
 
     await runner.stop(); runner = null;
     log('ok  opt-in orphan-branch visual diagrams');
-  }
-
-  // --- GitHub Actions warm pool + public/private visibility routing + excess drain + idle scale-to-zero
-  {
-    stopWorker();
-    await until('port free', async () => { try { await fetch(BASE + '/'); return false; } catch { return true; } });
-    const poolProvider = {
-      type: 'cascade',
-      after: 60,
-      providers: [
-        { type: 'github-actions', repo: 'acme/public-runner', visibility: 'public', maxConcurrency: 2, pool: { idleTimeoutSec: 10, maxRuntimeSec: 60, minIdle: 1 } },
-        { type: 'github-actions', repo: 'acme/private-runner', visibility: 'private', maxConcurrency: 2, pool: { idleTimeoutSec: 10, maxRuntimeSec: 60, minIdle: 1 } },
-      ],
-    };
-    await startWorker([`PROVIDER='${JSON.stringify(poolProvider)}'`]);
-    const dispatchesBefore = gh.s.dispatches.length;
-
-    // 1. Public PR triggers a warm pool workflow dispatch on acme/public-runner
-    const head9 = newHead(9);
-    await hook('pull_request', { ...prEvent(), repository: { full_name: 'acme/app', private: false } });
-    const pubDispatch = await until('public pool dispatch', () => gh.s.dispatches[dispatchesBefore]);
-    assert.equal(pubDispatch.repo, 'acme/public-runner');
-    const pubInputs = pubDispatch.inputs as { mode: string; pool_group: string; boot_id: string; idle_timeout: string; max_runtime: string };
-    assert.equal(pubInputs.mode, 'pool');
-    assert.equal(pubInputs.pool_group, 'pool:p.0');
-    assert.ok(pubInputs.boot_id);
-    assert.equal(pubInputs.idle_timeout, '10');
-    assert.equal(pubInputs.max_runtime, '60');
-    await until('boot recorded in status', async () => ((await status()).booting || []).some(b => b.id === pubInputs.boot_id));
-
-    // 2. Simulated pooled Actions VM connects -> boot cleared, task assigned & completed with github-actions footer
-    const poolWorker1 = startSelfHosted({
-      workerUrl: BASE,
-      runnerToken: RUNNER_TOKEN,
-      capacity: 1,
-      name: 'gha-pub-1',
-      group: pubInputs.pool_group,
-      bootId: pubInputs.boot_id,
-      via: 'github-actions',
-      idleTimeoutMs: 2500,
-      config,
-      notify: () => {},
-      log: () => {},
-    });
-    await until('head9 reviewed by warm pool', () => reviews().at(-1)!.commit_id === head9);
-    assert.match(reviews().at(-1)!.body, /· github-actions · anthropic:claude-sonnet-5-5\. Comment/);
-    await until('head9 done & boot cleared', async () => {
-      const st = await status();
-      return st.recent.find(t => t.head_sha === head9)?.state === 'done' && (st.booting || []).length === 0;
-    });
-
-    // 3. Second public PR reuses the SAME warm VM immediately with ZERO new workflow dispatches
-    const head10 = newHead(10);
-    await hook('pull_request', { ...prEvent(), repository: { full_name: 'acme/app', private: false } });
-    await until('head10 reviewed on warm pool reuse', () => reviews().at(-1)!.commit_id === head10);
-    assert.equal(gh.s.dispatches.length, dispatchesBefore + 1, 'warm pool reused without dispatching another workflow');
-
-    // 4. Excess idle worker beyond minIdle=1 is immediately drained by the Hub (oldest first)
-    const poolWorker2 = startSelfHosted({
-      workerUrl: BASE,
-      runnerToken: RUNNER_TOKEN,
-      capacity: 1,
-      name: 'gha-pub-2',
-      group: pubInputs.pool_group,
-      via: 'github-actions',
-      idleTimeoutMs: 1200,
-      config,
-      notify: () => {},
-      log: () => {},
-    });
-    await poolWorker1.done; // older worker drained immediately when 2nd idle worker joined
-    await until('only fresher worker remains', async () => {
-      const st = await status();
-      return st.runners.length === 1 && st.runners[0]!.name === 'gha-pub-2';
-    });
-
-    // 5. Private PR NEVER uses the warm public pool -> dispatches acme/private-runner instead
-    const head11 = newHead(11);
-    await hook('pull_request', { ...prEvent(), repository: { full_name: 'acme/app', private: true } });
-    const privDispatch = await until('private pool dispatch', () => gh.s.dispatches[dispatchesBefore + 1]);
-    assert.equal(privDispatch.repo, 'acme/private-runner');
-    const privInputs = privDispatch.inputs as { mode: string; pool_group: string; boot_id: string };
-    assert.equal(privInputs.mode, 'pool');
-    assert.equal(privInputs.pool_group, 'pool:p.1');
-
-    // 6. Remaining warm public worker hits idleTimeoutMs -> drains gracefully (scale to zero!)
-    await poolWorker2.done;
-    await until('public pool scaled to zero', async () => (await status()).runners.filter(r => r.group === 'pool:p.0').length === 0);
-
-    // 7. Connect private pool worker briefly to complete head11 and scale down cleanly
-    const privWorker = startSelfHosted({
-      workerUrl: BASE,
-      runnerToken: RUNNER_TOKEN,
-      capacity: 1,
-      name: 'gha-priv-1',
-      group: privInputs.pool_group,
-      bootId: privInputs.boot_id,
-      via: 'github-actions',
-      idleTimeoutMs: 500,
-      config,
-      notify: () => {},
-      log: () => {},
-    });
-    await until('head11 reviewed by private pool', () => reviews().at(-1)!.commit_id === head11);
-    await privWorker.done;
-    await until('all pools scaled to zero', async () => (await status()).runners.length === 0);
-    log('ok  GitHub Actions warm pool + public/private visibility routing');
   }
 
   console.log('e2e passed');

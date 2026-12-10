@@ -4,9 +4,9 @@ import { DurableObject } from 'cloudflare:workers';
 import { GitHubApp } from './github.ts';
 import {
   buildProvider,
-  GitHubActions,
   InWorker,
   type CascadeStage,
+  type ContainerRunner,
   type HttpRunner,
   type ProviderNode,
   type SchedulableTask,
@@ -102,13 +102,13 @@ import type {
 
 export interface WorkerEnv extends WorkerEnvVars {
   HUB: DurableObjectNamespace;
+  REVIEWER_CONTAINER?: DurableObjectNamespace;
 }
 
 const MAX_ATTEMPTS = 3;
 const LEASE_MS = 60 * 60 * 1000;        // no result this long after it started (claimed / assigned) = retried; > the 45-minute job timeout
-const CLAIM_MS = 10 * 60 * 1000;        // a dispatched workflow that never claimed its task by then is retried
+const CLAIM_MS = 10 * 60 * 1000;        // a dispatched HTTP/container run that never claimed its task by then is retried
 const ORPHAN_MS = 2 * 60 * 1000;        // a task whose self-hosted runner dropped and did not come back is re-offered
-const POOL_ORPHAN_MS = 30 * 1000;       // ephemeral Actions pool VMs rarely reconnect after dropping
 const TICK_MS = 15 * 1000;              // alarm cadence while tasks are pending or assigned
 const WORKER_STAGE_DELAY_MS = 50;       // near-immediate alarm hop between staged in-Worker review phases
 const KEEP_MS = 14 * 24 * 3600 * 1000;  // finished tasks are kept this long
@@ -177,17 +177,6 @@ type RecentTaskRow = {
   detail: string | null;
   updated_at: number;
 };
-
-type PoolBootRow = {
-  id: string;
-  provider: string;
-  started_at: number;
-};
-
-interface PoolBootBackoff {
-  fails: number;
-  until: number;
-}
 
 interface RunnerAttachment {
   authed: boolean;
@@ -386,7 +375,7 @@ export class Hub extends DurableObject<WorkerEnv> {
   provider: ProviderNode<LoadedTask>;
   dispatching = false;
   redispatch = false;
-  poolDemandMap = new Map<string, number>();
+  containerBusySlots = new Map<string, Set<number>>();
   appOwnerCache: AppOwnerInfo | null = null;
   appOwnerPending: Promise<AppOwnerInfo | null> | null = null;
 
@@ -408,7 +397,6 @@ export class Hub extends DurableObject<WorkerEnv> {
     this.checkChains = new Map();
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
-    this.sql.exec('CREATE TABLE IF NOT EXISTS pool_boots (id TEXT PRIMARY KEY, provider TEXT NOT NULL, started_at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS worker_runs (task_id INTEGER PRIMARY KEY, state_json TEXT NOT NULL, updated_at INTEGER NOT NULL)');
     initAnalyticsSchema(this.sql);
     this.overrides = this.loadOverrides();
@@ -1213,8 +1201,8 @@ export class Hub extends DurableObject<WorkerEnv> {
       const body = await req.json<ResultPayload>();
       const ok = await this.result(Number(m[1]), body, row => {
         const kind = row.provider && this.kindOf(row.provider);
-        if ((kind === 'github-actions' || kind === 'http') && !row.runner) return true;
-        return (kind === 'self-hosted' || (kind === 'github-actions' && !!row.runner))
+        if ((kind === 'http' || kind === 'container') && !row.runner) return true;
+        return kind === 'self-hosted'
           && typeof body.runnerId === 'string' && body.runnerId.length > 0
           && (row.runner === body.runnerId || row.orphan_at != null);
       });
@@ -1351,7 +1339,6 @@ export class Hub extends DurableObject<WorkerEnv> {
     try {
       do {
         this.redispatch = false;
-        this.poolDemandMap.clear();
         const pending = this.sql
           .exec<TaskRow>(`SELECT * FROM tasks WHERE state = 'pending' AND (retry_at IS NULL OR retry_at <= ?) ORDER BY id LIMIT 50`, Date.now())
           .toArray()
@@ -1379,7 +1366,6 @@ export class Hub extends DurableObject<WorkerEnv> {
           }
         }
       } while (this.redispatch);
-      this.shrinkExcessPoolRunners();
     } finally { this.dispatching = false; }
     await this.schedule();
   }
@@ -1482,17 +1468,7 @@ export class Hub extends DurableObject<WorkerEnv> {
       for (const tid of Array.isArray(m.running) ? m.running : []) {
         this.sql.exec(`UPDATE tasks SET runner = ?, orphan_at = NULL WHERE id = ? AND state = 'assigned'`, id, Number(tid));
       }
-      if (group.startsWith('pool:')) {
-        const providerPath = group.slice('pool:'.length);
-        if (typeof m.bootId === 'string' && m.bootId) {
-          this.sql.exec('DELETE FROM pool_boots WHERE id = ? AND provider = ?', m.bootId, providerPath);
-        } else {
-          this.sql.exec('DELETE FROM pool_boots WHERE id = (SELECT id FROM pool_boots WHERE provider = ? ORDER BY started_at ASC LIMIT 1)', providerPath);
-        }
-        this.sql.exec('DELETE FROM kv WHERE k = ?', `boot_backoff:${providerPath}`);
-      } else {
-        this.touchRunner();
-      }
+      this.touchRunner();
       await this.dispatch();
       return;
     }
@@ -1518,8 +1494,7 @@ export class Hub extends DurableObject<WorkerEnv> {
     if (!st.group) this.touchRunner();
     // Its tasks wait a little for it to come back (it reports them as running), then are re-offered.
     this.sql.exec(`UPDATE tasks SET orphan_at = ? WHERE runner = ? AND state = 'assigned'`, Date.now(), st.id);
-    if (st.group?.startsWith('pool:')) await this.dispatch();
-    else await this.schedule();
+    await this.schedule();
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
@@ -1602,84 +1577,116 @@ export class Hub extends DurableObject<WorkerEnv> {
     return 'assigned';
   }
 
-  // ---------- GitHub Actions ----------
-  async dispatchWorkflow(t: LoadedTask, path: string, p: GitHubActions): Promise<void> {
-    const inst = await this.app.repoInstallation(p.repo);
-    const { token } = await this.app.installationToken(inst, p.repo, undefined, { actions: 'write', metadata: 'read' });
-    await this.app.request('POST', `/repos/${p.repo}/actions/workflows/${encodeURIComponent(p.workflow)}/dispatches`,
-      { token, body: { ref: p.ref, inputs: { task_id: String(t.id) } } });
-    this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: Date.now(), claimed_at: null, orphan_at: null });
+  // ---------- Cloudflare Containers (REVIEWER_CONTAINER DO binding) ----------
+  hasContainerBinding(): boolean {
+    return Boolean(this.env.REVIEWER_CONTAINER);
   }
 
-  bootingWorkers(path: string): number {
-    return this.sql.exec<CountRow>('SELECT COUNT(*) AS n FROM pool_boots WHERE provider = ?', path).one().n;
-  }
-
-  notePoolDemand(path: string): number {
-    const n = (this.poolDemandMap.get(path) || 0) + 1;
-    this.poolDemandMap.set(path, n);
-    return n;
-  }
-
-  isPoolBootBackedOff(path: string): boolean {
-    const raw = this.sql.exec<KvRow>('SELECT v FROM kv WHERE k = ?', `boot_backoff:${path}`).toArray()[0]?.v;
-    if (!raw) return false;
-    try {
-      const b = JSON.parse(raw) as PoolBootBackoff;
-      return b.until > Date.now();
-    } catch { return false; }
-  }
-
-  async dispatchPoolWorker(path: string, p: GitHubActions): Promise<void> {
-    if (!p.pool) throw new Error(`provider ${path} is not configured with a warm pool`);
-    const bootId = crypto.randomUUID();
-    const inst = await this.app.repoInstallation(p.repo);
-    const { token } = await this.app.installationToken(inst, p.repo, undefined, { actions: 'write', metadata: 'read' });
-    await this.app.request('POST', `/repos/${p.repo}/actions/workflows/${encodeURIComponent(p.workflow)}/dispatches`, {
-      token,
-      body: {
-        ref: p.ref,
-        inputs: {
-          mode: 'pool',
-          pool_group: p.group,
-          boot_id: bootId,
-          idle_timeout: String(p.pool.idleTimeoutSec),
-          max_runtime: String(p.pool.maxRuntimeSec),
-        },
-      },
-    });
-    this.sql.exec('INSERT INTO pool_boots (id, provider, started_at) VALUES (?, ?, ?)', bootId, path, Date.now());
-  }
-
-  /** Drains excess idle pool workers beyond minIdle (oldest first) so burst VMs exit immediately. */
-  shrinkExcessPoolRunners(): void {
-    const pools: GitHubActions<LoadedTask, FreeRunner>[] = [];
-    const walk = (node: ProviderNode<LoadedTask>): void => {
-      if (node instanceof GitHubActions && node.pool) pools.push(node as GitHubActions<LoadedTask, FreeRunner>);
-      for (const c of node.children || []) walk(c);
-    };
-    walk(this.provider);
-    for (const p of pools) {
-      if (!p.pool) continue;
-      const idle: ConnectedRunner[] = [];
-      for (const r of this.runners(p.group)) {
-        const busy = this.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'assigned' AND runner = ?`, r.st.id).one().n;
-        if (busy === 0) idle.push(r);
-      }
-      if (idle.length <= p.pool.minIdle) continue;
-      idle.sort((a, b) => a.st.at - b.st.at);
-      const excess = idle.slice(0, idle.length - p.pool.minIdle);
-      for (const r of excess) {
-        r.ws.serializeAttachment({ ...r.st, draining: true } satisfies AuthedRunnerAttachment);
-        try { r.ws.send(JSON.stringify({ type: 'drain', reason: 'excess-idle' })); } catch {}
+  private acquireContainerSlot(path: string, max: number): number {
+    let busy = this.containerBusySlots.get(path);
+    if (!busy) {
+      busy = new Set();
+      this.containerBusySlots.set(path, busy);
+    }
+    for (let i = 0; i < max; i++) {
+      if (!busy.has(i)) {
+        busy.add(i);
+        return i;
       }
     }
+    return 0;
+  }
+
+  private releaseContainerSlot(path: string, slot: number): void {
+    const busy = this.containerBusySlots.get(path);
+    if (!busy) return;
+    busy.delete(slot);
+    if (busy.size === 0) this.containerBusySlots.delete(path);
+  }
+
+  async dispatchContainer(t: LoadedTask, path: string, p: ContainerRunner): Promise<'assigned' | 'wait'> {
+    const ns = this.env.REVIEWER_CONTAINER;
+    if (!ns) throw new Error('REVIEWER_CONTAINER Durable Object binding is not configured');
+    const masterRunnerToken = String(this.env.RUNNER_TOKEN || '').trim();
+    if (!masterRunnerToken) throw new Error('RUNNER_TOKEN is required for container provider');
+    const workerUrl = (this.env.WORKER_URL || '').trim().replace(/\/+$/, '') || this.workerOrigin;
+    const callbackToken = await createTaskCallbackToken(masterRunnerToken, t.id, Math.max(p.timeoutSec + 600, 3600));
+    const assignedAt = Date.now();
+    this.save(t, { state: 'assigned', provider: path, runner: null, assigned_at: assignedAt, claimed_at: null, orphan_at: null });
+
+    const revertIfUnclaimed = (): void => {
+      const fresh = this.load(this.row(t.id));
+      if (fresh && fresh.state === 'assigned' && fresh.provider === path && !fresh.claimed_at && fresh.assigned_at === assignedAt) {
+        this.save(fresh, { state: 'pending', provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });
+      }
+    };
+
+    const slot = this.acquireContainerSlot(path, p.max);
+    const stub = ns.get(ns.idFromName(`slot-${path}-${slot}`));
+    const runPayload: Record<string, unknown> = { taskId: t.id };
+    if (workerUrl) runPayload.workerUrl = workerUrl;
+    if (callbackToken) runPayload.callbackToken = callbackToken;
+
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${masterRunnerToken}`,
+      'content-type': 'application/json',
+      'x-litecr-sleep-after-ms': String(p.sleepAfterSec * 1000),
+    };
+    if (workerUrl) headers['x-litecr-worker-url'] = workerUrl;
+    if (p.instance) headers['x-litecr-instance'] = p.instance;
+
+    let res: Response;
+    try {
+      res = await stub.fetch('https://container/run', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(runPayload),
+      });
+    } catch (err) {
+      this.releaseContainerSlot(path, slot);
+      revertIfUnclaimed();
+      throw err;
+    }
+
+    if (res.status === 503 || res.status === 429) {
+      await res.body?.cancel().catch(() => {});
+      this.releaseContainerSlot(path, slot);
+      revertIfUnclaimed();
+      return 'wait';
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      this.releaseContainerSlot(path, slot);
+      revertIfUnclaimed();
+      throw new Error(`Container HTTP ${res.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`);
+    }
+
+    if (res.body) {
+      const body = res.body;
+      this.ctx.waitUntil((async () => {
+        const reader = body.getReader();
+        try {
+          for (;;) {
+            const { done } = await reader.read();
+            if (done) break;
+          }
+        } catch {
+          // Disconnects are benign once the container runner has claimed the task; lease recovery handles crashes.
+        } finally {
+          reader.releaseLock();
+          this.releaseContainerSlot(path, slot);
+        }
+      })());
+    } else {
+      this.releaseContainerSlot(path, slot);
+    }
+    return 'assigned';
   }
 
   async claim(id: number): Promise<Response> {
     const t = this.load(this.row(id));
     const kind = t ? this.kindOf(t.provider) : null;
-    if (!t || t.state !== 'assigned' || (kind !== 'github-actions' && kind !== 'http') || t.runner) return new Response('no such task', { status: 404 });
+    if (!t || t.state !== 'assigned' || (kind !== 'http' && kind !== 'container') || t.runner) return new Response('no such task', { status: 404 });
     if (t.claimed_at) return new Response('already claimed', { status: 409 }); // one run per dispatch
     const token = await this.tokenFor(t);
     this.save(t, { claimed_at: Date.now() });
@@ -2019,8 +2026,7 @@ export class Hub extends DurableObject<WorkerEnv> {
   async schedule(): Promise<void> {
     const workerRuns = this.sql.exec<CountRow>('SELECT COUNT(*) AS n FROM worker_runs').one().n;
     const busy = this.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'assigned')`).one().n;
-    const booting = this.sql.exec<CountRow>('SELECT COUNT(*) AS n FROM pool_boots').one().n;
-    const delay = workerRuns ? WORKER_STAGE_DELAY_MS : (busy || booting ? TICK_MS : 24 * 3600 * 1000);
+    const delay = workerRuns ? WORKER_STAGE_DELAY_MS : (busy ? TICK_MS : 24 * 3600 * 1000);
     const want = Date.now() + delay;
     const cur = await this.ctx.storage.getAlarm();
     if (!cur || cur > want) await this.ctx.storage.setAlarm(want);
@@ -2028,24 +2034,6 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   override async alarm(): Promise<void> {
     const now = Date.now();
-    for (const boot of this.sql.exec<PoolBootRow>('SELECT id, provider, started_at FROM pool_boots').toArray()) {
-      const node = this.nodeAt(boot.provider);
-      if (!(node instanceof GitHubActions) || !node.pool) {
-        this.sql.exec('DELETE FROM pool_boots WHERE id = ?', boot.id);
-        continue;
-      }
-      if (now - boot.started_at > node.pool.startupTimeoutSec * 1000) {
-        this.sql.exec('DELETE FROM pool_boots WHERE id = ?', boot.id);
-        const k = `boot_backoff:${boot.provider}`;
-        let prevFails = 0;
-        const raw = this.sql.exec<KvRow>('SELECT v FROM kv WHERE k = ?', k).toArray()[0]?.v;
-        if (raw) { try { prevFails = (JSON.parse(raw) as PoolBootBackoff).fails || 0; } catch {} }
-        const fails = prevFails + 1;
-        const waitMs = Math.min(15 * 60 * 1000, 60 * 1000 * (2 ** (fails - 1)));
-        this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', k, JSON.stringify({ fails, until: now + waitMs } satisfies PoolBootBackoff));
-        this.notify(`pool workflow for ${node.repo} did not connect within ${node.pool.startupTimeoutSec}s`, `pool-boot:${boot.provider}`);
-      }
-    }
     for (const r of this.sql.exec<TaskRow>(`SELECT * FROM tasks WHERE state = 'assigned'`).toArray()) {
       const t = this.load(r);
       if (!t) continue;
@@ -2058,10 +2046,10 @@ export class Hub extends DurableObject<WorkerEnv> {
         continue;
       }
       if (now - (t.claimed_at || t.assigned_at || 0) > (node?.leaseMs || LEASE_MS)) this.failed(t, 'no result before the lease ran out');
-      else if ((kind === 'github-actions' || kind === 'http') && !t.runner && !t.claimed_at && now - (t.assigned_at || 0) > CLAIM_MS) {
-        this.failed(t, kind === 'http' ? 'the HTTP runner never claimed the task' : 'the workflow never claimed the task');
+      else if ((kind === 'http' || kind === 'container') && !t.runner && !t.claimed_at && now - (t.assigned_at || 0) > CLAIM_MS) {
+        this.failed(t, kind === 'container' ? 'the container runner never claimed the task' : 'the HTTP runner never claimed the task');
       }
-      else if ((kind === 'self-hosted' || (kind === 'github-actions' && !!t.runner)) && t.orphan_at && now - t.orphan_at > (kind === 'github-actions' ? POOL_ORPHAN_MS : ORPHAN_MS)) {
+      else if (kind === 'self-hosted' && t.orphan_at && now - t.orphan_at > ORPHAN_MS) {
         // Not a failure of the review: offer it again (a cascade moves on if the runner stays away).
         this.save(t, { state: 'pending', provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });
       }
@@ -2210,12 +2198,12 @@ export class Hub extends DurableObject<WorkerEnv> {
   status(): {
     counts: Record<string, number>;
     runners: Array<{ id: string; name: string; capacity: number; since: number; group?: string; draining?: boolean }>;
-    booting: PoolBootRow[];
+    booting: Array<{ id: string; provider: string; started_at: number }>;
     recent: RecentTaskRow[];
+    containerAvailable: boolean;
   } {
     const counts = Object.fromEntries(this.sql.exec<StateCountRow>('SELECT state, COUNT(*) AS n FROM tasks GROUP BY state').toArray().map(r => [r.state, r.n]));
     const recent = this.sql.exec<RecentTaskRow>('SELECT id, repo, pr, head_sha, trigger, state, provider, attempts, detail, updated_at FROM tasks ORDER BY updated_at DESC LIMIT 20').toArray();
-    const booting = this.sql.exec<PoolBootRow>('SELECT id, provider, started_at FROM pool_boots ORDER BY started_at').toArray();
     return {
       counts,
       runners: this.runners(undefined, true).map(r => ({
@@ -2226,8 +2214,9 @@ export class Hub extends DurableObject<WorkerEnv> {
         ...(r.st.group ? { group: r.st.group } : {}),
         ...(r.st.draining ? { draining: true } : {}),
       })),
-      booting,
+      booting: [],
       recent,
+      containerAvailable: this.hasContainerBinding(),
     };
   }
 

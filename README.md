@@ -4,14 +4,14 @@
 
 **Free-Tier, Zero-SaaS AI PR Reviewer**
 
-Run full-repo AI code reviews with **Bring Your Own AI** — start in **30 seconds as a standalone GitHub Action** (zero domain, zero Cloudflare, zero GitHub App), or deploy the **Cloudflare Worker** in one click with a built-in `/admin` control panel.
+Run full-repo AI code reviews with **Bring Your Own AI** — deploy the **Cloudflare Worker** in one click on the **$0 Free Tier** with a built-in `/admin` control panel, or add **Cloudflare Containers**, **Cloud Run / HTTP**, or **Self-Hosted** checkout runners anytime.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Website & Docs](https://img.shields.io/badge/Docs-litecr.github.io-06b6d4.svg)](https://litecr.github.io/)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare%20Workers-$0%20Free%20Tier-f97316.svg)](https://litecr.github.io/guide/free-hosting.html)
 [![Live Dogfooding](https://img.shields.io/badge/Live%20PR%20Examples-PR%20%2324%20%7C%20%2325-6366f1.svg)](https://github.com/litecr/litecr/pull/24)
 
-[Documentation](https://litecr.github.io/) · [30s GitHub Action](#-option-a-30-second-github-action-zero-domain--zero-cloudflare) · [Cloudflare Worker](#-option-b-cloudflare-worker-one-click-deploy--admin-panel) · [Design Notes (中文)](docs/DESIGN.md)
+[Documentation](https://litecr.github.io/) · [Cloudflare Worker Setup](#-cloudflare-worker-one-click-deploy--admin-panel) · [Checkout Runners](#optional-checkout-runners-full-repo-context) · [Design Notes (中文)](docs/DESIGN.md)
 
 <img src="docs/assets/readme-showcase.png" alt="LiteCR showcase: prioritized inline comments, stateless auto-resolve to APPROVED, and private-repo-safe PR diagrams" width="100%" />
 
@@ -48,72 +48,17 @@ Run full-repo AI code reviews with **Bring Your Own AI** — start in **30 secon
 
 GitHub's webhooks land on a Cloudflare Worker, which keeps every review as a task in a SQLite Durable Object and hands it to a **provider**:
 
-- **`worker`** *(default — zero servers)*: reviews inside the Cloudflare Worker directly from the PR diff. Ideal for getting started in 60 seconds.
-- **`http`** *(Cloud Run / serverless containers)*: scale-to-zero full-repo checkout runner over HTTPS (`POST /run` NDJSON stream with keep-alive heartbeats, `POST /verify`, `GET /healthz`). Ideal for GCP Cloud Run Free Tier (no GitHub Actions private-repo minute caps, 1-click deploy via `app.json` or `ghcr.io/litecr/litecr:latest`).
+- **`worker`** *(default — $0 Free Tier, zero servers)*: runs a full-repo GitHub API read-only agent + adversarial verifier + native GitHub Mermaid diagrams directly inside the Cloudflare Worker. Ideal for getting started in 60 seconds.
+- **`container`** *(Cloudflare Containers — Workers Paid)*: runs the full-repo `git` + `ripgrep` checkout runner inside a Cloudflare Container Durable Object (`wrangler.containers.jsonc`), sleeping automatically when idle with zero external cloud accounts.
+- **`http`** *(Cloud Run / serverless containers)*: scale-to-zero full-repo checkout runner over HTTPS (`POST /run` NDJSON stream with keep-alive heartbeats, `POST /verify`, `GET /healthz`). Ideal for GCP Cloud Run Free Tier, Fly.io, Render, or Railway (1-click deploy via `deploy/cloudrun` or `ghcr.io/litecr/litecr:latest`).
 - **`self-hosted`**: a long-running checkout runner (Docker or plain Node) on any machine with outbound HTTPS — connects over WebSocket so no public IP/port is needed.
-- **`github-actions`**: a workflow in your own runner repo, either one-shot or as a scale-to-zero **warm pool** (`pool: true`) with `visibility: "public" | "private"` fail-closed routing.
-- **`cascade`**: chains providers in order (e.g. local machine → Cloud Run / HTTP → Actions warm pool → in-Worker fallback).
+- **`cascade`**: chains providers in order (e.g. local `self-hosted` → `container` / `http` → in-`worker` fallback).
 
 Checkout runners use a built-in read-only tool loop (`read_file`, `list_dir`, `glob_files`, `grep_files`) confined to the PR worktree — no shell, no external CLI, no file writes. Repositories can add rules in `AGENTS.md`, `CLAUDE.md`, `.github/review-bot.md`, or `.github/review-bot.yml`.
 
 ---
 
-## ⚡ Choose Your Setup (No Domain Required)
-
-| | Option A: Standalone GitHub Action | Option B: Cloudflare Worker (Full Control Plane) |
-|---|---|---|
-| **Domain / External Account** | **None** — only GitHub + 1 model API key | **No custom domain needed** (free `*.workers.dev` included) |
-| **Setup Time** | **~30 seconds** (copy 1 YAML file) | **~3 minutes** (1-click Deploy + `/setup` App Manifest) |
-| **Full-Repo Read-Only Tools, Verifier, Diagrams** | ✅ Built-in (runs on GitHub Actions) | ✅ Built-in via Actions Warm Pool or Self-Hosted Runner |
-| **Bot Identity & Control Plane** | Posts as `github-actions[bot]` (`@litecr review`) | Custom GitHub App identity + `/admin` panel + multi-repo queue |
-
----
-
-## 🚀 Option A: 30-Second GitHub Action (Zero Domain / Zero Cloudflare)
-
-Drop [`.github/workflows/litecr.yml`](examples/github-action/litecr.yml) into your repository and add one model API key secret (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, or `MODEL_API_KEY`):
-
-```yaml
-name: LiteCR Review
-
-on:
-  pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
-  issue_comment:
-    types: [created]
-  pull_request_review_comment:
-    types: [created]
-
-permissions:
-  contents: read        # use `write` if enabling `diagram: auto` or auto thread resolution
-  pull-requests: write
-  issues: write
-
-jobs:
-  review:
-    if: >-
-      github.event_name != 'issue_comment' ||
-      (github.event.issue.pull_request && !endsWith(github.event.comment.user.login, '[bot]'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: litecr/litecr@main
-        with:
-          model: anthropic:claude-sonnet-5-5
-          # verify: blocking   # optional independent read-only verifier
-          # diagram: auto      # optional PR visual diagrams (needs contents: write)
-          # check: strict      # fail workflow job on blocking issues
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-```
-
-- **Commands work out of the box**: comment `@litecr review`, `@litecr pause`, or `@litecr resume` on any PR, or reply directly in a review thread to have LiteCR verify your fix and resolve the thread.
-- **Safe for public repos**: on fork `pull_request` / `pull_request_review_comment` events and `dependabot[bot]` runs where GitHub hides repository Actions secrets, LiteCR skips cleanly with exit code `0` instead of failing CI.
-- **Action inputs**: `model`, `verify` (`off|blocking|all`), `verify_model`, `diagram` (`off|auto|always`), `diagram_model`, `diagram_branch`, `check` (`off|info|strict|full`), `authors`, `mention` (default `litecr`), `bot_slug` (default `github-actions`), `resolve_threads`, `max_steps`, `timeout_sec`, `pr` (for `workflow_dispatch`).
-
----
-
-## ☁️ Option B: Cloudflare Worker (One-Click Deploy + `/admin` Panel)
+## ☁️ Cloudflare Worker (One-Click Deploy + `/admin` Panel)
 
 Best for multi-repo setups, custom GitHub App branding, `/admin` live settings, 15-minute reconciliation, and zero-minute private-repo reviews via self-hosted runners. **No custom domain required** — every Cloudflare free account includes a free `https://<worker>.<subdomain>.workers.dev` URL (bind a custom domain only if you want one, or if you access `/admin` / runner WebSockets from regions where `workers.dev` is restricted).
 
@@ -157,9 +102,9 @@ Open **`https://<your-worker-url>/setup`** in your browser:
 Create a GitHub App (**Settings → Developer settings → GitHub Apps**):
 
 - **Webhook URL:** `https://<your worker domain>/webhook`, with a random webhook secret.
-- **Repository permissions:** Pull requests **read & write**, Issues **read & write**, Checks **read & write**, Contents **read & write** (GitHub requires write to resolve review threads and publish optional PR diagram SVGs onto the orphan asset branch; only the Worker ever holds a short-lived contents-write token, while runners receive tokens narrowed to contents read), Metadata **read**; add Actions **read & write** if you use the `github-actions` provider.
+- **Repository permissions:** Pull requests **read & write**, Issues **read & write**, Checks **read & write**, Contents **read & write** (GitHub requires write to resolve review threads and publish optional PR diagram SVGs onto the orphan asset branch; only the Worker ever holds a short-lived contents-write token, while runners receive tokens narrowed to contents read), Metadata **read**.
 - **Events:** **Pull request**, **Issue comment**, **Pull request review comment**, **Check run**.
-- Generate a private key, then install the App on the repositories to review (and on the runner repository if using `github-actions`).
+- Generate a private key, then install the App on the repositories to review.
 
 Then push the secrets and deploy:
 
@@ -186,7 +131,7 @@ npx wrangler deploy
 | `ALLOWED_OWNERS` | optional: comma-separated GitHub users/organizations allowed to trigger the bot. When empty (default), only repositories owned by the GitHub App's own owner (detected via `GET /app`) are allowed — preventing unauthorized installations of a public App from consuming your runners or AI quota. Add orgs/accounts live in `/admin` (or set `"*"` to allow all installations). |
 | `REVIEW_AUTHORS` | comma-separated logins whose PRs are reviewed automatically; empty = everyone |
 | `PROVIDER` | JSON provider tree, see below (default `{"type":"worker"}`) |
-| `REVIEW_MODEL`, `REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS` | optional checkout-runner defaults managed in `/admin` (or Worker vars) and pushed to `http`, `self-hosted`, and `github-actions` runners on task claim / WebSocket dispatch. Explicit local runner env vars always take precedence (`local explicit env > Worker /admin > defaults`). |
+| `REVIEW_MODEL`, `REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS` | optional checkout-runner defaults managed in `/admin` (or Worker vars) and pushed to `container`, `http`, and `self-hosted` runners on task claim / WebSocket dispatch. Explicit local runner env vars always take precedence (`local explicit env > Worker /admin > defaults`). |
 | model keys | for the in-Worker provider and checkout runners managed from `/admin`: `<provider>:<model id>` (default `anthropic:claude-sonnet-5-5`): `anthropic:…` uses `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `google:…` (Gemini) `GOOGLE_GENERATIVE_AI_API_KEY` (+ optional `GOOGLE_BASE_URL`), `openai:…` `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `compatible:…` any OpenAI-compatible endpoint (OpenRouter, Cloudflare Workers AI / AI Gateway, Ollama, …) with `MODEL_BASE_URL` and `MODEL_API_KEY`. Only the keys for actively referenced providers are pushed to authenticated runners. |
 | `NOTIFY_WEBHOOK` | optional: failure alerts and weekly analytics digests are POSTed here as `{"text": ...}` |
 | `WEEKLY_DIGEST` | optional: `off` (default) or UTC schedule `<sun\|mon\|tue\|wed\|thu\|fri\|sat>-<00..23>` (e.g. `mon-09`) to post a 7-day PR quality digest to `NOTIFY_WEBHOOK` once per week |
@@ -206,8 +151,8 @@ Once GitHub OAuth (`GITHUB_OAUTH_CLIENT_ID` + `GITHUB_OAUTH_CLIENT_SECRET`) is c
 
 - **GitHub OAuth sign-in only**: click **Sign in with GitHub** using your existing GitHub App (register `https://<your-worker-url>/admin/oauth/callback` as the App's Callback URL — `/setup` pre-registers this automatically). Personal Apps authorize the App owner automatically when `ADMIN_USERS` is left blank; organization-owned Apps require listing allowed GitHub usernames in `ADMIN_USERS`. No repo OAuth scopes are requested; the short-lived token is used once for `GET /user` and discarded immediately. `RUNNER_TOKEN` is strictly scoped to runners and cannot sign in to `/admin`.
 - **Live runtime settings (stored in Durable Object SQLite, no redeploy needed)**: change `CHECK`, `REVIEW_AUTHORS`, `ALLOWED_OWNERS` (defaults to the GitHub App owner; add/remove allowed orgs or accounts via chips), `DIAGRAMS`, `DIAGRAM_BRANCH`, `ADMIN_USERS` (with anti-lockout protection so admins cannot remove themselves), `NOTIFY_WEBHOOK`, `WEEKLY_DIGEST`, and `PROVIDER` (with presets & JSON validation), or reset back to `wrangler.jsonc` defaults anytime. Fields matching your env defaults remain inherited automatically.
-- **AI Providers & Unified Runner Config**: configure write-only API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `MODEL_API_KEY`), optional HTTPS `*_BASE_URL` overrides, and checkout-runner settings (`REVIEW_MODEL`, `REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS`) in one place across **Cloudflare Worker**, **Cloud Run / HTTP**, **Self-Hosted Runner**, **GitHub Actions**, and **Cascade** modes. Keys are encrypted at rest with **AES-256-GCM + HKDF-SHA256** in Durable Object SQLite, never echoed back to the browser, scoped strictly to actively configured provider families when pushed to authenticated runners (`RUNNER_TOKEN`), and automatically masked (`::add-mask::`) in GitHub Actions logs. Explicit runner-side environment variables always override `/admin` values.
-- **Live operations dashboard**: inspect task counts, connected WebSocket runners, booting warm-pool workers, recent review tasks, and trigger `Reconcile` in one click.
+- **AI Providers & Unified Runner Config**: configure write-only API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `MODEL_API_KEY`), optional HTTPS `*_BASE_URL` overrides, and checkout-runner settings (`REVIEW_MODEL`, `REVIEW_VERIFY`, `REVIEW_VERIFY_MODEL`, `REVIEW_DIAGRAM`, `REVIEW_DIAGRAM_MODEL`, `REVIEW_MAX_STEPS`) in one place across **Cloudflare Worker**, **Cloudflare Containers**, **Cloud Run / HTTP**, **Self-Hosted Runner**, and **Cascade** modes. Keys are encrypted at rest with **AES-256-GCM + HKDF-SHA256** in Durable Object SQLite, never echoed back to the browser, and scoped strictly to actively configured provider families when pushed to authenticated runners (`RUNNER_TOKEN`). Explicit runner-side environment variables always override `/admin` values.
+- **Live operations dashboard**: inspect task counts, connected WebSocket runners, Cloudflare Container binding status, recent review tasks, and trigger `Reconcile` in one click.
 - **PR Code Review Analytics (`/admin` → Analytics)**: stores structured review metadata in Durable Object SQLite for up to 365 days (zero extra LLM calls — complexity `1–5`, estimated review minutes, and finding categories are piggybacked onto each review with a diff-based heuristic fallback). Tracks PR throughput, first-pass clean rate, rounds to converge, P1/P2/P3 resolution & false-positive rates, AI vs. human breakdown, merge cycle time vs. PR size rework, recurring hotspots, suggested `.github/review-bot.yml` / `AGENTS.md` guardrails, scheduled/on-demand weekly webhook digests, and an explainable `A–D` quality grade per PR; supports filtering by time window/repo/author/agent, CSV export (`/admin/api/analytics.csv`), and one-click GitHub history backfill.
 - **Root secret isolation**: `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `RUNNER_TOKEN`, and `GITHUB_OAUTH_CLIENT_SECRET` stay strictly in Cloudflare Worker Secrets — `/admin` only displays configured/not-set indicators. Sessions use `HttpOnly; Secure; SameSite=Lax` HMAC cookies + same-origin checks + CSRF tokens + CSP nonces; rotating `GITHUB_OAUTH_CLIENT_SECRET` or removing a user from `ADMIN_USERS` invalidates affected sessions immediately.
 
@@ -215,23 +160,22 @@ Once GitHub OAuth (`GITHUB_OAUTH_CLIENT_ID` + `GITHUB_OAUTH_CLIENT_SECRET`) is c
 
 ```json
 { "type": "worker", "model": "google:gemini-2.5-flash", "maxConcurrency": 2, "maxDiffKB": 300 }
+{ "type": "container", "maxConcurrency": 2, "sleepAfterSec": 300, "instance": "standard-1" }
 { "type": "http", "url": "https://litecr-runner-xxxxx.a.run.app", "maxConcurrency": 2, "timeoutSec": 900 }
 { "type": "self-hosted" }
-{ "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2 }
-{ "type": "github-actions", "repo": "me/pr-review-runner", "maxConcurrency": 2,
-  "pool": { "idleTimeoutSec": 300, "maxRuntimeSec": 2700, "minIdle": 1 } }
 { "type": "cascade", "after": 180,
   "providers": [ { "type": "self-hosted", "offlineAfter": 60 },
+                 { "type": "container", "maxConcurrency": 2 },
                  { "type": "http", "url": "https://litecr-runner-xxxxx.a.run.app", "maxConcurrency": 2 },
-                 { "type": "github-actions", "repo": "me/public-review-runner", "visibility": "public", "pool": true },
-                 { "type": "github-actions", "repo": "me/private-review-runner", "visibility": "private", "pool": true },
                  { "type": "worker" } ] }
 ```
 
 A cascade moves to its next provider when the current one is unavailable, has kept a task waiting
 for `after` seconds, or failed it. Cascades nest. Any provider accepts an optional `visibility`
 (`"public"` or `"private"`): `"public"` matches only repositories explicitly known to be public
-(fail-closed when unknown), so private PRs never land on a public runner repository.
+(fail-closed when unknown). When deployed on the Cloudflare Free Plan (`wrangler.jsonc`, without
+the `REVIEWER_CONTAINER` binding), a `container` node reports `unavailable` and a cascade
+transparently falls through to the next provider (e.g. `worker`).
 
 ### Repository configuration (`.github/review-bot.yml`)
 
@@ -266,9 +210,19 @@ or automatic reviews are paused with `@<your-app> pause` (`@<your-app> resume` r
 
 ### Optional: Checkout Runners (Full Repo Context)
 
-All checkout runners (`http`, `self-hosted`, and `github-actions`) only require **`WORKER_URL`** and **`RUNNER_TOKEN`** once you configure your AI model, API key, and review flags in `/admin`. Any variable set locally on the runner still overrides `/admin` (`local explicit env > Worker /admin > defaults`).
+All checkout runners (`container`, `http`, and `self-hosted`) only require **`WORKER_URL`** and **`RUNNER_TOKEN`** once you configure your AI model, API key, and review flags in `/admin`. Any variable set locally on the runner still overrides `/admin` (`local explicit env > Worker /admin > defaults`).
 
-#### Option A: Cloud Run / Serverless HTTP runner (Recommended for private repos)
+#### Option A: Cloudflare Containers (Single-Cloud, Scale-to-Zero, Workers Paid)
+
+Keep everything inside your Cloudflare account with full `git` + `ripgrep` checkout reviews and zero external cloud providers. Requires a **Workers Paid** plan and Docker locally for `wrangler deploy`:
+
+```sh
+npx wrangler deploy -c wrangler.containers.jsonc
+```
+
+`wrangler.containers.jsonc` builds `./Dockerfile` (which includes Node, `git`, and `ripgrep`) into the `ReviewContainer` Durable Object (`REVIEWER_CONTAINER` binding) and sets `PROVIDER` to `{"type":"container"}`. Containers wake on demand, reuse warm slots across sequential PRs, and automatically sleep after `sleepAfterSec` (default `300s`). Root `wrangler.jsonc` remains untouched and 100% Free-Plan compatible.
+
+#### Option B: Cloud Run / Serverless HTTP runner (Free Tier Friendly)
 
 Run a scale-to-zero checkout container on **Google Cloud Run** (Free Tier: 180,000 vCPU-s & 360,000 GiB-s / month, zero private-repo Actions minute limits) or any HTTPS container host (Fly.io, Render, Railway):
 
@@ -293,7 +247,7 @@ gcloud run deploy litecr-runner \
 
 When `PORT` is set (as on Cloud Run), the container (`node cli.ts auto`) automatically starts the HTTP runner server (`node cli.ts serve`), streams NDJSON heartbeats on `POST /run` to keep the instance CPU allocated for the full review, and claims both the short-lived GitHub token and `/admin` runtime config from the Worker over HTTPS using a per-task HMAC callback token.
 
-#### Option B: Self-hosted runner
+#### Option C: Self-hosted runner
 
 ```sh
 docker run -d --restart unless-stopped \
@@ -321,28 +275,6 @@ or build locally (`docker build -t litecr .`) or run with Node 22.18+ and git 2.
 | `WORK_DIR` | where repositories are cached and checked out |
 | `NOTIFY_WEBHOOK`, `NOTIFY_COMMAND` | where to report problems (the command gets the message as its argument) |
 
-#### Option C: GitHub Actions runner (one-shot or warm pool)
-
-Create a runner repository, copy [examples/runner-repo/.github/workflows/review.yml](examples/runner-repo/.github/workflows/review.yml)
-into it, set the repository variable `WORKER_URL` and the repository secret `RUNNER_TOKEN`. Model selection,
-API keys, `BOT_SLUG`, `REVIEW_AUTHORS`, `REVIEW_VERIFY`, and `REVIEW_DIAGRAM` are pushed automatically from
-`/admin` over authenticated HTTPS/WebSocket and masked with `::add-mask::` in Actions logs (never placed in
-`workflow_dispatch` inputs). You can still define any repository variable/secret locally to override `/admin`.
-
-- **Warm pool (`pool: true` or `{ idleTimeoutSec, maxRuntimeSec, minIdle }`)**: instead of booting a fresh VM
-  per review, the Worker dispatches the same workflow in `mode=pool`. The Actions VM connects back to the
-  Worker over WebSocket in an isolated pool group, reuses its Node setup and git bare mirrors across
-  bursts of PRs with fresh in-memory agent runs per task, drains excess idle VMs above `minIdle`
-  (default `1`), and exits cleanly after `idleTimeoutSec` (default `300s`) or `maxRuntimeSec` (default `2700s`,
-  clamped to `3000s` and automatically capped below the 90-minute job timeout minus `REVIEW_TIMEOUT_MS` so
-  in-flight reviews are never cut off mid-run). When idle, the pool scales to zero.
-- **Public vs. private split**: GitHub Actions run logs on a **public** runner repository are publicly readable
-  (showing reviewed repo names, PR numbers, and any error output). Keep private-repo reviews on a **private**
-  runner repository. If you want free public Actions minutes for open-source repos, pair two `github-actions`
-  providers using `"visibility": "public"` (pointing to a public runner repo) and `"visibility": "private"`
-  (pointing to a private runner repo). Keep `idleTimeoutSec` modest (e.g. `180`–`300` seconds) so pooled
-  jobs scale to zero promptly when idle.
-
 ## Security
 
 - The App's private key stays in the Worker. Runners receive, per task, an installation token that is
@@ -359,7 +291,7 @@ API keys, `BOT_SLUG`, `REVIEW_AUTHORS`, `REVIEW_VERIFY`, and `REVIEW_DIAGRAM` ar
 ```sh
 npm run typecheck     # strict TypeScript checks (Node + Cloudflare Worker, zero-build)
 npm test              # unit tests: the review core against a fake GitHub and a local git remote
-npm run test:e2e      # the Worker under wrangler dev, a runner, and the Actions path, end to end
+npm run test:e2e      # the Worker under wrangler dev, a self-hosted runner, and cascade fallback, end to end
 ```
 
 ## License
