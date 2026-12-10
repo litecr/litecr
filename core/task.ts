@@ -77,16 +77,30 @@ export interface RunReviewTaskOptions {
   attempt?: string;
 }
 
+export interface PreparedReviewContext {
+  pr: GitHubPullRequest;
+  head: string;
+  repoConfig: RepoConfig;
+  previous: PreviousRound | null;
+  linkedIssues: LinkedIssue[];
+  startedAt: number;
+}
+
+export interface ReviewLifecycleOptions {
+  gh: GitHubClient;
+  config: TaskConfig;
+  log?: LogFn;
+  attempt?: string;
+}
+
 /**
- * Runs one task. `produce(pr, previous, repoConfig, linkedIssues)` does the actual reviewing and returns the
- * model's answer with the diff it reviewed: {diff, summary, comments, previous, validation} (or {skipped: reason}).
- * `previous` is what the bot said in earlier rounds (core/history.ts), or null.
- * `attempt` (e.g. "12.0") goes into the hidden marker.
+ * Runs the pre-review checks and loads base-branch repo config, previous rounds, and linked issues.
+ * Returns either a terminal `skipped` result or the `PreparedReviewContext` needed for producing & finalizing.
  */
-export async function runReviewTask(
+export async function prepareReviewContext(
   task: TaskPayload,
-  { gh, config, log = () => {}, produce, attempt = '' }: RunReviewTaskOptions,
-): Promise<TaskExecutionResult> {
+  { gh, config, log = () => {} }: Omit<ReviewLifecycleOptions, 'attempt'>,
+): Promise<TaskExecutionResult | PreparedReviewContext> {
   const startedAt = Date.now();
   const pr = await gh<GitHubPullRequest>('GET', `/repos/${task.repo}/pulls/${task.pr}`);
   const head = pr.head.sha;
@@ -137,9 +151,21 @@ export async function runReviewTask(
   }
 
   const linkedIssues = await loadLinkedIssues(gh, config, task.repo, task.pr, log);
+  return { pr, head, repoConfig, previous, linkedIssues, startedAt };
+}
 
-  log('reviewing', `${task.repo}#${task.pr}@${head.slice(0, 7)}`, task.trigger);
-  let out = await produce(pr, previous, repoConfig, linkedIssues);
+/**
+ * Finalizes a produced review: revision fence, diff anchoring, posting to GitHub, thread resolution
+ * candidates, and round metrics. Shared by both single-pass `runReviewTask` and staged Worker runs.
+ */
+export async function finalizeReviewTask(
+  task: TaskPayload,
+  prepared: PreparedReviewContext,
+  rawOut: ReviewProduceResult,
+  { gh, config, log = () => {}, attempt = '' }: ReviewLifecycleOptions,
+): Promise<TaskExecutionResult> {
+  const { pr, head, previous, startedAt } = prepared;
+  let out = rawOut;
   if ('skipped' in out && out.skipped) {
     // Auto reviews skip quietly when path_filters exclude everything; explicit commands/re-runs post a
     // short review so the requester gets a visible answer and reconciliation does not re-queue the command.
@@ -232,6 +258,23 @@ export async function runReviewTask(
     metrics,
     ...(produced.diagram ? { diagram: produced.diagram } : {}),
   };
+}
+
+/**
+ * Runs one task. `produce(pr, previous, repoConfig, linkedIssues)` does the actual reviewing and returns the
+ * model's answer with the diff it reviewed: {diff, summary, comments, previous, validation} (or {skipped: reason}).
+ * `previous` is what the bot said in earlier rounds (core/history.ts), or null.
+ * `attempt` (e.g. "12.0") goes into the hidden marker.
+ */
+export async function runReviewTask(
+  task: TaskPayload,
+  { gh, config, log = () => {}, produce, attempt = '' }: RunReviewTaskOptions,
+): Promise<TaskExecutionResult> {
+  const prep = await prepareReviewContext(task, { gh, config, log });
+  if ('status' in prep) return prep;
+  log('reviewing', `${task.repo}#${task.pr}@${prep.head.slice(0, 7)}`, task.trigger);
+  const out = await produce(prep.pr, prep.previous, prep.repoConfig, prep.linkedIssues);
+  return finalizeReviewTask(task, prep, out, { gh, config, log, attempt });
 }
 
 async function canCommand(gh: GitHubClient, repo: string, user?: { login?: string; type?: string } | null): Promise<boolean> {

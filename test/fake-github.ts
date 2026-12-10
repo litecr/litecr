@@ -727,6 +727,7 @@ export function startFakeGitHub({ head, author = 'alice', bare }: { head: string
             if (!/LATEST REPLY by/.test(prompt)) {
               return json(res, 400, { error: { type: 'invalid_request_error', message: 'no latest reply in the thread prompt' } });
             }
+            s.threadModelCalls = [...(s.threadModelCalls || []), { api: modelApi, prompt }];
             const status = process.env.FAKE_THREAD_STATUS || 'fixed';
             return sendFinalAnswer({ status, reply: `Checked app.js:2 (${status}).` });
           }

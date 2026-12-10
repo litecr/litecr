@@ -334,19 +334,19 @@ try {
   await hook('pull_request', prEvent());
   await until('in-Worker review', () => reviews().at(-1)!.commit_id === head4);
   const w = reviews().at(-1)!;
-  assert.match(w.body, /^Diff-only review\./);
-  assert.match(w.body, /⚠️ still present · #1/);
+  assert.match(w.body, /^Adds app\.js\./);
+  assert.match(w.body, /✅ fixed · #1/);
   assert.equal(w.event, 'REQUEST_CHANGES');
   { const c = await until('strict check', () => (gh.s.checks || []).find(x => x.head_sha === head4 && x.status === 'completed')); assert.equal(c.conclusion, 'failure'); }
   assert.match(w.body, /· worker · google:gemini-2\.5-flash\./);
   const workerCalls = gh.s.modelCalls.slice(workerCallsBefore);
-  assert.equal(workerCalls.length, 1);
+  assert.ok(workerCalls.length >= 2, 'in-Worker GitHub API agent performs tool-calling loop');
   assert.equal(workerCalls[0]!.api, 'google');
   assert.match(workerCalls[0]!.prompt, /<since-last-review>/);
-  assert.deepEqual(w.comments.map(c => [c.path, c.line]), [['app.js', 1]]);
+  assert.deepEqual(w.comments.map(c => [c.path, c.line]), [['app.js', 2]]);
   assert.match(workerCalls[0]!.prompt, /const a = 4;/);
   await until('task done', async () => (await status()).recent.find(t => t.head_sha === head4)?.state === 'done');
-  log('ok  in-Worker (diff-only) review after a PROVIDER change');
+  log('ok  in-Worker (staged GitHub API agent) review after a PROVIDER change');
 
   // --- reconciliation finds a reply nobody answered (no webhook); the in-Worker provider answers it
   {
@@ -360,9 +360,9 @@ try {
       'default ALLOWED_OWNERS skips non-owner installation before minting tokens',
     );
     await until('thread answered in the Worker', () => rootComment.replies.at(-1)?.login === `${BOT}[bot]`);
-    assert.match(rootComment.replies.at(-1)!.body, /Still present/);
-    assert.match(gh.s.threadModelCalls![0]!.prompt, /<file path="app\.js">/);
-    assert.ok(!rootComment.resolved);
+    assert.match(rootComment.replies.at(-1)!.body, /Confirmed fixed/);
+    assert.match(gh.s.threadModelCalls!.at(-1)!.prompt, /<file path="app\.js">/);
+    assert.ok(rootComment.resolved);
     log('ok  thread follow-up by reconciliation, in the Worker');
   }
 
