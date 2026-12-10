@@ -1,9 +1,9 @@
 // Pure-TS read-only GitHub API code review agent (no Node-only imports; runs in Cloudflare Workers
 // as well as Node tests). Replaces local git checkout tools with bounded GitHub REST API calls
 // backed by an in-memory git tree cache and strict subrequest budget protection.
-import { generateText, tool, jsonSchema, Output, stepCountIs } from 'ai';
+import { generateText, tool, jsonSchema, Output, stepCountIs, type ModelMessage } from 'ai';
 import { languageModel, type LanguageModelInstance, type ModelEnv } from './llm.ts';
-import { extractAiSdkUsage, type UsageStats } from './metrics.ts';
+import { addUsageStats, extractAiSdkUsage, type UsageStats } from './metrics.ts';
 import { filterDiff, matchGlob, pathAllowed } from './repo-config.ts';
 import { DIFF_FILE, SINCE_FILE, type PromptPullRequest } from './prompt.ts';
 import type { GitHubClient, GitHubPullRequest } from './types.ts';
@@ -589,6 +589,14 @@ export interface RunGitHubAgentResult<T = unknown> {
   toolCalls: number;
 }
 
+function tryReadOutput<T>(result: { output: T }): { ok: true; value: T } | { ok: false; error: unknown } {
+  try {
+    return { ok: true, value: result.output };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
 export async function runGitHubAgentWithUsage<T = unknown>(
   params: RunGitHubAgentParams,
 ): Promise<RunGitHubAgentResult<T>> {
@@ -605,23 +613,61 @@ export async function runGitHubAgentWithUsage<T = unknown>(
   });
 
   const maxSteps = Math.max(1, Math.floor(Number(params.maxSteps ?? DEFAULT_WORKER_MAX_STEPS)));
+  const maxTokens = params.maxTokens ?? DEFAULT_WORKER_MAX_TOKENS;
+  const outputSpec = Output.object({ schema: jsonSchema<T>(params.schema) });
   const result = await generateText({
     model,
     system: SYSTEM_PROMPT,
     prompt: params.prompt,
     tools,
     stopWhen: stepCountIs(maxSteps),
-    maxOutputTokens: params.maxTokens ?? DEFAULT_WORKER_MAX_TOKENS,
-    output: Output.object({ schema: jsonSchema<T>(params.schema) }),
+    maxOutputTokens: maxTokens,
+    output: outputSpec,
+    maxRetries: 2,
     ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
   });
+  const baseUsage = extractAiSdkUsage(result.totalUsage ?? result.usage);
 
-  return {
-    output: result.output,
-    usage: extractAiSdkUsage(result.totalUsage ?? result.usage),
-    apiCalls: stats.apiCalls,
-    toolCalls: stats.toolCalls,
-  };
+  const parsed = tryReadOutput(result);
+  if (parsed.ok) {
+    return {
+      output: parsed.value,
+      usage: baseUsage,
+      apiCalls: stats.apiCalls,
+      toolCalls: stats.toolCalls,
+    };
+  }
+
+  // If the model exhausted its tool step budget while still requesting tools,
+  // give it one tool-less wrap-up turn to emit the structured final answer.
+  if (!params.abortSignal?.aborted && result.finishReason === 'tool-calls') {
+    const messages: ModelMessage[] = [
+      { role: 'user', content: params.prompt },
+      ...result.response.messages,
+      {
+        role: 'user',
+        content: 'You have reached the tool step limit. Do not call any more tools; return the final JSON answer now based on what you have already read.',
+      },
+    ];
+    const finalRes = await generateText({
+      model,
+      system: SYSTEM_PROMPT,
+      messages,
+      output: outputSpec,
+      maxOutputTokens: maxTokens,
+      maxRetries: 1,
+      ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
+    });
+    const wrapUsage = extractAiSdkUsage(finalRes.totalUsage ?? finalRes.usage);
+    return {
+      output: finalRes.output,
+      usage: addUsageStats(baseUsage, wrapUsage),
+      apiCalls: stats.apiCalls,
+      toolCalls: stats.toolCalls,
+    };
+  }
+
+  throw parsed.error;
 }
 
 export interface BuildWorkerAgentPromptArgs {

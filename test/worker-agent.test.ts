@@ -6,6 +6,7 @@ import {
   createGitHubTools,
   fetchRepoTree,
   normalizeRepoPath,
+  runGitHubAgentWithUsage,
 } from '../core/github-agent.ts';
 import {
   composeMermaidComment,
@@ -531,4 +532,128 @@ test('prepareWorkerStageAttempt aborts poison-pill stages after 3 attempts and r
   assert.match(failedResults[0]!.reason, /aborted repeatedly/);
   assert.equal(advancedTaskId, 102, 'subsequent queued task is not starved');
   assert.equal((JSON.parse(runs.get(102)!.state_json) as WorkerRunState).stageAttempts, 1);
+});
+
+test('runGitHubAgentWithUsage finalizes with a tool-less wrap-up call when maxSteps ends on tool-calls', async () => {
+  const { gh } = makeMockGh({
+    'GET /repos/o/r/contents/src/a.ts?ref=head123': 'export const ok = true;\n',
+  });
+
+  let calls = 0;
+  let wrapUpToolsCount = -1;
+  let wrapUpHasLimitNotice = false;
+
+  const fakeModel = {
+    specificationVersion: 'v3',
+    provider: 'mock',
+    modelId: 'mock-model',
+    supportedUrls: {},
+    doGenerate: async (opts: { tools?: unknown[]; prompt?: Array<{ role: string; content: unknown }> }) => {
+      calls++;
+      if (calls <= 2) {
+        return {
+          content: [
+            {
+              type: 'tool-call',
+              toolCallId: `tc_${calls}`,
+              toolName: calls === 1 ? 'list_dir' : 'read_file',
+              input: calls === 1 ? JSON.stringify({ path: 'src' }) : JSON.stringify({ path: 'src/a.ts' }),
+            },
+          ],
+          finishReason: { unified: 'tool-calls', raw: 'tool_use' },
+          usage: {
+            inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 20, text: 20, reasoning: 0 },
+          },
+          warnings: [],
+        };
+      }
+      wrapUpToolsCount = Array.isArray(opts.tools) ? opts.tools.length : 0;
+      wrapUpHasLimitNotice = JSON.stringify(opts.prompt || []).includes('reached the tool step limit');
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ summary: 'Wrapped up cleanly.' }) }],
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: {
+          inputTokens: { total: 150, noCache: 150, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 30, text: 30, reasoning: 0 },
+        },
+        warnings: [],
+      };
+    },
+  };
+
+  const res = await runGitHubAgentWithUsage<{ summary: string }>({
+    gh,
+    repo: 'o/r',
+    head: 'head123',
+    diff: 'diff --git a/src/a.ts b/src/a.ts\n+export const ok = true;\n',
+    treePaths: ['src/a.ts'],
+    env: {},
+    model: 'openai:mock-model',
+    prompt: 'Review this PR.',
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['summary'],
+      properties: { summary: { type: 'string' } },
+    },
+    maxSteps: 2,
+    modelOverride: fakeModel as never,
+  });
+
+  assert.equal(calls, 3, '2 tool steps + 1 wrap-up call');
+  assert.equal(wrapUpToolsCount, 0, 'wrap-up call must omit tools');
+  assert.equal(wrapUpHasLimitNotice, true, 'wrap-up prompt must instruct the model to finalize');
+  assert.equal(res.output.summary, 'Wrapped up cleanly.');
+  assert.equal(res.toolCalls, 2);
+  assert.equal(res.apiCalls, 1);
+  assert.equal(res.usage.inputTokens, 350);
+  assert.equal(res.usage.outputTokens, 70);
+});
+
+test('runGitHubAgentWithUsage rethrows without wrap-up when output fails for non-tool-calls finishReason', async () => {
+  const { gh } = makeMockGh({});
+  let calls = 0;
+
+  const fakeModel = {
+    specificationVersion: 'v3',
+    provider: 'mock',
+    modelId: 'mock-model',
+    supportedUrls: {},
+    doGenerate: async () => {
+      calls++;
+      return {
+        content: [],
+        finishReason: { unified: 'length', raw: 'max_tokens' },
+        usage: {
+          inputTokens: { total: 50, noCache: 50, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 0, text: 0, reasoning: 0 },
+        },
+        warnings: [],
+      };
+    },
+  };
+
+  await assert.rejects(
+    runGitHubAgentWithUsage<{ summary: string }>({
+      gh,
+      repo: 'o/r',
+      head: 'head123',
+      diff: '',
+      treePaths: [],
+      env: {},
+      model: 'openai:mock-model',
+      prompt: 'Review this PR.',
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['summary'],
+        properties: { summary: { type: 'string' } },
+      },
+      maxSteps: 2,
+      modelOverride: fakeModel as never,
+    }),
+    /No output generated/i,
+  );
+  assert.equal(calls, 1, 'should not issue a wrap-up call when finishReason is not tool-calls');
 });
