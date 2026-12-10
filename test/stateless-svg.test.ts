@@ -9,6 +9,7 @@ import {
   MAX_CAMO_SAFE_URL_BYTES,
   renderStatelessSvg,
   signDiagramPayload,
+  STATELESS_DIAGRAM_SCHEMA,
   validateStatelessSpec,
   verifyDiagramSignature,
   type StatelessDiagramSpec,
@@ -114,6 +115,63 @@ test('validateStatelessSpec rejects invalid specs and sanitizes bad references',
   if (cleaned.ok) {
     assert.equal(cleaned.spec.edges?.length, 1);
   }
+
+  // Null optional fields produced by strict structured-output providers must validate cleanly
+  const nullableArch = validateStatelessSpec({
+    v: 1,
+    kind: 'architecture',
+    title: 'Nullable Fields',
+    groups: null,
+    nodes: [
+      { id: 'a', label: 'A', sub: null, kind: null, group: null, status: null },
+      { id: 'b', label: 'B', sub: null, kind: null, group: null, status: null },
+    ],
+    edges: [{ from: 'a', to: 'b', label: null, style: null }],
+    participants: null,
+    messages: null,
+  });
+  assert.equal(nullableArch.ok, true);
+
+  const nullableSeq = validateStatelessSpec({
+    v: 1,
+    kind: 'sequence',
+    title: 'Nullable Sequence',
+    groups: null,
+    nodes: null,
+    edges: null,
+    participants: [
+      { id: 'c', label: 'Client', sub: null, kind: null, status: null },
+      { id: 's', label: 'Server', sub: null, kind: null, status: null },
+    ],
+    messages: [{ from: 'c', to: 's', label: 'GET /', style: null }],
+  });
+  assert.equal(nullableSeq.ok, true);
+});
+
+test('STATELESS_DIAGRAM_SCHEMA conforms to strict OpenAI/Anthropic structured-output rules', () => {
+  const walk = (node: Record<string, unknown>, path: string) => {
+    assert.equal('maxItems' in node, false, `${path} must not use maxItems`);
+    const t = node.type;
+    const isObject = t === 'object' || (Array.isArray(t) && t.includes('object'));
+    if (isObject && node.properties && typeof node.properties === 'object') {
+      assert.equal(node.additionalProperties, false, `${path} must set additionalProperties: false`);
+      const propKeys = Object.keys(node.properties as Record<string, unknown>);
+      const req = Array.isArray(node.required) ? node.required : [];
+      for (const k of propKeys) {
+        assert.ok(req.includes(k), `${path}.required must include "${k}"`);
+        walk((node.properties as Record<string, Record<string, unknown>>)[k]!, `${path}.${k}`);
+      }
+    }
+    if (node.items && typeof node.items === 'object') {
+      walk(node.items as Record<string, unknown>, `${path}[]`);
+    }
+    if (Array.isArray(node.anyOf)) {
+      node.anyOf.forEach((branch, idx) => {
+        if (branch && typeof branch === 'object') walk(branch as Record<string, unknown>, `${path}.anyOf[${idx}]`);
+      });
+    }
+  };
+  walk(STATELESS_DIAGRAM_SCHEMA, 'STATELESS_DIAGRAM_SCHEMA');
 });
 
 test('HMAC signing verifies valid signatures and rejects tampering', async () => {
