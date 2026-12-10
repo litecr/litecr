@@ -364,7 +364,9 @@ const ADMIN_CSS = `
   .row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
   @media (max-width: 600px) { .row-2, .row-3 { grid-template-columns: 1fr; } }
   .choice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .choice-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
   @media (max-width: 600px) { .choice-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 720px) { .choice-grid-3 { grid-template-columns: 1fr; } }
   .choice-card {
     position: relative; display: flex; flex-direction: column; gap: 3px; text-align: left;
     padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border);
@@ -694,7 +696,7 @@ function renderDashboardPage(payload: {
           <div class="field hidden" id="wrap-diagram-branch">
             <div class="field-head"><label for="f-branch">Diagram storage branch</label></div>
             <input id="f-branch" class="mono-input" type="text" placeholder="pr-review-bot-assets">
-            <div class="hint">Dedicated orphan branch used to store generated diagram images.</div>
+            <div class="hint">Used by Container / Self-Hosted runners for SVG diagrams; Cloudflare Worker posts native Mermaid inline.</div>
           </div>
         </section>
 
@@ -702,28 +704,77 @@ function renderDashboardPage(payload: {
           <div class="card-head">
             <div>
               <h2>Execution</h2>
-              <p class="sub">Choose where pull request reviews run. Cloudflare Worker is the default zero-server mode; Self-Hosted connects your own runner.</p>
+              <p class="sub">Choose where pull request reviews run.</p>
             </div>
           </div>
 
           <div id="custom-routing-notice" class="notice-box hidden">
-            A custom routing configuration is currently active. Pick Cloudflare Worker or Self-Hosted below to replace it, or edit it in Custom routing.
+            A custom routing configuration is currently active. Pick a mode below to replace it, or edit it in Custom routing.
           </div>
 
-          <div class="choice-grid" id="mode-choices">
+          <div class="choice-grid-3" id="mode-choices">
             <button class="choice-card" type="button" data-mode="worker">
               <div class="choice-top"><span class="choice-title">Cloudflare Worker</span><span class="choice-radio"></span></div>
-              <div class="choice-desc">Default · zero-server. Runs diff-only reviews directly here using the AI model configured below.</div>
+              <div class="choice-desc">Default · Free Plan. Runs full-repo reviews via GitHub API directly here.</div>
+            </button>
+            <button class="choice-card" type="button" data-mode="container">
+              <div class="choice-top"><span class="choice-title">Cloudflare Containers</span><span class="choice-radio"></span></div>
+              <div class="choice-desc">Workers Paid · full git + ripgrep sandbox inside Cloudflare. Scales to zero when idle.</div>
             </button>
             <button class="choice-card" type="button" data-mode="self-hosted">
               <div class="choice-top"><span class="choice-title">Self-Hosted</span><span class="choice-radio"></span></div>
-              <div class="choice-desc">Connect your own runner (local machine, VPS, Docker, GCP, or custom) over WebSocket. Configure AI models directly on your runner.</div>
+              <div class="choice-desc">Connect your own runner (local machine, VPS, or Docker) over WebSocket.</div>
             </button>
           </div>
 
           <div class="subpanel hidden" id="mode-panel-worker">
-            <div class="subpanel-title">Cloudflare Worker &amp; AI Model</div>
-            <div class="hint" style="margin:0 0 12px">Runs fast diff-only reviews directly inside Cloudflare Workers. Enter your API key (and endpoint URL if applicable) to automatically load available models.</div>
+            <div class="subpanel-title">Cloudflare Worker</div>
+            <div class="hint" style="margin:0 0 12px">Runs full-repo reviews via GitHub API (with verifier &amp; native Mermaid diagrams) directly on Cloudflare Workers Free Plan.</div>
+            <div class="row-2">
+              <div>
+                <div class="field-head"><label for="w-concurrency">Max concurrent reviews</label></div>
+                <input id="w-concurrency" type="number" min="1" max="16" value="2">
+              </div>
+              <div>
+                <div class="field-head"><label for="w-maxdiff">Max diff size (KB)</label></div>
+                <input id="w-maxdiff" type="number" min="10" max="5000" value="300">
+              </div>
+            </div>
+          </div>
+
+          <div class="subpanel hidden" id="mode-panel-container">
+            <div class="step-head" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
+              <div class="subpanel-title" style="margin:0">Cloudflare Containers</div>
+              <span class="pill" id="c-binding-pill">Checking binding…</span>
+            </div>
+            <div class="hint" style="margin:0 0 12px">Runs full <code>git</code> + <code>ripgrep</code> reviews in on-demand Cloudflare Containers (Workers Paid). Deploy with <code>wrangler.containers.jsonc</code> to enable the <code>REVIEWER_CONTAINER</code> binding.</div>
+            <div class="row-3">
+              <div>
+                <div class="field-head"><label for="c-concurrency">Max concurrent containers</label></div>
+                <input id="c-concurrency" type="number" min="1" max="16" value="2">
+              </div>
+              <div>
+                <div class="field-head"><label for="c-sleep">Sleep after idle (sec)</label></div>
+                <input id="c-sleep" type="number" min="10" max="3600" value="300">
+              </div>
+              <div>
+                <div class="field-head"><label for="c-instance">Instance size</label></div>
+                <select id="c-instance">
+                  <option value="">Default (from wrangler)</option>
+                  <option value="lite">lite</option>
+                  <option value="basic">basic</option>
+                  <option value="standard-1">standard-1</option>
+                  <option value="standard-2">standard-2</option>
+                  <option value="standard-3">standard-3</option>
+                  <option value="standard-4">standard-4</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="subpanel hidden" id="mode-panel-ai">
+            <div class="subpanel-title">AI Model</div>
+            <div class="hint" style="margin:0 0 12px">Enter your API key (and endpoint URL if applicable) to automatically load available models.</div>
 
             <div class="field">
               <div class="field-head"><label for="ai-provider">AI Provider</label></div>
@@ -737,7 +788,7 @@ function renderDashboardPage(payload: {
 
             <div id="ai-primary-creds" class="ai-inline-slot"></div>
 
-            <div class="field">
+            <div class="field" style="margin-bottom:0">
               <div class="field-head">
                 <label for="ai-model-select">AI model</label>
                 <span class="pill hidden" id="ai-models-count-pill"></span>
@@ -751,17 +802,6 @@ function renderDashboardPage(payload: {
               <div class="hint" id="ai-models-status">Enter your API key (and endpoint URL if applicable) to automatically load available models.</div>
             </div>
 
-            <div class="row-2">
-              <div>
-                <div class="field-head"><label for="w-concurrency">Max concurrent reviews</label></div>
-                <input id="w-concurrency" type="number" min="1" max="16" value="2">
-              </div>
-              <div>
-                <div class="field-head"><label for="w-maxdiff">Max diff size (KB)</label></div>
-                <input id="w-maxdiff" type="number" min="10" max="5000" value="300">
-              </div>
-            </div>
-
             <div class="card-footer-row">
               <details id="other-saved-keys" class="other-keys hidden">
                 <summary id="other-saved-keys-summary"></summary>
@@ -771,74 +811,22 @@ function renderDashboardPage(payload: {
           </div>
 
           <div class="subpanel hidden" id="mode-panel-self-hosted">
-            <div class="subpanel-title">Self-Hosted Runner Endpoints &amp; Interface</div>
-            <div class="step-box">
-              <div class="step-head" style="flex-wrap:wrap;gap:8px">
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                  <span style="font-weight:600;font-size:13.5px">Worker Endpoints</span>
-                  <span class="pill" id="sh-connected-pill">Waiting for runner</span>
-                </div>
-                <div class="actions" style="margin:0;gap:10px">
-                  <a class="btn-link" href="https://github.com/litecr/litecr#option-b-self-hosted-runner" target="_blank" rel="noopener noreferrer">Setup Guide ↗</a>
-                  <a class="btn-link" href="https://github.com/litecr/litecr/blob/main/docs/DESIGN.md" target="_blank" rel="noopener noreferrer">Protocol Docs ↗</a>
-                </div>
+            <div class="step-head" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <div class="subpanel-title" style="margin:0">Self-Hosted Runner</div>
+                <span class="pill" id="sh-connected-pill">Waiting for runner</span>
               </div>
-              <div class="meta-list" style="margin-top:10px">
-                <div class="meta-row">
-                  <span class="meta-k">Worker Base URL (<code>WORKER_URL</code>)</span>
-                  <span class="meta-v" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                    <span class="mono" id="sh-worker-url"></span>
-                    <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-url">Copy</button>
-                  </span>
-                </div>
-                <div class="meta-row">
-                  <span class="meta-k">WebSocket Connect</span>
-                  <span class="meta-v" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                    <span class="mono" id="sh-ws-url"></span>
-                    <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-ws">Copy</button>
-                  </span>
-                </div>
-                <div class="meta-row">
-                  <span class="meta-k">Large Result Callback</span>
-                  <span class="meta-v mono" id="sh-result-url"></span>
-                </div>
-                <div class="meta-row">
-                  <span class="meta-k">Status &amp; Reconcile</span>
-                  <span class="meta-v mono" id="sh-ops-urls"></span>
-                </div>
-                <div class="meta-row">
-                  <span class="meta-k">Authentication</span>
-                  <span class="meta-v"><code>RUNNER_TOKEN</code> secret — send in WebSocket <code>hello.token</code> and HTTP <code>Authorization: Bearer &lt;RUNNER_TOKEN&gt;</code></span>
-                </div>
-              </div>
-              <div class="hint" style="margin-top:8px">
-                No AI model or API keys are needed here — configure <code>REVIEW_MODEL</code> and your provider API key directly on your runner (local machine, VPS, Docker, GCP, or any custom runner).
+              <div class="seg" id="sh-cmd-toggle">
+                <button type="button" class="seg-btn active" data-sh-tab="docker">Docker</button>
+                <button type="button" class="seg-btn" data-sh-tab="npx">npx</button>
               </div>
             </div>
-
-            <div class="step-box">
-              <div class="step-head" style="margin-bottom:6px;flex-wrap:wrap;gap:8px">
-                <span style="font-weight:600;font-size:13px">Runner Protocol Interface</span>
-                <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-proto">Copy interface</button>
-              </div>
-              <pre class="an-code-block" id="sh-protocol-spec" style="max-height:220px;margin:0"></pre>
+            <pre class="an-code-block" id="sh-run-cmd" style="max-height:170px;margin:0 0 10px"></pre>
+            <div class="actions" style="justify-content:space-between;align-items:center;margin-bottom:12px">
+              <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-cmd">Copy command</button>
+              <a class="btn-link" href="https://github.com/litecr/litecr#option-b-self-hosted-runner" target="_blank" rel="noopener noreferrer">Setup &amp; protocol docs ↗</a>
             </div>
-
-            <div class="step-box">
-              <div class="step-head" style="margin-bottom:6px;flex-wrap:wrap;gap:8px">
-                <span style="font-weight:600;font-size:13px">Quick-start (Official Runner)</span>
-                <div class="seg" id="sh-cmd-toggle">
-                  <button type="button" class="seg-btn active" data-sh-tab="docker">Docker</button>
-                  <button type="button" class="seg-btn" data-sh-tab="node">Node.js CLI</button>
-                </div>
-              </div>
-              <pre class="an-code-block" id="sh-run-cmd" style="max-height:170px;margin:0 0 8px"></pre>
-              <div class="actions">
-                <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-cmd">Copy command</button>
-              </div>
-            </div>
-
-            <div class="field" style="margin-top:10px">
+            <div class="field" style="margin-bottom:0">
               <div class="field-head"><label for="sh-offline">Offline grace period (seconds)</label></div>
               <input id="sh-offline" type="number" min="5" max="3600" value="60">
               <div class="hint">How long to wait for a briefly disconnected runner before treating it as offline.</div>
@@ -1500,9 +1488,13 @@ function renderDashboardPage(payload: {
         modelFetchTimer = null;
       }
 
+      function usesPrimaryAiConfig() {
+        return selectedMode === 'worker' || selectedMode === 'container';
+      }
+
       function scheduleAutoFetchModels(provider) {
         cancelScheduledModelFetch();
-        if (selectedMode !== 'worker' || provider !== selectedAiProvider) return;
+        if (!usesPrimaryAiConfig() || provider !== selectedAiProvider) return;
         if (!canAutoFetchModels(provider)) {
           if (provider === 'compatible') {
             setModelsStatus('Enter your API key and HTTPS endpoint URL to automatically load available models.');
@@ -1514,7 +1506,7 @@ function renderDashboardPage(payload: {
         if (typeof setTimeout === 'function') {
           modelFetchTimer = setTimeout(function () {
             modelFetchTimer = null;
-            if (selectedMode === 'worker') fetchAvailableModels({ silent: true });
+            if (usesPrimaryAiConfig()) fetchAvailableModels({ silent: true });
           }, 600);
         }
       }
@@ -1522,7 +1514,7 @@ function renderDashboardPage(payload: {
       async function fetchAvailableModels(opts) {
         opts = opts || {};
         cancelScheduledModelFetch();
-        if (selectedMode !== 'worker') return;
+        if (!usesPrimaryAiConfig()) return;
         var provider = selectedAiProvider;
         var btn = document.getElementById('btn-fetch-models');
         var cacheKey = modelCacheKey(provider);
@@ -1570,7 +1562,7 @@ function renderDashboardPage(payload: {
           if (draftKey) payload.apiKey = draftKey;
           if (hasDraftUrl) payload.baseUrl = draftUrl;
           var data = await apiPost('/admin/api/models', payload);
-          if (seq !== modelFetchSeq || provider !== selectedAiProvider || selectedMode !== 'worker') return;
+          if (seq !== modelFetchSeq || provider !== selectedAiProvider || !usesPrimaryAiConfig()) return;
           var models = Array.isArray(data.models) ? data.models : [];
           fetchedModelsCache[cacheKey] = models;
           currentFetchedModels = models;
@@ -1586,7 +1578,7 @@ function renderDashboardPage(payload: {
             setModelsStatus('Endpoint returned 0 models — enter a custom model ID below.');
           }
         } catch (err) {
-          if (seq !== modelFetchSeq || provider !== selectedAiProvider || selectedMode !== 'worker') return;
+          if (seq !== modelFetchSeq || provider !== selectedAiProvider || !usesPrimaryAiConfig()) return;
           currentFetchedModels = [];
           renderModelPicker();
           setModelsStatus('✗ ' + err.message + ' — you can still enter a custom model ID.', 'var(--danger)');
@@ -1651,6 +1643,15 @@ function renderDashboardPage(payload: {
             maxDiffKB: obj.maxDiffKB || 300
           };
         }
+        if (obj.type === 'container') {
+          return {
+            mode: 'container',
+            base: cloneObj(obj),
+            maxConcurrency: obj.maxConcurrency || 2,
+            sleepAfterSec: obj.sleepAfterSec || 300,
+            instance: typeof obj.instance === 'string' ? obj.instance.trim() : ''
+          };
+        }
         if (obj.type === 'self-hosted') {
           return { mode: 'self-hosted', base: cloneObj(obj), offlineAfter: obj.offlineAfter || 60 };
         }
@@ -1674,6 +1675,19 @@ function renderDashboardPage(payload: {
           wSpec.maxDiffKB = wDiff;
           return JSON.stringify(wSpec);
         }
+        if (selectedMode === 'container') {
+          var cConc = Math.max(1, Math.min(16, parseInt(document.getElementById('c-concurrency').value, 10) || 2));
+          var cSleep = Math.max(10, Math.min(3600, parseInt(document.getElementById('c-sleep').value, 10) || 300));
+          var cInstEl = document.getElementById('c-instance');
+          var cInst = cInstEl ? String(cInstEl.value || '').trim() : '';
+          var cSpec = (originalProviderSpec && originalProviderSpec.type === 'container') ? cloneObj(originalProviderSpec) : {};
+          cSpec.type = 'container';
+          cSpec.maxConcurrency = cConc;
+          cSpec.sleepAfterSec = cSleep;
+          if (cInst) cSpec.instance = cInst;
+          else delete cSpec.instance;
+          return JSON.stringify(cSpec);
+        }
         if (selectedMode === 'self-hosted') {
           var off = Math.max(5, parseInt(document.getElementById('sh-offline').value, 10) || 60);
           var shSpec = (originalProviderSpec && originalProviderSpec.type === 'self-hosted') ? cloneObj(originalProviderSpec) : {};
@@ -1693,13 +1707,16 @@ function renderDashboardPage(payload: {
 
       function selectMode(mode) {
         selectedMode = mode;
-        if (mode !== 'worker') cancelScheduledModelFetch();
+        if (!usesPrimaryAiConfig()) cancelScheduledModelFetch();
         document.querySelectorAll('#mode-choices .choice-card').forEach(function (card) {
           card.classList.toggle('selected', card.getAttribute('data-mode') === mode);
         });
-        ['worker', 'self-hosted', 'custom'].forEach(function (m) {
-          document.getElementById('mode-panel-' + m).classList.toggle('hidden', m !== mode);
+        ['worker', 'container', 'self-hosted', 'custom'].forEach(function (m) {
+          var el = document.getElementById('mode-panel-' + m);
+          if (el) el.classList.toggle('hidden', m !== mode);
         });
+        var aiPanel = document.getElementById('mode-panel-ai');
+        if (aiPanel) aiPanel.classList.toggle('hidden', !usesPrimaryAiConfig());
         document.getElementById('custom-routing-notice').classList.toggle('hidden', mode !== 'custom');
         document.getElementById('btn-toggle-custom').textContent = mode === 'custom'
           ? 'Switch back to standard mode'
@@ -1771,6 +1788,17 @@ function renderDashboardPage(payload: {
           bw.textContent = 'Cloudflare Containers binding (REVIEWER_CONTAINER) is enabled on this deployment.';
         } else {
           bw.textContent = '';
+        }
+
+        var cPill = document.getElementById('c-binding-pill');
+        if (cPill) {
+          if (st.containerAvailable) {
+            cPill.className = 'pill pill-ok';
+            cPill.textContent = 'Binding ready';
+          } else {
+            cPill.className = 'pill pill-warn';
+            cPill.textContent = 'Requires wrangler.containers.jsonc';
+          }
         }
 
         var tb = document.getElementById('tasks-body');
@@ -2031,7 +2059,7 @@ function renderDashboardPage(payload: {
         var extraProviders = getExtraAiProviders();
         renderedAiSignature = selectedMode + '|' + selectedAiProvider + '|' + extraProviders.join(',');
         var allRendered = [];
-        if (selectedMode === 'worker' && primarySlot && byProvider[selectedAiProvider]) {
+        if (usesPrimaryAiConfig() && primarySlot && byProvider[selectedAiProvider]) {
           primarySlot.appendChild(buildAiCard(byProvider[selectedAiProvider], eff));
           allRendered.push(selectedAiProvider);
         }
@@ -2044,12 +2072,12 @@ function renderDashboardPage(payload: {
           });
         }
 
-        // Only surface a quiet collapsible list for saved keys belonging to other (non-active) providers in Worker mode
+        // Only surface a quiet collapsible list for saved keys belonging to other (non-active) providers
         var otherWrap = document.getElementById('other-saved-keys');
         var otherSummary = document.getElementById('other-saved-keys-summary');
         var otherList = document.getElementById('other-saved-keys-list');
         if (otherWrap && otherSummary && otherList) {
-          var others = selectedMode === 'worker'
+          var others = usesPrimaryAiConfig()
             ? items.filter(function (it) {
                 return allRendered.indexOf(it.provider) === -1 && (it.hasOverride || it.overrideUnreadable);
               })
@@ -2106,45 +2134,22 @@ function renderDashboardPage(payload: {
         return origin || 'https://your-worker.workers.dev';
       }
 
-      function getWorkerWsEndpoint(origin) {
-        return String(origin || '').replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:').replace(/\\/+$/, '') + '/connect';
-      }
-
-      function renderSelfHostedProtocol() {
-        var pre = document.getElementById('sh-protocol-spec');
-        if (!pre) return;
-        var wUrl = getWorkerOrigin();
-        var wsUrl = getWorkerWsEndpoint(wUrl);
-        pre.textContent =
-          '# 1. Connect & authenticate (' + wsUrl + ')\\n' +
-          'Runner -> Worker: {"type":"hello","token":"<RUNNER_TOKEN>","name":"my-runner","capacity":1,"running":[]}\\n' +
-          'Worker -> Runner: {"type":"ready","runnerId":"..."}\\n\\n' +
-          '# 2. Receive task & submit result (WS, or HTTP POST ' + wUrl + '/tasks/<id>/result with Bearer <RUNNER_TOKEN> + runnerId)\\n' +
-          'Worker -> Runner: {"type":"task","id":123,"attempt":1,"token":"<github-token>","task":{"repo":"owner/repo","pr":42,"trigger":"auto","headSha":"..."}}\\n' +
-          'Runner -> Worker (WS):   {"type":"result","id":123,"attempt":1,"status":"done","verdict":"...","findings":0}\\n' +
-          'Runner -> Worker (HTTP): {"runnerId":"...","attempt":1,"status":"done","verdict":"...","findings":0}\\n\\n' +
-          '# 3. Graceful drain\\n' +
-          'Runner -> Worker: {"type":"draining"}  |  Worker -> Runner: {"type":"drain_ack"}';
-      }
-
       function renderSelfHostedCommand() {
         var pre = document.getElementById('sh-run-cmd');
         if (!pre) return;
         var wUrl = getWorkerOrigin();
-        if (shCmdTab === 'node') {
+        if (shCmdTab === 'npx') {
           pre.textContent =
-            'WORKER_URL=' + wUrl + ' \\\\\\n' +
-            'RUNNER_TOKEN=<your-runner-token> \\\\\\n' +
-            'RUNNER_NAME=$(hostname) \\\\\\n' +
-            'REVIEW_MODEL=anthropic:claude-sonnet-5-5 \\\\\\n' +
-            'ANTHROPIC_API_KEY=<your-ai-key> \\\\\\n' +
-            'node cli.ts runner';
+            'npx @litecr/runner \\\\\\n' +
+            '  --worker-url=' + wUrl + ' \\\\\\n' +
+            '  --token=<your-runner-token> \\\\\\n' +
+            '  --model=anthropic:claude-sonnet-5-5 \\\\\\n' +
+            '  --api-key=<your-ai-key>';
         } else {
           pre.textContent =
             'docker run -d --name litecr-runner --restart unless-stopped \\\\\\n' +
             '  -e WORKER_URL=' + wUrl + ' \\\\\\n' +
             '  -e RUNNER_TOKEN=<your-runner-token> \\\\\\n' +
-            '  -e RUNNER_NAME=$(hostname) \\\\\\n' +
             '  -e REVIEW_MODEL=anthropic:claude-sonnet-5-5 \\\\\\n' +
             '  -e ANTHROPIC_API_KEY=<your-ai-key> \\\\\\n' +
             '  ghcr.io/litecr/litecr:latest';
@@ -2152,16 +2157,6 @@ function renderDashboardPage(payload: {
       }
 
       function renderRunnerSetupCommands() {
-        var wUrl = getWorkerOrigin();
-        var shUrl = document.getElementById('sh-worker-url');
-        if (shUrl) shUrl.textContent = wUrl;
-        var shWs = document.getElementById('sh-ws-url');
-        if (shWs) shWs.textContent = getWorkerWsEndpoint(wUrl);
-        var shResult = document.getElementById('sh-result-url');
-        if (shResult) shResult.textContent = 'POST ' + wUrl + '/tasks/:id/result';
-        var shOps = document.getElementById('sh-ops-urls');
-        if (shOps) shOps.textContent = 'POST ' + wUrl + '/status  ·  POST ' + wUrl + '/reconcile';
-        renderSelfHostedProtocol();
         renderSelfHostedCommand();
       }
 
@@ -2171,6 +2166,12 @@ function renderDashboardPage(payload: {
         document.getElementById('f-provider-raw').value = pf.raw || raw;
         document.getElementById('w-concurrency').value = String(pf.mode === 'worker' ? pf.maxConcurrency : 2);
         document.getElementById('w-maxdiff').value = String(pf.mode === 'worker' ? pf.maxDiffKB : 300);
+        var cConc = document.getElementById('c-concurrency');
+        if (cConc) cConc.value = String(pf.mode === 'container' ? pf.maxConcurrency : 2);
+        var cSleep = document.getElementById('c-sleep');
+        if (cSleep) cSleep.value = String(pf.mode === 'container' ? pf.sleepAfterSec : 300);
+        var cInst = document.getElementById('c-instance');
+        if (cInst) cInst.value = pf.mode === 'container' ? (pf.instance || '') : '';
         document.getElementById('sh-offline').value = String(pf.mode === 'self-hosted' ? pf.offlineAfter : 60);
         if (pf.mode === 'worker' && pf.model) {
           var pm = splitModel(pf.model);
@@ -2461,7 +2462,7 @@ function renderDashboardPage(payload: {
         applyProviderForm(eff.PROVIDER || '{"type":"worker"}', false);
         syncConditionalPanels();
         renderAiProviders();
-        if (selectedMode === 'worker') {
+        if (usesPrimaryAiConfig()) {
           activateWorkerModelPicker(false);
         }
         providerDirty = false;
@@ -4024,7 +4025,7 @@ function renderDashboardPage(payload: {
           var m = card.getAttribute('data-mode');
           selectMode(m);
           syncConditionalPanels();
-          if (m === 'worker') activateWorkerModelPicker(true);
+          if (usesPrimaryAiConfig()) activateWorkerModelPicker(true);
           providerDirty = true;
           setDirty(true);
         });
@@ -4043,7 +4044,7 @@ function renderDashboardPage(payload: {
           selectMode('custom');
         }
         syncConditionalPanels();
-        if (selectedMode === 'worker') activateWorkerModelPicker(true);
+        if (usesPrimaryAiConfig()) activateWorkerModelPicker(true);
         providerDirty = true;
         setDirty(true);
       });
@@ -4126,32 +4127,13 @@ function renderDashboardPage(payload: {
         });
       }
 
-      ['w-concurrency', 'w-maxdiff', 'sh-offline', 'f-provider-raw'].forEach(function (id) {
+      ['w-concurrency', 'w-maxdiff', 'c-concurrency', 'c-sleep', 'c-instance', 'sh-offline', 'f-provider-raw'].forEach(function (id) {
         var el = document.getElementById(id);
         if (!el) return;
         el.addEventListener('input', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
         el.addEventListener('change', function () { syncConditionalPanels(); providerDirty = true; setDirty(true); });
       });
 
-      var copyShUrlBtn = document.getElementById('btn-copy-sh-url');
-      if (copyShUrlBtn) {
-        copyShUrlBtn.addEventListener('click', function () {
-          copyTextWithFeedback(copyShUrlBtn, getWorkerOrigin());
-        });
-      }
-      var copyShWsBtn = document.getElementById('btn-copy-sh-ws');
-      if (copyShWsBtn) {
-        copyShWsBtn.addEventListener('click', function () {
-          copyTextWithFeedback(copyShWsBtn, getWorkerWsEndpoint(getWorkerOrigin()));
-        });
-      }
-      var copyShProtoBtn = document.getElementById('btn-copy-sh-proto');
-      if (copyShProtoBtn) {
-        copyShProtoBtn.addEventListener('click', function () {
-          var pre = document.getElementById('sh-protocol-spec');
-          copyTextWithFeedback(copyShProtoBtn, pre ? pre.textContent : '');
-        });
-      }
       var copyShCmdBtn = document.getElementById('btn-copy-sh-cmd');
       if (copyShCmdBtn) {
         copyShCmdBtn.addEventListener('click', function () {
@@ -4239,6 +4221,12 @@ function renderDashboardPage(payload: {
           var curWorkerModel = joinModel(selectedAiProvider, getPrimaryModelId());
           if (curWorkerModel !== savedWorkerModel) {
             providerDirty = true;
+          }
+        } else if (selectedMode === 'container') {
+          var savedContainerModel = String(eff.REVIEW_MODEL || '').trim() || 'anthropic:claude-sonnet-5-5';
+          var curContainerModel = joinModel(selectedAiProvider, getPrimaryModelId());
+          if (curContainerModel !== savedContainerModel) {
+            patch.REVIEW_MODEL = curContainerModel;
           }
         }
 
