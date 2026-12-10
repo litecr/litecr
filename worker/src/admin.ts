@@ -2174,7 +2174,34 @@ function renderDashboardPage(payload: {
         document.getElementById('w-concurrency').value = String(pf.mode === 'worker' ? pf.maxConcurrency : 2);
         document.getElementById('w-maxdiff').value = String(pf.mode === 'worker' ? pf.maxDiffKB : 300);
         document.getElementById('sh-offline').value = String(pf.mode === 'self-hosted' ? pf.offlineAfter : 60);
+        if (pf.mode === 'worker' && pf.model) {
+          var pm = splitModel(pf.model);
+          selectedAiProvider = pm.provider;
+          selectedAiModelId = pm.id;
+          modelExplicitlySet = true;
+          useCustomModelInput = false;
+          var aiProv = document.getElementById('ai-provider');
+          if (aiProv) aiProv.value = selectedAiProvider;
+        }
         selectMode(fallbackToWorker && pf.mode === 'custom' ? 'worker' : pf.mode);
+      }
+
+      function activateWorkerModelPicker(onlyFetchWhenEmpty) {
+        currentFetchedModels = fetchedModelsCache[modelCacheKey(selectedAiProvider)] || [];
+        renderModelPicker();
+        if (canAutoFetchModels(selectedAiProvider)) {
+          if (!onlyFetchWhenEmpty || !currentFetchedModels.length) {
+            fetchAvailableModels({ silent: true });
+          } else {
+            setModelsStatus('Loaded ' + currentFetchedModels.length + ' available ' + (currentFetchedModels.length === 1 ? 'model.' : 'models.'));
+          }
+        } else if (!currentFetchedModels.length) {
+          setModelsStatus(
+            selectedAiProvider === 'compatible'
+              ? 'Enter your API key and HTTPS endpoint URL to automatically load available models.'
+              : 'Enter your API key to automatically load available models, or type a custom model ID.'
+          );
+        }
       }
 
       function getAppOwner() {
@@ -2437,17 +2464,7 @@ function renderDashboardPage(payload: {
         syncConditionalPanels();
         renderAiProviders();
         if (selectedMode === 'worker') {
-          currentFetchedModels = fetchedModelsCache[modelCacheKey(selectedAiProvider)] || [];
-          renderModelPicker();
-          if (canAutoFetchModels(selectedAiProvider)) {
-            fetchAvailableModels({ silent: true });
-          } else {
-            setModelsStatus(
-              selectedAiProvider === 'compatible'
-                ? 'Enter your API key and HTTPS endpoint URL to automatically load available models.'
-                : 'Enter your API key to automatically load available models, or type a custom model ID.'
-            );
-          }
+          activateWorkerModelPicker(false);
         }
         providerDirty = false;
         setDirty(false);
@@ -4009,19 +4026,7 @@ function renderDashboardPage(payload: {
           var m = card.getAttribute('data-mode');
           selectMode(m);
           syncConditionalPanels();
-          if (m === 'worker') {
-            currentFetchedModels = fetchedModelsCache[modelCacheKey(selectedAiProvider)] || [];
-            renderModelPicker();
-            if (canAutoFetchModels(selectedAiProvider) && !currentFetchedModels.length) {
-              fetchAvailableModels({ silent: true });
-            } else if (!currentFetchedModels.length) {
-              setModelsStatus(
-                selectedAiProvider === 'compatible'
-                  ? 'Enter your API key and HTTPS endpoint URL to automatically load available models.'
-                  : 'Enter your API key to automatically load available models, or type a custom model ID.'
-              );
-            }
-          }
+          if (m === 'worker') activateWorkerModelPicker(true);
           providerDirty = true;
           setDirty(true);
         });
@@ -4040,6 +4045,7 @@ function renderDashboardPage(payload: {
           selectMode('custom');
         }
         syncConditionalPanels();
+        if (selectedMode === 'worker') activateWorkerModelPicker(true);
         providerDirty = true;
         setDirty(true);
       });

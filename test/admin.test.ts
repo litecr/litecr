@@ -3140,6 +3140,181 @@ test('dashboard switching from worker to self-hosted cancels model auto-fetch an
   assert.equal(savedSettings[0]!.REVIEW_MODEL, undefined);
 });
 
+test('dashboard switching from custom routing back to Worker populates model picker and preserves edited model', async () => {
+  const env: WorkerEnvVars = {
+    GITHUB_OAUTH_CLIENT_ID: 'Iv1.customback',
+    GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-customback',
+    ADMIN_USERS: 'stkevintan',
+    OPENAI_API_KEY: 'sk-openai-configured',
+    PROVIDER: JSON.stringify({
+      type: 'cascade',
+      providers: [{ type: 'self-hosted', offlineAfter: 60 }, { type: 'worker', model: 'anthropic:claude-sonnet-5-5' }],
+    }),
+  };
+  const fakeHub = createFakeHub(env);
+  const { cookie } = await makeOAuthSession(env);
+  const res = await handleAdmin(new Request('https://bot.example.com/admin', { headers: { cookie } }), env, fakeHub);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  const stateMatch = html.match(/<script type="application\/json" id="initial-state">([\s\S]*?)<\/script>/);
+  assert.ok(stateMatch);
+  const scriptMatches = [...html.matchAll(/<script(?:\s+nonce="[^"]*")?>([\s\S]*?)<\/script>/g)];
+  const inlineScript = scriptMatches[scriptMatches.length - 1]![1]!;
+
+  type MockEl = {
+    id: string;
+    value: string;
+    checked: boolean;
+    textContent: string;
+    className: string;
+    placeholder: string;
+    disabled: boolean;
+    style: Record<string, string>;
+    children: MockEl[];
+    listeners: Record<string, Array<(e?: unknown) => unknown>>;
+    attrs: Record<string, string>;
+    classes: Set<string>;
+    classList: { toggle(c: string, f?: boolean): void; add(c: string): void; remove(c: string): void };
+    setAttribute(k: string, v: string): void;
+    getAttribute(k: string): string | null;
+    addEventListener(ev: string, fn: (e?: unknown) => unknown): void;
+    appendChild(c: MockEl): MockEl;
+    removeChild(c: MockEl): MockEl;
+    focus(): void;
+    firstChild: MockEl | null;
+  };
+  const elements = new Map<string, MockEl>();
+  const makeEl = (id = ''): MockEl => {
+    const classes = new Set<string>();
+    const el: MockEl = {
+      id,
+      value: '',
+      checked: false,
+      textContent: '',
+      className: '',
+      placeholder: '',
+      disabled: false,
+      style: {},
+      children: [],
+      listeners: {},
+      attrs: {},
+      classes,
+      classList: {
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      getAttribute(k) { return el.attrs[k] ?? null; },
+      addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn); },
+      appendChild(c) { el.children.push(c); return c; },
+      removeChild(c) { el.children = el.children.filter(x => x !== c); return c; },
+      focus() {},
+      get firstChild() { return el.children[0] ?? null; },
+    };
+    return el;
+  };
+  const getEl = (id: string): MockEl => {
+    let el = elements.get(id);
+    if (!el) { el = makeEl(id); elements.set(id, el); }
+    return el;
+  };
+  getEl('initial-state').textContent = stateMatch![1]!;
+
+  const findByAttr = (root: MockEl, attr: string): MockEl[] => {
+    const out: MockEl[] = [];
+    const walk = (node: MockEl) => {
+      if (node.getAttribute(attr) !== null) out.push(node);
+      for (const c of node.children) walk(c);
+    };
+    walk(root);
+    return out;
+  };
+
+  const modeCards = ['worker', 'self-hosted'].map(m => {
+    const c = makeEl(`mode-${m}`);
+    c.setAttribute('data-mode', m);
+    return c;
+  });
+
+  const savedSettings: Array<Record<string, unknown>> = [];
+  const modelCalls: Array<Record<string, unknown>> = [];
+  const sandbox = {
+    console, JSON, Math, Number, Boolean, String, Array, Object, Date, Error, URL, parseInt, encodeURIComponent,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    fetch: async (url: string, init?: { body?: string }) => {
+      const payload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      if (url === '/admin/api/models') {
+        modelCalls.push(payload);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, models: [{ id: 'gpt-4o' }, { id: 'gpt-5' }] }),
+        };
+      }
+      if (url === '/admin/api/settings') {
+        savedSettings.push(payload);
+        const st = sampleHubState(mergeValidatedOverrides({}, payload, env), env);
+        return { ok: true, status: 200, json: async () => ({ ok: true, config: st.config, aiSecrets: st.aiSecrets }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl(),
+      createTextNode: (t: string) => { const e = makeEl(); e.textContent = t; return e; },
+      querySelector: () => makeEl(),
+      querySelectorAll: (sel: string) => {
+        if (sel === '#mode-choices .choice-card') return modeCards;
+        if (sel === '[data-ai-key]') return findByAttr(getEl('ai-primary-creds'), 'data-ai-key');
+        if (sel === '[data-ai-url]') return findByAttr(getEl('ai-primary-creds'), 'data-ai-url');
+        return [];
+      },
+    },
+    window: { location: { href: 'https://bot.example.com/admin', origin: 'https://bot.example.com' } },
+  };
+  vm.runInNewContext(inlineScript, sandbox);
+
+  // Initially loaded in custom mode (legacy cascade) — model picker was skipped
+  assert.equal(getEl('ai-model-select').children.length, 0);
+
+  // Switch back to standard mode -> defaults to Worker and populates model picker
+  getEl('btn-toggle-custom').listeners.click![0]!();
+  const sel = getEl('ai-model-select');
+  assert.ok(sel.children.length >= 2, 'switching from legacy custom to Worker must populate model select');
+  assert.ok(sel.children.some(o => o.value === '__custom__'));
+
+  // Enter custom mode, edit JSON to worker with openai:gpt-5, and switch back to standard mode
+  getEl('btn-toggle-custom').listeners.click![0]!();
+  getEl('f-provider-raw').value = JSON.stringify({
+    type: 'worker',
+    model: 'openai:gpt-5',
+    maxConcurrency: 3,
+    maxDiffKB: 250,
+  });
+  getEl('btn-toggle-custom').listeners.click![0]!();
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(getEl('ai-provider').value, 'openai');
+  assert.equal(modelCalls.length, 1);
+  assert.equal(modelCalls[0]!.provider, 'openai');
+  assert.equal(getEl('ai-model-select').value, 'gpt-5');
+  assert.ok(getEl('ai-model-select').children.some(o => o.value === 'gpt-4o'));
+  assert.equal(
+    findByAttr(getEl('ai-primary-creds'), 'data-ai-key')[0]?.getAttribute('data-ai-key'),
+    'OPENAI_API_KEY',
+  );
+
+  // Save and confirm the edited model & limits are preserved
+  await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
+  assert.equal(savedSettings.length, 1);
+  assert.deepEqual(
+    JSON.parse(String(savedSettings[0]!.PROVIDER)),
+    { type: 'worker', model: 'openai:gpt-5', maxConcurrency: 3, maxDiffKB: 250 },
+  );
+});
+
 
 
 
