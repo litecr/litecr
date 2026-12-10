@@ -13,7 +13,12 @@ import {
   validateMermaidCode,
 } from '../core/mermaid.ts';
 import { DIAGRAM_MARKER } from '../core/diagram-shared.ts';
-import { advanceWorkerRunStage, type WorkerReviewConfig, type WorkerRunState } from '../worker/src/worker-runner.ts';
+import {
+  advanceWorkerRunStage,
+  prepareWorkerStageAttempt,
+  type WorkerReviewConfig,
+  type WorkerRunState,
+} from '../worker/src/worker-runner.ts';
 import { publishMermaidDiagram } from '../worker/src/assets.ts';
 import type { GitHubClient } from '../core/types.ts';
 import type { GitHubApp } from '../worker/src/github.ts';
@@ -93,6 +98,44 @@ test('buildStructuredPrDiff builds filtered unified diff from /pulls/{pr}/files 
   const fb = await buildStructuredPrDiff({ gh: fallbackGh, repo: 'o/r', prNumber: 8 });
   assert.deepEqual(fb.includedFiles, ['a.ts']);
   assert.match(fb.diff, /\+new/);
+
+  // Truncating diff text at maxDiffBytes must still classify all subsequent PR files.
+  const { gh: truncGh } = makeMockGh({
+    'GET /repos/o/r/pulls/9/files?per_page=100&page=1': [
+      {
+        filename: 'assets/huge.json',
+        status: 'modified',
+        additions: 50,
+        deletions: 0,
+        patch: `@@ -1 +1,50 @@\n+${'x'.repeat(800)}`,
+      },
+      {
+        filename: 'docs/ignored.md',
+        status: 'modified',
+        additions: 1,
+        deletions: 0,
+        patch: '@@ -1 +1 @@\n+doc',
+      },
+      {
+        filename: 'src/auth.ts',
+        status: 'modified',
+        additions: 20,
+        deletions: 5,
+        patch: '@@ -1,5 +1,20 @@\n+export const ok = true;',
+      },
+    ],
+  });
+  const tr = await buildStructuredPrDiff({
+    gh: truncGh,
+    repo: 'o/r',
+    prNumber: 9,
+    pathFilters: ['!docs/**'],
+    maxDiffBytes: 400,
+  });
+  assert.equal(tr.truncated, true);
+  assert.deepEqual(tr.includedFiles, ['assets/huge.json', 'src/auth.ts']);
+  assert.deepEqual(tr.excludedFiles, ['docs/ignored.md']);
+  assert.deepEqual(tr.files.map(f => f.path), ['assets/huge.json', 'src/auth.ts']);
 });
 
 test('createGitHubTools serves tree/diff from memory, caches files, enforces subrequest budget, and handles search rate limits', async () => {
@@ -418,6 +461,15 @@ test('advanceWorkerRunStage progresses through prepare -> review -> verify -> di
       break;
     }
     state = out.state;
+    assert.equal(state.stageAttempts, 0);
+    if (state.produced) {
+      assert.equal('diff' in state.produced, false, 'produced review should not duplicate state.diff');
+    }
+    if (state.stage === 'publish') {
+      assert.equal(state.repoTree, undefined);
+      assert.equal(state.changedFiles, undefined);
+      assert.equal(state.since, undefined);
+    }
   }
 
   assert.deepEqual(visitedStages, ['prepare', 'review', 'verify', 'diagram', 'publish']);
@@ -426,4 +478,49 @@ test('advanceWorkerRunStage progresses through prepare -> review -> verify -> di
   assert.equal(postedReviewComments, 1);
   assert.equal(postedMermaidComment, true);
   assert.equal(modelCalls, 3);
+});
+
+test('prepareWorkerStageAttempt aborts poison-pill stages after 3 attempts and rotates subsequent runs', () => {
+  const runs = new Map<number, { state_json: string; updated_at: number }>();
+  const failedResults: Array<{ taskId: number; reason: string }> = [];
+
+  const poisonState: WorkerRunState = {
+    taskId: 101,
+    providerPath: 'worker',
+    attempt: 1,
+    stage: 'review',
+    stageAttempts: 3,
+    task: { id: 101, repo: 'o/r', pr: 1, headSha: 'aaa', trigger: 'auto', verdicts: true },
+  };
+  const healthyState: WorkerRunState = {
+    taskId: 102,
+    providerPath: 'worker',
+    attempt: 1,
+    stage: 'prepare',
+    stageAttempts: 0,
+    task: { id: 102, repo: 'o/r', pr: 2, headSha: 'bbb', trigger: 'auto', verdicts: true },
+  };
+  runs.set(101, { state_json: JSON.stringify(poisonState), updated_at: 1000 });
+  runs.set(102, { state_json: JSON.stringify(healthyState), updated_at: 2000 });
+
+  const ordered = [...runs.entries()].sort((a, b) => a[1].updated_at - b[1].updated_at);
+  let advancedTaskId = 0;
+  for (const [taskId, row] of ordered) {
+    const st = JSON.parse(row.state_json) as WorkerRunState;
+    const decision = prepareWorkerStageAttempt(st);
+    if (decision.action === 'abort') {
+      runs.delete(taskId);
+      failedResults.push({ taskId, reason: decision.reason });
+      continue;
+    }
+    runs.set(taskId, { state_json: JSON.stringify(decision.state), updated_at: Date.now() });
+    advancedTaskId = taskId;
+    break;
+  }
+
+  assert.equal(runs.has(101), false, 'poison-pill task is removed from worker_runs');
+  assert.equal(failedResults.length, 1);
+  assert.match(failedResults[0]!.reason, /aborted repeatedly/);
+  assert.equal(advancedTaskId, 102, 'subsequent queued task is not starved');
+  assert.equal((JSON.parse(runs.get(102)!.state_json) as WorkerRunState).stageAttempts, 1);
 });

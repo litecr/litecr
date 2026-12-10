@@ -65,6 +65,7 @@ import type { RunnerRuntimeConfig } from '../../core/types.ts';
 import { publishDiagram } from './assets.ts';
 import {
   advanceWorkerRunStage,
+  prepareWorkerStageAttempt,
   runWorkerThreadReview,
   type WorkerReviewConfig,
   type WorkerRunState,
@@ -1771,13 +1772,34 @@ export class Hub extends DurableObject<WorkerEnv> {
         continue;
       }
 
+      // Guard against isolate-crash poison pills (CPU limit / OOM / eviction) that bypass try/catch:
+      // fail the task after MAX_WORKER_STAGE_ATTEMPTS aborted attempts on the same stage, and bump
+      // stageAttempts + updated_at synchronously *before* awaiting advanceWorkerRunStage so the queue always rotates.
+      const decision = prepareWorkerStageAttempt(state);
+      if (decision.action === 'abort') {
+        this.sql.exec('DELETE FROM worker_runs WHERE task_id = ?', row.task_id);
+        await this.result(
+          t.id,
+          { status: 'failed', reason: decision.reason, attempt: state.attempt },
+          r => r.provider === state.providerPath,
+        );
+        continue;
+      }
+      const runningState = decision.state;
+      this.sql.exec(
+        'INSERT OR REPLACE INTO worker_runs (task_id, state_json, updated_at) VALUES (?, ?, ?)',
+        state.taskId,
+        JSON.stringify(runningState),
+        Date.now(),
+      );
+
       // Advance exactly one stage per alarm invocation to stay within Free Plan CPU/subrequest budgets.
       try {
         const inst = t.installation_id || await this.app.repoInstallation(t.repo);
         const token = await this.tokenFor(t);
         const gh = github({ token, api: this.cfg.api, userAgent: this.cfg.bot });
         const config = this.workerReviewConfig(node);
-        const outcome = await advanceWorkerRunStage(state, {
+        const outcome = await advanceWorkerRunStage(runningState, {
           gh,
           app: this.app,
           inst,
@@ -2006,7 +2028,6 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   override async alarm(): Promise<void> {
     const now = Date.now();
-    await this.stepWorkerRuns();
     for (const boot of this.sql.exec<PoolBootRow>('SELECT id, provider, started_at FROM pool_boots').toArray()) {
       const node = this.nodeAt(boot.provider);
       if (!(node instanceof GitHubActions) || !node.pool) {
@@ -2045,6 +2066,9 @@ export class Hub extends DurableObject<WorkerEnv> {
         this.save(t, { state: 'pending', provider: null, runner: null, assigned_at: null, claimed_at: null, orphan_at: null });
       }
     }
+    // Run lease-expiry sweep before stepping in-Worker stages so an isolate crash during a stage
+    // cannot starve expired-task cleanup.
+    await this.stepWorkerRuns();
     const last = Number(this.sql.exec<KvRow>(`SELECT v FROM kv WHERE k = 'cleaned'`).toArray()[0]?.v || 0);
     if (now - last > 24 * 3600 * 1000) {
       this.sql.exec(`DELETE FROM tasks WHERE state IN ('done', 'skipped', 'failed') AND updated_at < ?`, now - KEEP_MS);

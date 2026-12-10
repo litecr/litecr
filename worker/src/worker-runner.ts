@@ -73,6 +73,26 @@ import type { GitHubApp } from './github.ts';
 
 export type WorkerRunStage = 'prepare' | 'review' | 'verify' | 'diagram' | 'publish';
 
+export const MAX_WORKER_STAGE_ATTEMPTS = 3;
+
+export type WorkerStageAttemptDecision =
+  | { action: 'abort'; reason: string }
+  | { action: 'run'; state: WorkerRunState };
+
+export function prepareWorkerStageAttempt(state: WorkerRunState): WorkerStageAttemptDecision {
+  const prevAttempts = state.stageAttempts || 0;
+  if (prevAttempts >= MAX_WORKER_STAGE_ATTEMPTS) {
+    return {
+      action: 'abort',
+      reason: `worker stage "${state.stage}" aborted repeatedly`,
+    };
+  }
+  return {
+    action: 'run',
+    state: { ...state, stageAttempts: prevAttempts + 1 },
+  };
+}
+
 export interface WorkerReviewConfig extends TaskConfig {
   model: string;
   maxDiffBytes: number;
@@ -84,11 +104,14 @@ export interface WorkerReviewConfig extends TaskConfig {
   diagramsEnabled: boolean;
 }
 
+export type PersistedProducedReview = Omit<ReviewProduceOutput, 'diff'>;
+
 export interface WorkerRunState {
   taskId: number;
   providerPath: string;
   attempt: number;
   stage: WorkerRunStage;
+  stageAttempts?: number;
   task: TaskPayload;
   prepared?: PreparedReviewContext;
   diff?: string;
@@ -102,7 +125,7 @@ export interface WorkerRunState {
   changedFiles?: StructuredDiffFileStat[];
   allExcluded?: number;
   repoTree?: string[];
-  produced?: ReviewProduceOutput;
+  produced?: PersistedProducedReview;
   mermaidBundle?: ValidatedMermaidBundle;
   usage?: UsageStats;
   stages?: StageTimings;
@@ -231,6 +254,7 @@ export async function advanceWorkerRunStage(
             ...state,
             prepared: prep,
             allExcluded,
+            stageAttempts: 0,
             stage: 'publish',
           },
         };
@@ -312,6 +336,7 @@ export async function advanceWorkerRunStage(
         repoTree,
         aiAgent,
         stages: { reviewMs: 0, verifyMs: 0, diagramMs: 0 },
+        stageAttempts: 0,
         stage: 'review',
       },
     };
@@ -368,8 +393,7 @@ export async function advanceWorkerRunStage(
     const reviewMs = Date.now() - stageStart;
     log('worker stage=review', `tools=${toolCalls}`, `ghReqs=${apiCalls}`, `findings=${output.comments?.length ?? 0}`);
 
-    const produced: ReviewProduceOutput = {
-      diff: state.diff,
+    const produced: PersistedProducedReview = {
       ...output,
       usage,
       aiAgent: state.aiAgent,
@@ -377,6 +401,7 @@ export async function advanceWorkerRunStage(
     const nextState: WorkerRunState = {
       ...state,
       produced,
+      includedFiles: undefined,
       usage: addUsageStats(state.usage, usage),
       estCostUsd: mergeCost(state.estCostUsd, config.model, usage),
       stages: {
@@ -384,12 +409,18 @@ export async function advanceWorkerRunStage(
         verifyMs: state.stages?.verifyMs ?? 0,
         diagramMs: state.stages?.diagramMs ?? 0,
       },
+      stageAttempts: 0,
       stage: 'publish',
     };
     if (shouldVerify(nextState, config)) {
       nextState.stage = 'verify';
     } else if (shouldDiagram(nextState, config)) {
+      nextState.since = undefined;
       nextState.stage = 'diagram';
+    } else {
+      nextState.since = undefined;
+      nextState.repoTree = undefined;
+      nextState.changedFiles = undefined;
     }
     return { done: false, state: nextState };
   }
@@ -464,6 +495,7 @@ export async function advanceWorkerRunStage(
     const nextState: WorkerRunState = {
       ...state,
       produced: updatedProduced,
+      since: undefined,
       usage: addUsageStats(state.usage, verifyUsage),
       estCostUsd,
       stages: {
@@ -471,10 +503,14 @@ export async function advanceWorkerRunStage(
         verifyMs,
         diagramMs: state.stages?.diagramMs ?? 0,
       },
+      stageAttempts: 0,
       stage: 'publish',
     };
     if (shouldDiagram(nextState, config)) {
       nextState.stage = 'diagram';
+    } else {
+      nextState.repoTree = undefined;
+      nextState.changedFiles = undefined;
     }
     return { done: false, state: nextState };
   }
@@ -482,7 +518,10 @@ export async function advanceWorkerRunStage(
   if (state.stage === 'diagram') {
     const prep = state.prepared;
     if (!prep || state.diff === undefined) {
-      return { done: false, state: { ...state, stage: 'publish' } };
+      return {
+        done: false,
+        state: { ...state, repoTree: undefined, changedFiles: undefined, stageAttempts: 0, stage: 'publish' },
+      };
     }
 
     const stageStart = Date.now();
@@ -548,6 +587,8 @@ export async function advanceWorkerRunStage(
       done: false,
       state: {
         ...state,
+        repoTree: undefined,
+        changedFiles: undefined,
         mermaidBundle,
         usage: addUsageStats(state.usage, diagramUsage),
         estCostUsd,
@@ -556,6 +597,7 @@ export async function advanceWorkerRunStage(
           verifyMs: state.stages?.verifyMs ?? 0,
           diagramMs,
         },
+        stageAttempts: 0,
         stage: 'publish',
       },
     };
@@ -570,7 +612,8 @@ export async function advanceWorkerRunStage(
   const rawOut: ReviewProduceResult = state.allExcluded
     ? { skipped: 'all changed files excluded by path_filters', allExcluded: state.allExcluded }
     : {
-        ...(state.produced as ReviewProduceOutput),
+        ...(state.produced as PersistedProducedReview),
+        diff: state.diff ?? '',
         usage: state.usage,
         estCostUsd: state.estCostUsd,
         stages: state.stages,

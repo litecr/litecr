@@ -117,6 +117,11 @@ export async function buildStructuredPrDiff({
         deletions: Number(f.deletions) || 0,
       });
 
+      if (usedBytes >= maxDiffBytes) {
+        truncated = true;
+        continue;
+      }
+
       const prev = String(f.previous_filename || name).replace(/^\/+/, '');
       const status = String(f.status || 'modified');
       const oldHeader = status === 'added' ? '/dev/null' : `a/${prev}`;
@@ -134,10 +139,9 @@ export async function buildStructuredPrDiff({
         const remaining = maxDiffBytes - usedBytes;
         if (remaining > 256) {
           chunks.push(block.slice(0, remaining));
-          usedBytes = maxDiffBytes;
         }
+        usedBytes = maxDiffBytes;
         truncated = true;
-        break;
       }
     }
 
