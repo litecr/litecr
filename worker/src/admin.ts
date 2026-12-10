@@ -692,12 +692,6 @@ function renderDashboardPage(payload: {
               </label>
             </div>
           </div>
-
-          <div class="field hidden" id="wrap-diagram-branch">
-            <div class="field-head"><label for="f-branch">Diagram storage branch</label></div>
-            <input id="f-branch" class="mono-input" type="text" placeholder="pr-review-bot-assets">
-            <div class="hint">Used by Container / Self-Hosted runners for SVG diagrams; Cloudflare Worker posts native Mermaid inline.</div>
-          </div>
         </section>
 
         <section class="card" id="card-execution">
@@ -772,6 +766,30 @@ function renderDashboardPage(payload: {
             </div>
           </div>
 
+          <div class="subpanel hidden" id="mode-panel-self-hosted">
+            <div class="step-head" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <div class="subpanel-title" style="margin:0">Self-Hosted Runner</div>
+                <span class="pill" id="sh-connected-pill">Waiting for runner</span>
+              </div>
+              <div class="seg" id="sh-cmd-toggle">
+                <button type="button" class="seg-btn active" data-sh-tab="docker">Docker</button>
+                <button type="button" class="seg-btn" data-sh-tab="npx">npx</button>
+              </div>
+            </div>
+            <pre class="an-code-block" id="sh-run-cmd" style="max-height:170px;margin:0 0 10px"></pre>
+            <div class="actions" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+              <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-cmd">Copy command</button>
+              <a class="btn-link" href="https://github.com/litecr/litecr#option-b-self-hosted-runner" target="_blank" rel="noopener noreferrer">Setup &amp; protocol docs ↗</a>
+            </div>
+            <div class="hint" style="margin:0 0 12px">AI model &amp; API key are synced from the AI Model section below (runner-local env vars override if set).</div>
+            <div class="field" style="margin-bottom:0">
+              <div class="field-head"><label for="sh-offline">Offline grace period (seconds)</label></div>
+              <input id="sh-offline" type="number" min="5" max="3600" value="60">
+              <div class="hint">How long to wait for a briefly disconnected runner before treating it as offline.</div>
+            </div>
+          </div>
+
           <div class="subpanel hidden" id="mode-panel-ai">
             <div class="subpanel-title">AI Model</div>
             <div class="hint" style="margin:0 0 12px">Enter your API key (and endpoint URL if applicable) to automatically load available models.</div>
@@ -807,29 +825,6 @@ function renderDashboardPage(payload: {
                 <summary id="other-saved-keys-summary"></summary>
                 <div id="other-saved-keys-list" class="other-keys-list"></div>
               </details>
-            </div>
-          </div>
-
-          <div class="subpanel hidden" id="mode-panel-self-hosted">
-            <div class="step-head" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <div class="subpanel-title" style="margin:0">Self-Hosted Runner</div>
-                <span class="pill" id="sh-connected-pill">Waiting for runner</span>
-              </div>
-              <div class="seg" id="sh-cmd-toggle">
-                <button type="button" class="seg-btn active" data-sh-tab="docker">Docker</button>
-                <button type="button" class="seg-btn" data-sh-tab="npx">npx</button>
-              </div>
-            </div>
-            <pre class="an-code-block" id="sh-run-cmd" style="max-height:170px;margin:0 0 10px"></pre>
-            <div class="actions" style="justify-content:space-between;align-items:center;margin-bottom:12px">
-              <button class="btn btn-sec btn-sm" type="button" id="btn-copy-sh-cmd">Copy command</button>
-              <a class="btn-link" href="https://github.com/litecr/litecr#option-b-self-hosted-runner" target="_blank" rel="noopener noreferrer">Setup &amp; protocol docs ↗</a>
-            </div>
-            <div class="field" style="margin-bottom:0">
-              <div class="field-head"><label for="sh-offline">Offline grace period (seconds)</label></div>
-              <input id="sh-offline" type="number" min="5" max="3600" value="60">
-              <div class="hint">How long to wait for a briefly disconnected runner before treating it as offline.</div>
             </div>
           </div>
 
@@ -1489,7 +1484,7 @@ function renderDashboardPage(payload: {
       }
 
       function usesPrimaryAiConfig() {
-        return selectedMode === 'worker' || selectedMode === 'container';
+        return selectedMode === 'worker' || selectedMode === 'container' || selectedMode === 'self-hosted';
       }
 
       function scheduleAutoFetchModels(provider) {
@@ -1724,7 +1719,6 @@ function renderDashboardPage(payload: {
       }
 
       function syncConditionalPanels() {
-        document.getElementById('wrap-diagram-branch').classList.toggle('hidden', !document.getElementById('f-diagrams').checked);
         syncAiProviders();
       }
 
@@ -2142,16 +2136,12 @@ function renderDashboardPage(payload: {
           pre.textContent =
             'npx @litecr/runner \\\\\\n' +
             '  --worker-url=' + wUrl + ' \\\\\\n' +
-            '  --token=<your-runner-token> \\\\\\n' +
-            '  --model=anthropic:claude-sonnet-5-5 \\\\\\n' +
-            '  --api-key=<your-ai-key>';
+            '  --token=<your-runner-token>';
         } else {
           pre.textContent =
             'docker run -d --name litecr-runner --restart unless-stopped \\\\\\n' +
             '  -e WORKER_URL=' + wUrl + ' \\\\\\n' +
             '  -e RUNNER_TOKEN=<your-runner-token> \\\\\\n' +
-            '  -e REVIEW_MODEL=anthropic:claude-sonnet-5-5 \\\\\\n' +
-            '  -e ANTHROPIC_API_KEY=<your-ai-key> \\\\\\n' +
             '  ghcr.io/litecr/litecr:latest';
         }
       }
@@ -2408,7 +2398,6 @@ function renderDashboardPage(payload: {
         selectCheck(eff.CHECK || 'info');
         document.getElementById('f-authors').value = eff.REVIEW_AUTHORS || '';
         document.getElementById('f-diagrams').checked = (eff.DIAGRAMS || 'off') === 'on';
-        document.getElementById('f-branch').value = eff.DIAGRAM_BRANCH || 'pr-review-bot-assets';
         document.getElementById('f-admin-users').value = eff.ADMIN_USERS || '';
         var adminUsersInput = document.getElementById('f-admin-users');
         var adminUsersHint = document.getElementById('admin-users-hint');
@@ -4151,7 +4140,7 @@ function renderDashboardPage(payload: {
         });
       });
 
-      ['f-authors', 'f-diagrams', 'f-branch', 'f-admin-users', 'f-webhook', 'f-weekly-digest'].forEach(function (id) {
+      ['f-authors', 'f-diagrams', 'f-admin-users', 'f-webhook', 'f-weekly-digest'].forEach(function (id) {
         var el = document.getElementById(id);
         if (!el) return;
         el.addEventListener('input', function () { syncConditionalPanels(); setDirty(true); });
@@ -4197,7 +4186,6 @@ function renderDashboardPage(payload: {
         var patch = {};
         var vAuthors = document.getElementById('f-authors').value;
         var vDiagrams = document.getElementById('f-diagrams').checked ? 'on' : 'off';
-        var vBranch = document.getElementById('f-branch').value;
         var vAdminUsers = document.getElementById('f-admin-users').value;
         var vWebhook = document.getElementById('f-webhook').value;
         var vWeeklyDigest = document.getElementById('f-weekly-digest').value;
@@ -4209,7 +4197,6 @@ function renderDashboardPage(payload: {
           patch.ALLOWED_OWNERS = vAllowedOwners;
         }
         if (vDiagrams !== (eff.DIAGRAMS || 'off')) patch.DIAGRAMS = vDiagrams;
-        if (vBranch.trim() !== String(eff.DIAGRAM_BRANCH || '').trim()) patch.DIAGRAM_BRANCH = vBranch;
         if (vAdminUsers.trim() !== String(eff.ADMIN_USERS || '').trim()) patch.ADMIN_USERS = vAdminUsers;
         if (vWebhook.trim() !== String(eff.NOTIFY_WEBHOOK || '').trim()) patch.NOTIFY_WEBHOOK = vWebhook;
         if (String(vWeeklyDigest || 'off').trim().toLowerCase() !== String(eff.WEEKLY_DIGEST || 'off').trim().toLowerCase()) {
@@ -4222,11 +4209,11 @@ function renderDashboardPage(payload: {
           if (curWorkerModel !== savedWorkerModel) {
             providerDirty = true;
           }
-        } else if (selectedMode === 'container') {
-          var savedContainerModel = String(eff.REVIEW_MODEL || '').trim() || 'anthropic:claude-sonnet-5-5';
-          var curContainerModel = joinModel(selectedAiProvider, getPrimaryModelId());
-          if (curContainerModel !== savedContainerModel) {
-            patch.REVIEW_MODEL = curContainerModel;
+        } else if (selectedMode === 'container' || selectedMode === 'self-hosted') {
+          var savedRunnerModel = String(eff.REVIEW_MODEL || '').trim() || 'anthropic:claude-sonnet-5-5';
+          var curRunnerModel = joinModel(selectedAiProvider, getPrimaryModelId());
+          if (curRunnerModel !== savedRunnerModel) {
+            patch.REVIEW_MODEL = curRunnerModel;
           }
         }
 
@@ -4245,18 +4232,16 @@ function renderDashboardPage(payload: {
 
         var keys = {};
         var baseUrls = {};
-        if (selectedMode !== 'self-hosted') {
-          document.querySelectorAll('[data-ai-key]').forEach(function (el) {
-            var k = el.getAttribute('data-ai-key');
-            var val = String(el.value || '').trim();
-            if (k && val) keys[k] = val;
-          });
-          document.querySelectorAll('[data-ai-url]').forEach(function (el) {
-            var k = el.getAttribute('data-ai-url');
-            var val = String(el.value || '').trim();
-            if (k && val !== String(eff[k] || '').trim()) baseUrls[k] = val;
-          });
-        }
+        document.querySelectorAll('[data-ai-key]').forEach(function (el) {
+          var k = el.getAttribute('data-ai-key');
+          var val = String(el.value || '').trim();
+          if (k && val) keys[k] = val;
+        });
+        document.querySelectorAll('[data-ai-url]').forEach(function (el) {
+          var k = el.getAttribute('data-ai-url');
+          var val = String(el.value || '').trim();
+          if (k && val !== String(eff[k] || '').trim()) baseUrls[k] = val;
+        });
 
         var hasAiChanges = Object.keys(keys).length > 0 || Object.keys(baseUrls).length > 0;
         var hasSettingsChanges = Object.keys(patch).length > 0;

@@ -549,6 +549,8 @@ test('handleAdmin end-to-end auth, CSRF, settings update, reconcile, reset, and 
   assert.ok(dashHtml.includes('data-mode="self-hosted"'));
   assert.ok(!dashHtml.includes('diff-only'), 'Worker mode description should reflect full-repo GitHub API reviews');
   assert.ok(!dashHtml.includes('sh-protocol-spec'), 'Self-Hosted panel should not include verbose raw protocol dump');
+  assert.ok(!dashHtml.includes('wrap-diagram-branch'), 'Diagram storage branch field should be removed from /admin');
+  assert.ok(!dashHtml.includes('Diagram storage branch'));
   assert.ok(!dashHtml.includes('data-mode="http"'));
   assert.ok(!dashHtml.includes('data-mode="github-actions"'));
   assert.ok(!dashHtml.includes('data-mode="cascade"'));
@@ -1746,10 +1748,10 @@ test('dashboard renders only the API key for the selected AI model and hides unr
   assert.deepEqual(renderedProviders('ai-primary-creds'), ['openai']);
   assert.equal(getEl('other-saved-keys').classList.contains('hidden'), true);
 
-  // 3. Switching Execution mode to Self-Hosted clears AI Provider & credentials (runners configure their own AI)
+  // 3. Switching Execution mode to Self-Hosted keeps the shared AI Provider & credentials panel active
   const selfHostedCard = modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!;
   for (const fn of selfHostedCard.listeners.click || []) fn();
-  assert.deepEqual(renderedProviders('ai-primary-creds'), []);
+  assert.deepEqual(renderedProviders('ai-primary-creds'), ['openai']);
   assert.deepEqual(renderedProviders('ai-extra-creds'), []);
   assert.equal(getEl('other-saved-keys').classList.contains('hidden'), true);
 
@@ -2310,7 +2312,7 @@ test('POST /admin/api/verify-http-runner enforces auth/CSRF and forwards validat
   assert.match(redirectRunnerRes.error, /redirect/i);
 });
 
-test('dashboard Self-Hosted mode shows Worker endpoints, protocol interface, and quick-start without AI model config', async () => {
+test('dashboard Self-Hosted mode shows concise Docker/npx commands and shares AI model config', async () => {
   const env: WorkerEnvVars = {
     GITHUB_OAUTH_CLIENT_ID: 'Iv1.runner-ui',
     GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-runner-ui',
@@ -2437,13 +2439,17 @@ test('dashboard Self-Hosted mode shows Worker endpoints, protocol interface, and
   assert.equal(getEl('mode-panel-self-hosted').classes.has('hidden'), true);
   assert.deepEqual(getEl('ai-primary-creds').children.map(c => c.getAttribute('data-ai-provider')), ['anthropic']);
 
-  // Self-Hosted panel shows concise online pill and single Docker / npx command
+  // Self-Hosted panel shows concise online pill and minimal Docker / npx command (model & key come from AI Model section)
   assert.equal(getEl('sh-connected-pill').textContent, '1 online: devbox1');
-  assert.match(getEl('sh-run-cmd').textContent, /docker run[\s\S]*WORKER_URL=https:\/\/bot\.example\.com[\s\S]*REVIEW_MODEL=/);
+  assert.match(getEl('sh-run-cmd').textContent, /docker run[\s\S]*WORKER_URL=https:\/\/bot\.example\.com[\s\S]*RUNNER_TOKEN=/);
+  assert.ok(!getEl('sh-run-cmd').textContent.includes('REVIEW_MODEL'), 'Docker command should not require REVIEW_MODEL');
+  assert.ok(!getEl('sh-run-cmd').textContent.includes('ANTHROPIC_API_KEY'), 'Docker command should not require API key');
   assert.ok(html.includes('https://github.com/litecr/litecr#option-b-self-hosted-runner'));
 
   shCmdTabs.find(b => b.getAttribute('data-sh-tab') === 'npx')!.listeners.click![0]!();
   assert.match(getEl('sh-run-cmd').textContent, /npx @litecr\/runner[\s\S]*--worker-url=https:\/\/bot\.example\.com[\s\S]*--token=/);
+  assert.ok(!getEl('sh-run-cmd').textContent.includes('--model='), 'npx command should not require --model');
+  assert.ok(!getEl('sh-run-cmd').textContent.includes('--api-key='), 'npx command should not require --api-key');
 
   // Switching to Cloudflare Containers keeps AI model panel visible and saves container config
   modeCards.find(c => c.getAttribute('data-mode') === 'container')!.listeners.click![0]!();
@@ -2466,14 +2472,16 @@ test('dashboard Self-Hosted mode shows Worker endpoints, protocol interface, and
     instance: 'basic',
   });
 
-  // Switching to Self-Hosted hides AI model panel, clears AI credential inputs, and saves cleanly
+  // Switching to Self-Hosted keeps AI model panel visible and saves selected model into REVIEW_MODEL
   modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!.listeners.click![0]!();
   assert.equal(getEl('mode-panel-worker').classes.has('hidden'), true);
   assert.equal(getEl('mode-panel-container').classes.has('hidden'), true);
-  assert.equal(getEl('mode-panel-ai').classes.has('hidden'), true);
+  assert.equal(getEl('mode-panel-ai').classes.has('hidden'), false);
   assert.equal(getEl('mode-panel-self-hosted').classes.has('hidden'), false);
-  assert.deepEqual(getEl('ai-primary-creds').children, []);
+  assert.deepEqual(getEl('ai-primary-creds').children.map(c => c.getAttribute('data-ai-provider')), ['anthropic']);
 
+  getEl('ai-provider').value = 'openai';
+  getEl('ai-provider').listeners.change![0]!();
   getEl('sh-offline').value = '90';
   getEl('sh-offline').listeners.input![0]!();
 
@@ -2484,7 +2492,7 @@ test('dashboard Self-Hosted mode shows Worker endpoints, protocol interface, and
     type: 'self-hosted',
     offlineAfter: 90,
   });
-  assert.equal(postedPatches[1]!.REVIEW_MODEL, undefined);
+  assert.equal(postedPatches[1]!.REVIEW_MODEL, 'openai:gpt-5');
 });
 
 test('POST /admin/api/verify-http-runner and /admin/api/settings forward httpRunnerToken and workerOrigin with auth/CSRF', async () => {
@@ -3001,7 +3009,7 @@ test('dashboard Worker mode auto-fetches models from API endpoint + key into dro
   );
 });
 
-test('dashboard switching from worker to self-hosted cancels model auto-fetch and saves without AI config', async () => {
+test('dashboard switching from worker to self-hosted preserves AI model config and saves REVIEW_MODEL + API key', async () => {
   const env: WorkerEnvVars = {
     GITHUB_OAUTH_CLIENT_ID: 'Iv1.legacy',
     GITHUB_OAUTH_CLIENT_SECRET: 'gh-oauth-secret-legacy',
@@ -3137,27 +3145,36 @@ test('dashboard switching from worker to self-hosted cancels model auto-fetch an
   };
   vm.runInNewContext(inlineScript, sandbox);
 
-  // Type an API key while in worker mode (schedules debounced model fetch), then switch to self-hosted
+  // Type an API key while in worker mode, then switch to self-hosted: AI panel & key stay intact and save to REVIEW_MODEL + ai-secrets
   const keyInput = findByAttr(getEl('ai-primary-creds'), 'data-ai-key')[0]!;
   keyInput.value = 'sk-openai-draft-unsaved';
   for (const fn of keyInput.listeners.input || []) fn();
   assert.equal(activeTimers.size, 1);
 
   modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!.listeners.click![0]!();
-  assert.equal(clearedTimers, 1, 'leaving worker mode cancels pending model fetch timer');
+  assert.equal(getEl('mode-panel-ai').classes.has('hidden'), false);
+  assert.deepEqual(getEl('ai-primary-creds').children.map(c => c.getAttribute('data-ai-provider')), ['openai']);
+
+  // Leaving primary AI modes (to custom routing) cancels any pending model fetch timer
+  getEl('btn-toggle-custom').listeners.click![0]!();
+  assert.equal(clearedTimers, 1, 'entering custom routing cancels pending model fetch timer');
   assert.equal(activeTimers.size, 0);
   assert.deepEqual(getEl('ai-primary-creds').children, []);
 
+  // Switching back to self-hosted restores AI credentials and saves PROVIDER, REVIEW_MODEL, and API key
+  modeCards.find(c => c.getAttribute('data-mode') === 'self-hosted')!.listeners.click![0]!();
   await getEl('settings-form').listeners.submit![0]!({ preventDefault() {} });
 
-  assert.equal(modelCalls.length, 0);
-  assert.equal(savedAiSecrets.length, 0);
+  assert.equal(savedAiSecrets.length, 1);
+  assert.deepEqual((savedAiSecrets[0] as { keys?: Record<string, string> }).keys, {
+    OPENAI_API_KEY: 'sk-openai-draft-unsaved',
+  });
   assert.equal(savedSettings.length, 1);
   assert.deepEqual(
     JSON.parse(String(savedSettings[0]!.PROVIDER)),
     { type: 'self-hosted', offlineAfter: 60 },
   );
-  assert.equal(savedSettings[0]!.REVIEW_MODEL, undefined);
+  assert.equal(savedSettings[0]!.REVIEW_MODEL, 'openai:gpt-5');
 });
 
 test('dashboard switching from custom routing back to Worker populates model picker and preserves edited model', async () => {
