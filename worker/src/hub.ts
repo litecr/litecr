@@ -39,7 +39,6 @@ import {
   type AiSecretKey,
   type AppOwnerInfo,
   type RuntimeSettingsOverrides,
-  diagramSigningSecret,
   type WorkerEnvVars,
   type WorkerSettings,
 } from './util.ts';
@@ -1694,7 +1693,6 @@ export class Hub extends DurableObject<WorkerEnv> {
 
   // ---------- in-Worker reviews ----------
   workerReviewConfig(p: InWorker): WorkerReviewConfig {
-    const workerOrigin = (this.env.WORKER_URL || '').trim().replace(/\/+$/, '') || this.workerOrigin;
     return {
       bot: this.cfg.bot,
       botLogin: `${this.cfg.bot}[bot]`,
@@ -1710,8 +1708,6 @@ export class Hub extends DurableObject<WorkerEnv> {
       diagramMode: this.cfg.reviewDiagram,
       diagramModel: this.cfg.reviewDiagramModel,
       diagramsEnabled: this.cfg.diagrams,
-      workerOrigin: workerOrigin || undefined,
-      diagramSigningSecret: diagramSigningSecret(this.env) || undefined,
     };
   }
 

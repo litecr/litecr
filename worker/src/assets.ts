@@ -10,7 +10,6 @@ import {
   webBaseFromApi,
 } from '../../core/diagram-shared.ts';
 import { composeMermaidComment, type ValidatedMermaidBundle } from '../../core/mermaid.ts';
-import { composeStatelessSvgComment, type StatelessRenderedView } from '../../core/stateless-svg.ts';
 import type { DiagramBundle } from '../../core/types.ts';
 import { GitHubAppError, type GitHubApp } from './github.ts';
 
@@ -387,51 +386,6 @@ export async function publishMermaidDiagram({
   }
 
   const body = composeMermaidComment(bundle);
-  const comment = await upsertStickyComment({ app, token: commentToken, repo, pr, bot, body });
-  return comment;
-}
-
-export interface PublishStatelessSvgDiagramOptions {
-  app: GitHubApp;
-  inst: number;
-  repo: string;
-  pr: number;
-  bot: string;
-  bundle: {
-    title: string;
-    summary: string;
-    headSha: string;
-    views: StatelessRenderedView[];
-  };
-}
-
-/**
- * Publishes stateless Worker-rendered light/dark SVGs (`<picture>` tags pointing at `/diagram.svg`)
- * to the PR sticky comment. Requires NO orphan branch and NO `contents: write` permission.
- */
-export async function publishStatelessSvgDiagram({
-  app,
-  inst,
-  repo,
-  pr,
-  bot,
-  bundle,
-}: PublishStatelessSvgDiagramOptions): Promise<MermaidPublishResult> {
-  if (!bundle.views.length) return { skipped: 'no stateless svg views' };
-
-  const { token: commentToken } = await app.installationToken(inst, repo, undefined, {
-    pull_requests: 'write',
-    issues: 'write',
-    metadata: 'read',
-  });
-
-  const prInfo = await app.request<{ state?: string; head?: { sha?: string } }>('GET', `/repos/${repo}/pulls/${pr}`, { token: commentToken });
-  if (prInfo?.state !== 'open') return { skipped: 'closed' };
-  if (prInfo?.head?.sha && prInfo.head.sha !== bundle.headSha) {
-    return { skipped: 'superseded by a newer head' };
-  }
-
-  const body = composeStatelessSvgComment(bundle);
   const comment = await upsertStickyComment({ app, token: commentToken, repo, pr, bot, body });
   return comment;
 }

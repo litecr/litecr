@@ -1,6 +1,5 @@
 // Worker entry: GitHub App webhooks in, runners' WebSockets and task API, cron reconciliation.
-import { diagramSigningSecret, hmacHex, safeEqual, settings, verifyTaskCallbackToken, type WorkerEnvVars } from './util.ts';
-import { handleStatelessDiagramRequest } from '../../core/stateless-svg.ts';
+import { hmacHex, safeEqual, settings, verifyTaskCallbackToken, type WorkerEnvVars } from './util.ts';
 import { handleSetup, isSetupEnabled } from './setup.ts';
 import { canRouteAdmin, handleAdmin } from './admin.ts';
 import { eventPrLifecycle, eventTask, type GitHubWebhookPayload, type PrLifecycleEvent, type WebhookTask } from './events.ts';
@@ -47,9 +46,6 @@ export default {
         || await verifyTaskCallbackToken(tok, env.RUNNER_TOKEN || '', taskId);
       if (!ok) return new Response('unauthorized', { status: 401 });
       return hub(env).fetch('https://hub' + p, { method: 'POST', body: await req.text() });
-    }
-    if (p === '/diagram.svg' && (req.method === 'GET' || req.method === 'HEAD')) {
-      return handleStatelessDiagramRequest(req, diagramSigningSecret(env));
     }
     if ((p === '/status' || p === '/reconcile') && bearer(req, env)) return hub(env).fetch('https://hub' + p, { method: 'POST' });
     if ((p === '/setup' || p === '/setup/callback') && isSetupEnabled(env)) return handleSetup(req, env);

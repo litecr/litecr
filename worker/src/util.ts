@@ -9,7 +9,6 @@ export interface WorkerEnvVars {
   CHECK_MODE?: string;
   DIAGRAMS?: string;
   DIAGRAM_BRANCH?: string;
-  DIAGRAM_SIGNING_SECRET?: string;
   REVIEW_AUTHORS?: string;
   REVIEW_MODEL?: string;
   REVIEW_VERIFY?: string;
@@ -48,10 +47,6 @@ const enc = new TextEncoder();
 type TimingSafeSubtle = typeof crypto.subtle & {
   timingSafeEqual?: (a: ArrayBufferView | ArrayBuffer, b: ArrayBufferView | ArrayBuffer) => boolean;
 };
-
-export function diagramSigningSecret(env: WorkerEnvVars): string {
-  return (env.DIAGRAM_SIGNING_SECRET || env.GITHUB_WEBHOOK_SECRET || env.RUNNER_TOKEN || '').trim();
-}
 
 export function safeEqual(a: unknown, b: unknown): boolean {
   const x = enc.encode(String(a));
