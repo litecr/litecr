@@ -20,6 +20,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p worker/tsconfig.json",
     "test": "node --test test/*.test.ts",
     "test:e2e": "node test/e2e.ts",
+    "eval": "node eval/run.ts",
     "runner": "node cli.ts runner"
   },
   "dependencies": {

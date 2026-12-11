@@ -17,6 +17,7 @@
     "cli.ts",
     "action/**/*.ts",
     "core/**/*.ts",
+    "eval/**/*.ts",
     "runner/**/*.ts",
     "test/**/*.ts",
     "types/**/*.d.ts"
