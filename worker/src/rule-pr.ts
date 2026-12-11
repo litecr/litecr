@@ -148,12 +148,49 @@ export async function createGuardrailRulePr(args: CreateGuardrailPrArgs): Promis
 
   const repoInfo = await args.app.request<{ default_branch: string }>('GET', `/repos/${repo}`, { token });
   const defaultBranch = String(repoInfo.default_branch || 'main').trim();
+  const encodedBranch = defaultBranch.split('/').map(encodeURIComponent).join('/');
+  const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+
   const baseRef = await args.app.request<{ object: { sha: string } }>(
     'GET',
-    `/repos/${repo}/git/ref/heads/${encodeURIComponent(defaultBranch)}`,
+    `/repos/${repo}/git/ref/heads/${encodedBranch}`,
     { token },
   );
   const baseSha = baseRef.object.sha;
+
+  // Read target file on the default branch BEFORE creating a remote branch,
+  // so no-op updates or transient read failures never leave orphaned branches.
+  let existingSha: string | undefined;
+  let existingText: string | null = null;
+  try {
+    const existing = await args.app.request<{ type?: string; sha?: string; content?: string; encoding?: string }>(
+      'GET',
+      `/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(defaultBranch)}`,
+      { token },
+    );
+    if (existing?.sha) existingSha = existing.sha;
+    if (existing?.content && existing.encoding === 'base64') {
+      existingText = base64ToUtf8(existing.content);
+    } else if (existingSha && args.target === 'agents') {
+      throw new RulePrError(
+        `Existing ${path} on ${repo} could not be read as a regular UTF-8 file (e.g. >1 MB or non-file); refusing to overwrite.`,
+        409,
+      );
+    }
+  } catch (err) {
+    if (err instanceof RulePrError) throw err;
+    if (!(err instanceof GitHubAppError && err.status === 404)) {
+      throw err;
+    }
+  }
+
+  const finalContent = args.target === 'agents'
+    ? mergeAgentsMarkdown(existingText, rawContent)
+    : `${rawContent}\n`;
+
+  if (existingText !== null && finalContent === existingText) {
+    throw new RulePrError(`${path} is already up to date with the suggested guardrails.`, 409);
+  }
 
   const now = args.now ?? Date.now();
   const dateStamp = new Date(now).toISOString().slice(0, 10).replace(/-/g, '');
@@ -166,35 +203,13 @@ export async function createGuardrailRulePr(args: CreateGuardrailPrArgs): Promis
     body: { ref: `refs/heads/${branch}`, sha: baseSha },
   });
 
-  // Check if target file already exists on the default branch.
-  let existingSha: string | undefined;
-  let existingText: string | null = null;
-  try {
-    const existing = await args.app.request<{ sha?: string; content?: string; encoding?: string }>(
-      'GET',
-      `/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(defaultBranch)}`,
-      { token },
-    );
-    if (existing?.sha) existingSha = existing.sha;
-    if (existing?.content && existing.encoding === 'base64') {
-      existingText = base64ToUtf8(existing.content);
-    }
-  } catch (err) {
-    if (!(err instanceof GitHubAppError && err.status === 404)) {
-      throw err;
-    }
-  }
-
-  const finalContent = args.target === 'agents'
-    ? mergeAgentsMarkdown(existingText, rawContent)
-    : `${rawContent}\n`;
   const commitMessage = args.target === 'agents'
     ? 'docs(agents): update review checklist guardrails from analytics'
     : 'chore(review-bot): update .github/review-bot.yml guardrails from analytics';
 
   await args.app.request(
     'PUT',
-    `/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`,
+    `/repos/${repo}/contents/${encodedPath}`,
     {
       token,
       body: {

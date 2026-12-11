@@ -2135,6 +2135,68 @@ test('Phase 3: createGuardrailRulePr creates YAML PR, merges existing AGENTS.md,
     }),
     (err: unknown) => err instanceof RulePrError && err.status === 403,
   );
+
+  // 5. No-op update (already up to date) returns 409 BEFORE creating any branch
+  const noopCalls: Array<{ method: string; path: string }> = [];
+  const noopApp = {
+    async repoInstallation() { return 42; },
+    async installationToken() { return { token: 'ghs_write', exp: Date.now() + 60_000 }; },
+    async request<T>(method: string, path: string): Promise<T> {
+      noopCalls.push({ method, path });
+      if (method === 'GET' && path === '/repos/acme/app') return { default_branch: 'release/main' } as T;
+      if (method === 'GET' && path === '/repos/acme/app/git/ref/heads/release/main') return { object: { sha: 'base-sha' } } as T;
+      if (method === 'GET' && path.startsWith('/repos/acme/app/contents/.github/review-bot.yml')) {
+        return { sha: 'existing-sha', encoding: 'base64', content: Buffer.from('verify: all\n', 'utf8').toString('base64') } as T;
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  };
+  await assert.rejects(
+    () => createGuardrailRulePr({
+      app: noopApp,
+      repo: 'acme/app',
+      target: 'yaml',
+      content: 'verify: all\n',
+      rules: [],
+      days: 30,
+      policy: parseAllowedOwners('acme'),
+      resolveAppOwner: async () => 'acme',
+    }),
+    (err: unknown) => err instanceof RulePrError && err.status === 409 && /already up to date/i.test(err.message),
+  );
+  // Verifies slash-containing defaultBranch was encoded per segment and NO branch was created
+  assert.ok(noopCalls.some(c => c.path === '/repos/acme/app/git/ref/heads/release/main'));
+  assert.ok(!noopCalls.some(c => c.method === 'POST' && c.path.endsWith('/git/refs')));
+
+  // 6. Existing AGENTS.md without base64 content (e.g. >1MB) refuses to overwrite with 409 and creates no branch
+  const oversizedCalls: Array<{ method: string; path: string }> = [];
+  const oversizedApp = {
+    async repoInstallation() { return 42; },
+    async installationToken() { return { token: 'ghs_write', exp: Date.now() + 60_000 }; },
+    async request<T>(method: string, path: string): Promise<T> {
+      oversizedCalls.push({ method, path });
+      if (method === 'GET' && path === '/repos/acme/app') return { default_branch: 'main' } as T;
+      if (method === 'GET' && path === '/repos/acme/app/git/ref/heads/main') return { object: { sha: 'base-sha' } } as T;
+      if (method === 'GET' && path.startsWith('/repos/acme/app/contents/AGENTS.md')) {
+        return { sha: 'big-sha', type: 'file' } as T;
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  };
+  await assert.rejects(
+    () => createGuardrailRulePr({
+      app: oversizedApp,
+      repo: 'acme/app',
+      target: 'agents',
+      content: '## Review Guardrails\n- Check auth\n',
+      rules: [],
+      days: 30,
+      policy: parseAllowedOwners('acme'),
+      resolveAppOwner: async () => 'acme',
+    }),
+    (err: unknown) => err instanceof RulePrError && err.status === 409 && /refusing to overwrite/i.test(err.message),
+  );
+  assert.ok(!oversizedCalls.some(c => c.method === 'POST' && c.path.endsWith('/git/refs')));
 });
 
 test('Phase 3: handleAdmin POST /admin/api/analytics/rule-pr validates auth, CSRF, repo, and forwards to Hub', async () => {

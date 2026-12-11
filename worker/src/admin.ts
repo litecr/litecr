@@ -3814,12 +3814,23 @@ function renderDashboardPage(payload: {
         }
         codeEl.textContent = analyticsState.ruleTab === 'agents' ? (rs.agentsMarkdown || '') : (rs.reviewBotYaml || '');
         var prBtn = document.getElementById('btn-an-create-rule-pr');
+        var selectedRepo = analyticsState.repo || '';
         if (prBtn) {
-          var selectedRepo = analyticsState.repo || '';
           prBtn.disabled = !selectedRepo;
           prBtn.title = selectedRepo
             ? ('Open a PR on ' + selectedRepo + ' with this ' + (analyticsState.ruleTab === 'agents' ? 'AGENTS.md checklist' : '.github/review-bot.yml'))
             : 'Select a specific repository filter above to open a Rule PR';
+        }
+        var linkEl = document.getElementById('an-rule-pr-link');
+        if (linkEl) {
+          var last = analyticsState.lastRulePr;
+          if (last && last.repo === selectedRepo && last.tab === analyticsState.ruleTab) {
+            linkEl.href = last.prUrl;
+            linkEl.textContent = 'PR #' + last.prNumber + ' (' + last.path + ') →';
+            linkEl.classList.remove('hidden');
+          } else {
+            linkEl.classList.add('hidden');
+          }
         }
       }
 
@@ -3979,10 +3990,19 @@ function renderDashboardPage(payload: {
             target: analyticsState.ruleTab === 'agents' ? 'agents' : 'yaml',
             days: analyticsState.days
           });
-          if (linkEl && data && data.prUrl) {
-            linkEl.href = data.prUrl;
-            linkEl.textContent = 'PR #' + data.prNumber + ' (' + data.path + ') →';
-            linkEl.classList.remove('hidden');
+          if (data && data.prUrl) {
+            analyticsState.lastRulePr = {
+              repo: repo,
+              tab: analyticsState.ruleTab,
+              prUrl: data.prUrl,
+              prNumber: data.prNumber,
+              path: data.path || ''
+            };
+            if (linkEl) {
+              linkEl.href = data.prUrl;
+              linkEl.textContent = 'PR #' + data.prNumber + ' (' + (data.path || '') + ') →';
+              linkEl.classList.remove('hidden');
+            }
           }
           showBanner('Opened Rule PR #' + (data.prNumber || '') + ' on ' + repo + ' (' + (data.path || '') + ').', false);
         } catch (err) {
