@@ -1,6 +1,7 @@
 // What every provider shares, with no Node-only dependencies (the Worker imports it too): deciding
 // whether a task still needs a review, anchoring findings to the diff, and posting the COMMENT review.
 // Stateless: whether a head or a command was handled is read from GitHub itself.
+import { loadFailedChecks } from './checks.ts';
 import { loadPrevious } from './history.ts';
 import { loadLinkedIssues } from './issues.ts';
 import { buildReviewRoundMetrics } from './metrics.ts';
@@ -12,6 +13,7 @@ import type {
   AnchoredInlineComment,
   AnchoredLooseComment,
   AnchoredReview,
+  FailedCheckSummary,
   GitHubClient,
   GitHubCommentLike,
   GitHubPullRequest,
@@ -25,6 +27,7 @@ import type {
   PauseMarkerInfo,
   PreviousRound,
   PreviousStatusEntry,
+  RelatedLocation,
   RepoConfig,
   ReviewDocument,
   ReviewEvent,
@@ -73,6 +76,7 @@ export interface RunReviewTaskOptions {
     previous: PreviousRound | null,
     repoConfig: RepoConfig,
     linkedIssues: LinkedIssue[],
+    failedChecks?: FailedCheckSummary[],
   ) => Promise<ReviewProduceResult>;
   attempt?: string;
 }
@@ -83,6 +87,7 @@ export interface PreparedReviewContext {
   repoConfig: RepoConfig;
   previous: PreviousRound | null;
   linkedIssues: LinkedIssue[];
+  failedChecks: FailedCheckSummary[];
   startedAt: number;
 }
 
@@ -150,8 +155,14 @@ export async function prepareReviewContext(
     return { status: 'skipped', reason: 'paused', head };
   }
 
-  const linkedIssues = await loadLinkedIssues(gh, config, task.repo, task.pr, log);
-  return { pr, head, repoConfig, previous, linkedIssues, startedAt };
+  const [linkedIssues, failedChecks] = await Promise.all([
+    loadLinkedIssues(gh, config, task.repo, task.pr, log),
+    loadFailedChecks(gh, task.repo, head, {
+      excludeNames: [config.bot, config.botLogin, config.commandBot || ''].filter(Boolean),
+      log,
+    }),
+  ]);
+  return { pr, head, repoConfig, previous, linkedIssues, failedChecks, startedAt };
 }
 
 /**
@@ -191,8 +202,16 @@ export async function finalizeReviewTask(
   // other authors have no auto task to take over).
   if (task.trigger === 'auto' && now.head.sha !== head) return { status: 'skipped', reason: 'superseded by a push during the review', head };
 
+  const freezeEnabled = prepared.repoConfig?.goalpost_freeze !== false
+    && Boolean(previous?.lastSha && previous.lastSha !== head)
+    && produced.sinceDiff != null;
+  const frozen = applyGoalpostFreeze(produced.comments, produced.sinceDiff, freezeEnabled);
+  if (frozen.frozenCount > 0) {
+    log(`goalpost freeze: downgraded ${frozen.frozenCount} blocking finding(s) on untouched lines to note`);
+  }
+
   const result: ReviewDocument = {
-    ...anchor(produced, head),
+    ...anchor({ ...produced, comments: frozen.comments }, head),
     previous: previousStatus(previous, produced.previous),
     overflow: previous?.overflow || [],
     unlistedOpen: previous?.unlistedOpen || 0,
@@ -273,7 +292,7 @@ export async function runReviewTask(
   const prep = await prepareReviewContext(task, { gh, config, log });
   if ('status' in prep) return prep;
   log('reviewing', `${task.repo}#${task.pr}@${prep.head.slice(0, 7)}`, task.trigger);
-  const out = await produce(prep.pr, prep.previous, prep.repoConfig, prep.linkedIssues);
+  const out = await produce(prep.pr, prep.previous, prep.repoConfig, prep.linkedIssues, prep.failedChecks);
   return finalizeReviewTask(task, prep, out, { gh, config, log, attempt });
 }
 
@@ -525,9 +544,96 @@ export function formatAgentPrompt(agentPrompt: unknown): string {
   return `<details>\n<summary>🤖 Prompt for AI agents</summary>\n\n${fence}text\n${safe}\n${fence}\n\n</details>`;
 }
 
+const MAX_RELATED_LOCATIONS = 10;
+
+export function sanitizeRelatedLocations(
+  locs: readonly RelatedLocation[] | null | undefined,
+  primaryPath?: string | null,
+  primaryLine?: number | null,
+): RelatedLocation[] {
+  if (!Array.isArray(locs) || !locs.length) return [];
+  const primaryKey = primaryPath && primaryLine ? `${primaryPath}:${primaryLine}` : '';
+  const seen = new Set<string>(primaryKey ? [primaryKey] : []);
+  const out: RelatedLocation[] = [];
+  for (const item of locs) {
+    if (!item || typeof item !== 'object') continue;
+    const p = defang(String(item.path ?? '')).replace(/[`\r\n]/g, '').trim().replace(/^(?:\.\/|\/)+/, '');
+    const ln = Number(item.line);
+    if (!p || !Number.isInteger(ln) || ln <= 0) continue;
+    const key = `${p}:${ln}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ path: p, line: ln });
+    if (out.length >= MAX_RELATED_LOCATIONS) break;
+  }
+  return out;
+}
+
+export function formatRelatedLocations(locs: readonly RelatedLocation[] | null | undefined): string {
+  if (!Array.isArray(locs) || !locs.length) return '';
+  return `Also affects: ${locs.map(l => `\`${l.path}:${l.line}\``).join(', ')}`;
+}
+
+/**
+ * Follow-up goalpost freeze: when reviewing a subsequent commit with a complete `since-last.diff`,
+ * any NEW "blocking" finding anchored outside the lines touched since the previous review is
+ * downgraded to a non-blocking "note" so the bot does not move the goalposts on untouched code.
+ */
+export function applyGoalpostFreeze(
+  comments: readonly ModelComment[] | null | undefined,
+  sinceDiff: string | null | undefined,
+  enabled: boolean,
+): { comments: ModelComment[]; frozenCount: number } {
+  const list = Array.isArray(comments) ? comments : [];
+  if (!enabled || sinceDiff == null || !list.length) {
+    return { comments: [...list], frozenCount: 0 };
+  }
+  const changed = diffLines(sinceDiff);
+  let frozenCount = 0;
+  const next = list.map(c => {
+    if (!c || c.severity === 'note') return c;
+    const fileLines = c.path ? changed[c.path] : undefined;
+    const line = Number(c.line);
+    const startLine = c.start_line != null && c.start_line !== '' ? Number(c.start_line) : null;
+    let inSince = false;
+    if (fileLines) {
+      if (Number.isInteger(line) && fileLines.has(line)) inSince = true;
+      else if (startLine != null && Number.isInteger(startLine)) {
+        if (fileLines.has(startLine)) inSince = true;
+        else if (Number.isInteger(line) && startLine < line) {
+          for (const changedLine of fileLines) {
+            if (changedLine >= startLine && changedLine <= line) {
+              inSince = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!inSince && c.related_locations?.length) {
+      const related = sanitizeRelatedLocations(c.related_locations, c.path, Number.isInteger(line) ? line : null);
+      inSince = related.some(loc => Boolean(changed[loc.path]?.has(loc.line)));
+    }
+    if (inSince) return c;
+    frozenCount++;
+    return { ...c, severity: 'note' };
+  });
+  return { comments: next, frozenCount };
+}
+
 function appendCommentExtras(
   body: unknown,
-  { suggestion = null, agentPrompt = null, asSuggestion = true }: { suggestion?: string | null; agentPrompt?: string | null; asSuggestion?: boolean } = {},
+  {
+    suggestion = null,
+    agentPrompt = null,
+    relatedLocations = [],
+    asSuggestion = true,
+  }: {
+    suggestion?: string | null;
+    agentPrompt?: string | null;
+    relatedLocations?: readonly RelatedLocation[];
+    asSuggestion?: boolean;
+  } = {},
 ): string {
   const raw = String(body ?? '');
   let text = defang(raw);
@@ -535,6 +641,10 @@ function appendCommentExtras(
   // Disarm any hand-written suggestion fence when downgraded from multi-line or when defang altered body
   // so one-click apply can never commit a zero-width space or apply multi-line code to a single line.
   if (!asSuggestion || text !== raw) text = text.replace(/^(`{3,})\s*suggestion\b/gm, '$1');
+  if (relatedLocations.length && !/^Also affects:/m.test(text)) {
+    const relLine = formatRelatedLocations(relatedLocations);
+    if (relLine) text = `${text.trimEnd()}\n\n${relLine}`;
+  }
   if (typeof suggestion === 'string' && !hadHandwritten) {
     const block = formatSuggestion(suggestion, { asSuggestion });
     if (block) text = `${text.trimEnd()}\n\n${block}`;
@@ -560,6 +670,7 @@ export function anchor(
     const rawBody = String(c.body ?? '');
     const suggestion = typeof c.suggestion === 'string' ? c.suggestion : null;
     const agentPrompt = typeof c.agent_prompt === 'string' ? c.agent_prompt : null;
+    const relatedLocations = sanitizeRelatedLocations(c.related_locations, c.path, Number.isInteger(line) ? line : null);
     const hunk = c.path && Number.isInteger(line) ? (hunks[c.path] || []).find(h => h.has(line)) : null;
     if (hunk && c.path) {
       const rawStart = c.start_line != null && c.start_line !== '' ? Number(c.start_line) : null;
@@ -573,16 +684,17 @@ export function anchor(
         line,
         side: 'RIGHT',
         ...(validMulti ? { start_line: rawStart, start_side: 'RIGHT' as const } : {}),
-        body: appendCommentExtras(rawBody, { suggestion, agentPrompt, asSuggestion }),
+        body: appendCommentExtras(rawBody, { suggestion, agentPrompt, relatedLocations, asSuggestion }),
         rawBody,
         suggestion,
         agentPrompt,
+        ...(relatedLocations.length ? { relatedLocations } : {}),
         severity,
         ...(c.category ? { category: String(c.category) } : {}),
       };
       inline.push(entry);
     } else {
-      loose.push({ ...c, body: rawBody, severity });
+      loose.push({ ...c, body: rawBody, severity, ...(relatedLocations.length ? { related_locations: relatedLocations } : {}) });
     }
   }
   return { summary: String(summary || ''), comments: inline, loose, head };
@@ -619,7 +731,17 @@ export function previousStatus(
       rawStatus === 'fixed' || rawStatus === 'still_present' || rawStatus === 'withdrawn'
         ? rawStatus
         : 'unchecked';
-    return { ref: f.ref, path: f.path, line: f.line, title: f.title, status, note: String(a?.note || ''), inBody: !!f.inBody, severity: f.severity };
+    return {
+      ref: f.ref,
+      path: f.path,
+      line: f.line,
+      title: f.title,
+      status,
+      note: String(a?.note || ''),
+      inBody: !!f.inBody,
+      severity: f.severity,
+      ...(f.related?.length ? { related: f.related } : {}),
+    };
   });
 }
 
@@ -654,11 +776,32 @@ function b64(s: string): string {
 }
 
 export function bodyFindingsBlock(r: Pick<ReviewDocument, 'loose' | 'previous' | 'overflow'>): string {
-  const own = r.loose.map(c => ({ path: c.path ? defang(c.path) : null, line: Number(c.line) || null, severity: c.severity, title: firstLine(c.body) }));
+  const own = r.loose.map(c => {
+    const rel = sanitizeRelatedLocations(c.related_locations, c.path, Number(c.line) || null).map(l => `${l.path}:${l.line}`);
+    return {
+      path: c.path ? defang(c.path) : null,
+      line: Number(c.line) || null,
+      severity: c.severity,
+      title: firstLine(c.body),
+      ...(rel.length ? { related: rel } : {}),
+    };
+  });
   const carried = (r.previous || []).filter(p => p.inBody && !['fixed', 'withdrawn'].includes(p.status))
-    .map(p => ({ path: p.path, line: p.line, severity: p.severity || 'blocking', title: p.title }));
+    .map(p => ({
+      path: p.path,
+      line: p.line,
+      severity: p.severity || 'blocking',
+      title: p.title,
+      ...(p.related?.length ? { related: p.related } : {}),
+    }));
   // Hidden-block findings that did not fit in this round's prompt are kept as they were.
-  const kept = (r.overflow || []).map(f => ({ path: f.path ?? null, line: f.line ?? null, severity: f.severity === 'note' ? 'note' : 'blocking', title: String(f.title) }));
+  const kept = (r.overflow || []).map(f => ({
+    path: f.path ?? null,
+    line: f.line ?? null,
+    severity: f.severity === 'note' ? 'note' : 'blocking',
+    title: String(f.title),
+    ...(f.related?.length ? { related: f.related } : {}),
+  }));
   const all = [...own, ...carried, ...kept];
   return all.length ? `<!-- ${MARKER} findings=${b64(JSON.stringify(all))} -->` : '';
 }
@@ -679,8 +822,13 @@ export function reviewBody(r: ReviewDocument, config: Pick<TaskConfig, 'command'
   const parts = [clean ? `No issues found for ${short}.\n\n${defang(r.summary)}`.trim() : defang(r.summary)];
   const blocking = r.loose.filter(c => c.severity !== 'note');
   const notes = r.loose.filter(c => c.severity === 'note');
-  if (blocking.length) parts.push('**Blocking** (not on a diff line)\n' + blocking.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));
-  if (notes.length) parts.push('**Notes** (not on a diff line)\n' + notes.map(c => `- ${where(c)} ${one(c.body)}`).join('\n'));
+  const formatLooseItem = (c: AnchoredLooseComment): string => {
+    const rel = sanitizeRelatedLocations(c.related_locations, c.path, Number(c.line) || null);
+    const relSuffix = rel.length ? ` (also affects: ${rel.map(l => `\`${l.path}:${l.line}\``).join(', ')})` : '';
+    return `- ${where(c)} ${one(c.body)}${relSuffix}`;
+  };
+  if (blocking.length) parts.push('**Blocking** (not on a diff line)\n' + blocking.map(formatLooseItem).join('\n'));
+  if (notes.length) parts.push('**Notes** (not on a diff line)\n' + notes.map(formatLooseItem).join('\n'));
   if (previous.length || unlisted || r.moreThreads) {
     const lines = previous.map(p => `- ${ICON[p.status]} · #${p.ref} ${where(p)} ${one(p.title)}${p.note ? ' — ' + one(p.note) : ''}`);
     if (unlisted) lines.push(`- ❔ ${unlisted} more earlier finding${unlisted === 1 ? '' : 's'} not re-checked this round (too many to list)`);
@@ -721,7 +869,12 @@ function reviewCommentPayload(c: AnchoredInlineComment, { allowMultiLine = true 
   // If a multi-line comment is downgraded to single-line on retry, demote its suggestion (structured or
   // hand-written) to a plain fenced block so one-click apply cannot overwrite a single line with multi-line code.
   const body = !allowMultiLine && c.start_line != null
-    ? appendCommentExtras(c.rawBody ?? c.body, { suggestion: c.suggestion, agentPrompt: c.agentPrompt, asSuggestion: false })
+    ? appendCommentExtras(c.rawBody ?? c.body, {
+      suggestion: c.suggestion,
+      agentPrompt: c.agentPrompt,
+      relatedLocations: c.relatedLocations,
+      asSuggestion: false,
+    })
     : defang(c.body);
   return { path: c.path, line: c.line, side: c.side, body };
 }

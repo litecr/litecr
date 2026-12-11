@@ -29,6 +29,7 @@ test('parseRepoConfig handles empty, valid, normalized, and invalid YAML', () =>
       path_instructions: [],
       verify: null,
       diagram: null,
+      goalpost_freeze: true,
     });
   }
 
@@ -68,9 +69,13 @@ verify: blocking
     { path: ['migrations/**', 'db/*.sql'], instructions: 'Ensure backwards-compatible schema changes.' },
   ]);
   assert.equal(cfg.verify, 'blocking');
+  assert.equal(cfg.goalpost_freeze, true);
   assert.equal(parseRepoConfig('verify: true').verify, 'all');
   assert.equal(parseRepoConfig('verify: false').verify, 'off');
   assert.equal(parseRepoConfig('verify: bogus').verify, null);
+  assert.equal(parseRepoConfig('goalpost_freeze: false').goalpost_freeze, false);
+  assert.equal(parseRepoConfig('goalpost_freeze: true').goalpost_freeze, true);
+  assert.equal(parseRepoConfig('goalpost_freeze: "no"').goalpost_freeze, true);
 
   assert.throws(() => parseRepoConfig('- not-a-mapping'), /mapping/);
   assert.throws(() => parseRepoConfig('auto_review: [unclosed'), /YAML|unexpected|end/i);

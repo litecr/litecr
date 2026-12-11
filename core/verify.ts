@@ -108,6 +108,13 @@ export function formatVerifyCandidates(candidates: readonly VerifyCandidate[]): 
       '- body:',
       fenced(c.body ?? '', 'markdown'),
     ];
+    if (Array.isArray(c.related_locations) && c.related_locations.length) {
+      const locs = c.related_locations
+        .filter(r => r && typeof r.path === 'string' && r.path.trim() && posInt(r.line) != null)
+        .slice(0, 10)
+        .map(r => `\`${r.path.trim()}:${posInt(r.line)}\``);
+      if (locs.length) parts.push(`- related_locations: ${locs.join(', ')}`);
+    }
     if (typeof c.suggestion === 'string') {
       parts.push('- suggestion (exact replacement for targeted lines):', fenced(c.suggestion, 'text'));
     }
