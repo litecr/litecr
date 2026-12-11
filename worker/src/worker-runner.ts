@@ -19,6 +19,7 @@ import {
 } from '../../core/github-agent.ts';
 import { BASE_MERGED_NOTE, previousSection } from '../../core/history.ts';
 import { formatLinkedIssues } from '../../core/issues.ts';
+import { formatFailedChecks } from '../../core/checks.ts';
 import { languageModel, type LanguageModelInstance, type ModelEnv } from '../../core/llm.ts';
 import {
   buildMermaidDiagramPrompt,
@@ -353,11 +354,13 @@ export async function advanceWorkerRunStage(
       head: prep.head,
       sinceNote: state.sinceNote,
       rewritten: state.rewritten,
+      goalpostFreeze: prep.repoConfig?.goalpost_freeze !== false && !state.sinceCut,
       sinceDiff: state.since
         ? `the <since-last-review> block below${state.sinceCut ? ' (cut: only its start is shown, so a file missing from it may still have changed)' : ''}`
         : null,
     });
     const pathInstructions = formatPathInstructions(matchPathInstructions(prep.repoConfig, state.includedFiles || []));
+    const failedChecksText = formatFailedChecks(prep.failedChecks, prep.head);
     const prompt = buildWorkerAgentPrompt({
       bot: config.bot,
       repo: task.repo,
@@ -369,6 +372,7 @@ export async function advanceWorkerRunStage(
       since: state.since,
       pathInstructions,
       linkedIssues: formatLinkedIssues(prep.linkedIssues, task.repo),
+      failedChecks: failedChecksText,
       excludedFiles: state.excludedFiles || 0,
       hasTree: (state.repoTree?.length ?? 0) > 0,
     });
@@ -414,11 +418,11 @@ export async function advanceWorkerRunStage(
     if (shouldVerify(nextState, config)) {
       nextState.stage = 'verify';
     } else if (shouldDiagram(nextState, config)) {
-      nextState.since = undefined;
+      if (state.sinceCut || state.since == null) nextState.since = undefined;
       nextState.includedFiles = undefined;
       nextState.stage = 'diagram';
     } else {
-      nextState.since = undefined;
+      if (state.sinceCut || state.since == null) nextState.since = undefined;
       nextState.includedFiles = undefined;
       nextState.repoTree = undefined;
       nextState.changedFiles = undefined;
@@ -453,6 +457,7 @@ export async function advanceWorkerRunStage(
           candidatesText: formatVerifyCandidates(candidates),
           pathInstructions,
           linkedIssues: formatLinkedIssues(prep.linkedIssues, task.repo),
+          failedChecks: formatFailedChecks(prep.failedChecks, prep.head),
         });
         const { output, usage } = await runGitHubAgentWithUsage<VerifyResultPayload>({
           gh,
@@ -496,7 +501,7 @@ export async function advanceWorkerRunStage(
     const nextState: WorkerRunState = {
       ...state,
       produced: updatedProduced,
-      since: undefined,
+      ...(state.sinceCut || state.since == null ? { since: undefined } : {}),
       includedFiles: undefined,
       usage: addUsageStats(state.usage, verifyUsage),
       estCostUsd,
@@ -616,6 +621,7 @@ export async function advanceWorkerRunStage(
     : {
         ...(state.produced as PersistedProducedReview),
         diff: state.diff ?? '',
+        ...(!state.sinceCut && state.since != null ? { sinceDiff: state.since } : {}),
         usage: state.usage,
         estCostUsd: state.estCostUsd,
         stages: state.stages,

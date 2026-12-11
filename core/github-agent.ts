@@ -681,6 +681,7 @@ export interface BuildWorkerAgentPromptArgs {
   since?: string | null;
   pathInstructions?: string;
   linkedIssues?: string;
+  failedChecks?: string;
   excludedFiles?: number;
   hasTree?: boolean;
 }
@@ -700,6 +701,7 @@ export function buildWorkerAgentPrompt({
   since = null,
   pathInstructions = '',
   linkedIssues = '',
+  failedChecks = '',
   excludedFiles = 0,
   hasTree = true,
 }: BuildWorkerAgentPromptArgs): string {
@@ -710,17 +712,17 @@ You have read-only GitHub API tools (${hasTree ? 'list_dir, glob_files, ' : ''}r
 
 PR description:
 ${(pr.body || '(none)').slice(0, 6000)}
-${linkedIssues ? '\n' + linkedIssues + '\n' : ''}${pathInstructions ? '\n' + pathInstructions + '\n' : ''}${previous ? '\n' + previous + '\n' : ''}
+${linkedIssues ? '\n' + linkedIssues + '\n' : ''}${failedChecks ? '\n' + failedChecks + '\n' : ''}${pathInstructions ? '\n' + pathInstructions + '\n' : ''}${previous ? '\n' + previous + '\n' : ''}
 Do this:
 1. Check if the repository has AGENTS.md / CLAUDE.md / .github/copilot-instructions.md / .github/review-bot.md via glob_files and read any that apply to the touched files.
 2. Inspect the diff carefully${previous ? ', focusing on what changed since your previous review,' : ''} and use read_file / grep_files whenever you need surrounding context, callers, or type definitions before raising a finding.
-3. Find real problems only: bugs, security issues, data loss, broken contracts/edge cases, and clear design problems, plus violations of the repo's own rules. No style nits, no naming preferences, no "consider adding tests" unless a missing test hides a real bug.
+3. Find real problems only: bugs, security issues, data loss, broken contracts/edge cases, and clear design problems, plus violations of the repo's own rules. No style nits, no naming preferences, no "consider adding tests" unless a missing test hides a real bug. Distinguish factual confidence from blocking impact: mark "blocking" only when there is a reachable trigger, failure path, and material impact; otherwise use "note" or omit it. Emit at most ONE finding per root cause and list other affected places in related_locations.
 4. Verify every suspicion against the code before reporting it. Drop anything you cannot back with a concrete scenario.
 5. Be frugal with read_file / grep_files calls; do not read unrelated files.
 
 Answer in the required JSON shape:
 - summary: 1-3 sentences, what the PR does and the overall verdict.
-- comments: new findings only (path relative to repo root; line = NEW file line in diff; start_line = optional start line in same hunk or null; severity "blocking" or "note"; category from enum; body = "**[P1|P2|P3] short title**\\n\\nwhat is wrong, concrete failure scenario, and fix"; suggestion = optional exact replacement code or null; agent_prompt = optional self-contained fix prompt for multi-file/non-trivial fixes or null).
+- comments: new findings only, one per root cause (path relative to repo root; line = NEW file line in diff; start_line = optional start line in same hunk or null; severity "blocking" or "note"; category from enum; body = "**[P1|P2|P3] short title**\\n\\nwhat is wrong, concrete failure scenario, and fix"; suggestion = optional exact replacement code or null; agent_prompt = optional self-contained fix prompt for multi-file/non-trivial fixes or null; related_locations = array of {path, line} for other locations affected by the same root cause, or []).
 - previous: one entry per earlier finding listed above (ref = its number); empty when there were none.
 - validation: 1-2 sentences on what files/paths you checked and that no code was run.
 - complexity: integer 1-5 or null.

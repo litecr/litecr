@@ -36,7 +36,16 @@ test('parseVerifyMode and resolveVerifyMode handle booleans, strings, and repo-c
 
 test('selectVerifyCandidates filters by scope, enforces cap, and formatVerifyCandidates fences nested backticks', () => {
   const comments: ModelComment[] = [
-    { path: 'a.js', start_line: null, line: 10, severity: 'blocking', body: '**[P1] bug**\n```js\nx()\n```', suggestion: 'y()', agent_prompt: 'Fix a.js:10.' },
+    {
+      path: 'a.js',
+      start_line: null,
+      line: 10,
+      severity: 'blocking',
+      body: '**[P1] bug**\n```js\nx()\n```',
+      suggestion: 'y()',
+      agent_prompt: 'Fix a.js:10.',
+      related_locations: [{ path: 'c.js', line: 20 }],
+    },
     { path: 'b.js', start_line: 2, line: 5, severity: 'note', body: '**[P3] nit**', suggestion: null, agent_prompt: null },
   ];
   assert.deepEqual(selectVerifyCandidates(comments, 'off'), []);
@@ -50,6 +59,7 @@ test('selectVerifyCandidates filters by scope, enforces cap, and formatVerifyCan
   assert.equal(all.length, 2);
   const text = formatVerifyCandidates(all);
   assert.match(text, /### Candidate #1\n- location: `a\.js:10`\n- severity: blocking/);
+  assert.match(text, /- related_locations: `c\.js:20`/);
   assert.match(text, /````markdown\n\*\*\[P1\] bug\*\*\n```js\nx\(\)\n```\n````/);
   assert.match(text, /- suggestion \(exact replacement for targeted lines\):\n```text\ny\(\)\n```/);
   assert.match(text, /- agent_prompt:\n```text\nFix a\.js:10\.\n```/);

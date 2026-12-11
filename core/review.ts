@@ -12,6 +12,7 @@ import { runReviewTask, runControlTask, parseResult, previousStatus } from './ta
 import { runThreadTask, threadText } from './thread.ts';
 import { previousSection, BASE_MERGED_NOTE } from './history.ts';
 import { formatLinkedIssues } from './issues.ts';
+import { formatFailedChecks } from './checks.ts';
 import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.ts';
 import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.ts';
 import { resolveDiagramMode, utf8Bytes } from './diagram-shared.ts';
@@ -30,6 +31,7 @@ import {
 } from './diagram.ts';
 import type {
   DiagramBundle,
+  FailedCheckSummary,
   GitHubPullRequest,
   LinkedIssue,
   LogFn,
@@ -76,7 +78,8 @@ export function runTask(
     config,
     log,
     attempt,
-    produce: (pr, previous, repoConfig, linkedIssues) => review(task, pr, previous, repoConfig, linkedIssues, token, config, log),
+    produce: (pr, previous, repoConfig, linkedIssues, failedChecks) =>
+      review(task, pr, previous, repoConfig, linkedIssues, failedChecks || [], token, config, log),
   });
 }
 
@@ -201,6 +204,7 @@ function review(
   previous: PreviousRound | null,
   repoConfig: RepoConfig,
   linkedIssues: LinkedIssue[],
+  failedChecks: FailedCheckSummary[],
   token: string,
   config: RunnerConfig,
   log: LogFn,
@@ -216,6 +220,7 @@ function review(
 
     // What changed since the bot's previous review, when that commit is still in the head's history.
     let sinceDiff: string | null = null;
+    let sinceDiffContent: string | null = null;
     let rewritten = false;
     let sinceNote: string | null = null;
     if (previous?.lastSha && previous.lastSha !== head) {
@@ -229,9 +234,11 @@ function review(
           const filteredSince = filterDiff(rawSince, repoConfig?.path_filters);
           if (rawSince.trim() && !filteredSince.diff.trim() && filteredSince.excludedFiles.length) {
             sinceNote = 'Changes since the last review only touched files excluded by path_filters.';
+            sinceDiffContent = '';
           } else {
             fs.writeFileSync(path.join(run, SINCE_FILE), filteredSince.diff);
             sinceDiff = SINCE_FILE;
+            sinceDiffContent = filteredSince.diff;
           }
         }
       } catch (e) {
@@ -242,10 +249,12 @@ function review(
     }
     const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
     const linkedIssuesText = formatLinkedIssues(linkedIssues, repo);
+    const failedChecksText = formatFailedChecks(failedChecks, head);
+    const goalpostFreeze = repoConfig?.goalpost_freeze !== false;
     const prompt = buildPrompt({
       bot: config.bot, repo, pr, base, head,
-      previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten }),
-      pathInstructions, linkedIssues: linkedIssuesText, excludedFiles: filtered.excludedFiles.length,
+      previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten, goalpostFreeze }),
+      pathInstructions, linkedIssues: linkedIssuesText, failedChecks: failedChecksText, excludedFiles: filtered.excludedFiles.length,
     });
     let totalUsage = emptyUsageStats();
     let stageCostSum = 0;
@@ -282,7 +291,7 @@ function review(
           const verifyPrompt = buildVerifyPrompt({
             bot: config.bot, repo, pr, base, head,
             candidatesText: formatVerifyCandidates(candidates),
-            pathInstructions, linkedIssues: linkedIssuesText,
+            pathInstructions, linkedIssues: linkedIssuesText, failedChecks: failedChecksText,
           });
           const verifyRun = await runModel(run, verifyPrompt, config, VERIFY_SCHEMA, {
             model: verifyModel,
@@ -404,6 +413,7 @@ function review(
     const aiAgent = detectCodingAgent(commitsLog, pr.user?.login);
     return {
       diff: filtered.diff,
+      ...(sinceDiffContent !== null ? { sinceDiff: sinceDiffContent } : {}),
       ...finalResult,
       ...(diagram ? { diagram } : {}),
       ...(verifyDropped ? { verifyDropped } : {}),

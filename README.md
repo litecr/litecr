@@ -203,6 +203,7 @@ path_instructions:                       # injected only when a matching file is
 
 verify: true                             # optional: override runner REVIEW_VERIFY (true/all, blocking, or false/off)
 diagram: auto                            # optional: override runner REVIEW_DIAGRAM (auto/true, always, or false/off; requires Worker DIAGRAMS=on)
+goalpost_freeze: true                    # default: true; on follow-up reviews, downgrade new blocking findings on unchanged lines to notes
 ```
 
 Explicit `@<your-app> review` commands and Check re-runs still work even when `auto_review` skips a PR

@@ -145,6 +145,29 @@ export interface RepoConfig {
   path_instructions: PathInstruction[];
   verify: VerifyMode | null;
   diagram: DiagramMode | null;
+  goalpost_freeze?: boolean;
+}
+
+export interface CheckAnnotation {
+  path: string;
+  startLine: number;
+  endLine: number;
+  level: 'failure' | 'warning' | 'notice';
+  title: string;
+  message: string;
+}
+
+export interface FailedCheckSummary {
+  name: string;
+  conclusion: string;
+  title: string;
+  summary: string;
+  annotations: CheckAnnotation[];
+}
+
+export interface RelatedLocation {
+  path: string;
+  line: number;
 }
 
 export interface LinkedIssueComment {
@@ -167,6 +190,7 @@ export interface BodyFindingRecord {
   line: number | null;
   severity?: FindingSeverity;
   title: string;
+  related?: string[];
 }
 
 export interface PreviousFindingReply {
@@ -187,6 +211,7 @@ export interface PreviousFinding {
   replies: PreviousFindingReply[];
   inBody?: boolean;
   severity?: FindingSeverity;
+  related?: string[];
 }
 
 export interface PreviousRound {
@@ -208,6 +233,7 @@ export interface ModelComment {
   body?: string;
   suggestion?: string | null;
   agent_prompt?: string | null;
+  related_locations?: RelatedLocation[] | null;
 }
 
 export interface ModelPreviousAnswer {
@@ -235,6 +261,7 @@ export interface AnchoredComment {
   rawBody: string;
   suggestion: string | null;
   agentPrompt: string | null;
+  relatedLocations?: RelatedLocation[];
   severity: FindingSeverity;
   category?: string;
 }
@@ -257,6 +284,7 @@ export interface PreviousStatusEntry {
   note: string;
   inBody?: boolean;
   severity?: FindingSeverity;
+  related?: string[];
 }
 
 export interface AnchoredReview {
@@ -324,6 +352,8 @@ export interface ReviewProduceSkipped {
 export interface ReviewProduceOutput extends ModelReviewOutput {
   skipped?: undefined;
   diff: string;
+  /** Complete (non-truncated) diff since the last reviewed commit, when available, used for goalpost freeze. */
+  sinceDiff?: string | null;
   diagram?: DiagramBundle;
   verifyDropped?: number;
   verifyDowngraded?: number;

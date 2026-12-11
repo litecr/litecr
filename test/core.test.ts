@@ -560,6 +560,108 @@ test('a reply posted while the bot was answering another one still gets its answ
   assert.match(root.replies.at(-1)!.body, new RegExp(`reply=${b} `));
 });
 
+test('applyGoalpostFreeze downgrades blocking findings outside sinceDiff to notes and preserves in-hunk blockers', async () => {
+  const { applyGoalpostFreeze } = await import('../core/task.ts');
+  const sinceDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -10,3 +10,4 @@',
+    ' const x = 1;',
+    '+const y = 2;',
+    ' return x + y;',
+  ].join('\n');
+  const input = [
+    { path: 'src/a.ts', line: 11, severity: 'blocking', body: '**[P1] in new hunk**' },
+    { path: 'src/a.ts', line: 50, severity: 'blocking', body: '**[P2] old unchanged line**' },
+    { path: 'src/b.ts', line: 3, severity: 'blocking', body: '**[P2] untouched file**' },
+    { path: 'src/b.ts', line: 4, severity: 'note', body: '**[P3] existing note**' },
+  ];
+
+  const frozen = applyGoalpostFreeze(input, sinceDiff, true);
+  assert.equal(frozen.frozenCount, 2);
+  assert.deepEqual(
+    frozen.comments.map(c => c.severity),
+    ['blocking', 'note', 'note', 'note'],
+  );
+
+  // Disabled or missing sinceDiff is a no-op (fail-open).
+  const disabled = applyGoalpostFreeze(input, sinceDiff, false);
+  assert.equal(disabled.frozenCount, 0);
+  assert.equal(disabled.comments[1]!.severity, 'blocking');
+
+  const noDiff = applyGoalpostFreeze(input, null, true);
+  assert.equal(noDiff.frozenCount, 0);
+  assert.equal(noDiff.comments[1]!.severity, 'blocking');
+
+  // Empty sinceDiff (e.g. only excluded files changed) downgrades all new blockers.
+  const emptyDiff = applyGoalpostFreeze(input, '', true);
+  assert.equal(emptyDiff.frozenCount, 3);
+  assert.deepEqual(emptyDiff.comments.map(c => c.severity), ['note', 'note', 'note', 'note']);
+});
+
+test('related_locations are sanitized, rendered on anchored/loose findings, and round-tripped in history', async () => {
+  const { anchor, sanitizeRelatedLocations, formatRelatedLocations } = await import('../core/task.ts');
+  const { extractRelatedLocations, bodyFindings, previousSection } = await import('../core/history.ts');
+
+  const clean = sanitizeRelatedLocations(
+    [
+      { path: 'src/a.ts', line: 2 }, // same as primary -> dropped
+      { path: './src/b.ts', line: 15 },
+      { path: 'src/b.ts', line: 15 }, // duplicate -> dropped
+      { path: 'src/c.ts', line: 0 }, // invalid line -> dropped
+      { path: 'src/d.ts', line: 8 },
+    ],
+    'src/a.ts',
+    2,
+  );
+  assert.deepEqual(clean, [{ path: 'src/b.ts', line: 15 }, { path: 'src/d.ts', line: 8 }]);
+  assert.equal(formatRelatedLocations(clean), 'Also affects: `src/b.ts:15`, `src/d.ts:8`');
+
+  const diff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,2 +1,3 @@',
+    ' const a = 1;',
+    '+const b = 2;',
+    ' export { a, b };',
+  ].join('\n');
+  const { comments, loose } = anchor({
+    diff,
+    comments: [
+      { path: 'src/a.ts', line: 2, severity: 'blocking', body: '**[P1] anchored root cause**', related_locations: clean },
+      { path: 'src/z.ts', line: 9, severity: 'blocking', body: '**[P2] loose root cause**', related_locations: [{ path: 'src/y.ts', line: 4 }] },
+    ],
+  }, 'abcdef1234');
+  assert.equal(comments.length, 1);
+  assert.match(comments[0]!.body, /Also affects: `src\/b\.ts:15`, `src\/d\.ts:8`/);
+  assert.deepEqual(extractRelatedLocations(comments[0]!.body), ['src/b.ts:15', 'src/d.ts:8']);
+  assert.equal(loose.length, 1);
+  assert.deepEqual(loose[0]!.related_locations, [{ path: 'src/y.ts', line: 4 }]);
+
+  const body = reviewBody({ head: 'abcdef1234', summary: 'Found 2 issues.', comments, loose, previous: [] }, { command: '@bot review' });
+  assert.match(body, /\(also affects: `src\/y\.ts:4`\)/);
+  const parsedBlock = bodyFindings(body);
+  assert.deepEqual(parsedBlock[0]!.related, ['src/y.ts:4']);
+
+  const prevText = previousSection(
+    {
+      lastSha: 'a'.repeat(40),
+      latestAt: '',
+      block: [],
+      findings: [{ ref: 1, path: 'src/a.ts', line: 2, title: 'root cause', body: '**[P1] root cause**', resolved: false, outdated: false, related: ['src/b.ts:15'], inBody: false, replies: [] }],
+      overflow: [],
+      unlistedOpen: 0,
+      moreThreads: false,
+    },
+    { head: 'b'.repeat(40), sinceDiff: 'since-last.diff', goalpostFreeze: true },
+  );
+  assert.match(prevText, /Follow-up goalpost stability:/);
+  assert.match(prevText, /\(also affects: `src\/b\.ts:15`\)/);
+  assert.match(prevText, /verify EVERY listed location before marking it fixed/);
+});
+
 test('verdictOf: blocking / notes / clean', async () => {
   const { verdictOf } = await import('../core/task.ts');
   assert.equal(verdictOf({ comments: [], loose: [], previous: [] }), 'clean');

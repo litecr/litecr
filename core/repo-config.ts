@@ -33,6 +33,7 @@ export const DEFAULT_REPO_CONFIG: Readonly<RepoConfig> = Object.freeze({
   path_instructions: Object.freeze([]) as unknown as PathInstruction[],
   verify: null,
   diagram: null,
+  goalpost_freeze: true,
 });
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -97,7 +98,8 @@ export function parseRepoConfig(text: unknown): RepoConfig {
 
   const verify = parseVerifyMode(doc.verify);
   const diagram = parseDiagramMode(doc.diagram);
-  return { auto_review, path_filters, path_instructions, verify, diagram };
+  const goalpost_freeze = typeof doc.goalpost_freeze === 'boolean' ? doc.goalpost_freeze : true;
+  return { auto_review, path_filters, path_instructions, verify, diagram, goalpost_freeze };
 }
 
 function cloneDefault(): RepoConfig {
@@ -107,6 +109,7 @@ function cloneDefault(): RepoConfig {
     path_instructions: [],
     verify: null,
     diagram: null,
+    goalpost_freeze: true,
   };
 }
 
