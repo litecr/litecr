@@ -573,6 +573,8 @@ test('applyGoalpostFreeze downgrades blocking findings outside sinceDiff to note
   ].join('\n');
   const input = [
     { path: 'src/a.ts', line: 11, severity: 'blocking', body: '**[P1] in new hunk**' },
+    { path: 'src/a.ts', start_line: 5, line: 20, severity: 'blocking', body: '**[P1] multi-line spanning new hunk**' },
+    { path: 'src/b.ts', line: 3, severity: 'blocking', body: '**[P1] related hits new hunk**', related_locations: [{ path: 'src/a.ts', line: 11 }] },
     { path: 'src/a.ts', line: 50, severity: 'blocking', body: '**[P2] old unchanged line**' },
     { path: 'src/b.ts', line: 3, severity: 'blocking', body: '**[P2] untouched file**' },
     { path: 'src/b.ts', line: 4, severity: 'note', body: '**[P3] existing note**' },
@@ -582,22 +584,22 @@ test('applyGoalpostFreeze downgrades blocking findings outside sinceDiff to note
   assert.equal(frozen.frozenCount, 2);
   assert.deepEqual(
     frozen.comments.map(c => c.severity),
-    ['blocking', 'note', 'note', 'note'],
+    ['blocking', 'blocking', 'blocking', 'note', 'note', 'note'],
   );
 
   // Disabled or missing sinceDiff is a no-op (fail-open).
   const disabled = applyGoalpostFreeze(input, sinceDiff, false);
   assert.equal(disabled.frozenCount, 0);
-  assert.equal(disabled.comments[1]!.severity, 'blocking');
+  assert.equal(disabled.comments[3]!.severity, 'blocking');
 
   const noDiff = applyGoalpostFreeze(input, null, true);
   assert.equal(noDiff.frozenCount, 0);
-  assert.equal(noDiff.comments[1]!.severity, 'blocking');
+  assert.equal(noDiff.comments[3]!.severity, 'blocking');
 
   // Empty sinceDiff (e.g. only excluded files changed) downgrades all new blockers.
   const emptyDiff = applyGoalpostFreeze(input, '', true);
-  assert.equal(emptyDiff.frozenCount, 3);
-  assert.deepEqual(emptyDiff.comments.map(c => c.severity), ['note', 'note', 'note', 'note']);
+  assert.equal(emptyDiff.frozenCount, 5);
+  assert.deepEqual(emptyDiff.comments.map(c => c.severity), ['note', 'note', 'note', 'note', 'note', 'note']);
 });
 
 test('related_locations are sanitized, rendered on anchored/loose findings, and round-tripped in history', async () => {

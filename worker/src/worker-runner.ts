@@ -285,8 +285,12 @@ export async function advanceWorkerRunStage(
           const rawSince = await gh('GET', url, { accept: 'application/vnd.github.diff', raw: true }).then(asText, () => null);
           if (rawSince != null) {
             const fs = filterDiff(rawSince, prep.repoConfig.path_filters);
-            if (rawSince.trim() && !fs.diff.trim() && fs.excludedFiles.length) sinceFilteredOut = true;
-            else since = fs.diff;
+            if (rawSince.trim() && !fs.diff.trim() && fs.excludedFiles.length) {
+              sinceFilteredOut = true;
+              since = '';
+            } else {
+              since = fs.diff;
+            }
           }
         }
       }

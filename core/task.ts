@@ -595,11 +595,25 @@ export function applyGoalpostFreeze(
     const fileLines = c.path ? changed[c.path] : undefined;
     const line = Number(c.line);
     const startLine = c.start_line != null && c.start_line !== '' ? Number(c.start_line) : null;
-    const inSince = Boolean(
-      fileLines
-      && ((Number.isInteger(line) && fileLines.has(line))
-        || (startLine != null && Number.isInteger(startLine) && fileLines.has(startLine))),
-    );
+    let inSince = false;
+    if (fileLines) {
+      if (Number.isInteger(line) && fileLines.has(line)) inSince = true;
+      else if (startLine != null && Number.isInteger(startLine)) {
+        if (fileLines.has(startLine)) inSince = true;
+        else if (Number.isInteger(line) && startLine < line) {
+          for (const changedLine of fileLines) {
+            if (changedLine >= startLine && changedLine <= line) {
+              inSince = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!inSince && c.related_locations?.length) {
+      const related = sanitizeRelatedLocations(c.related_locations, c.path, Number.isInteger(line) ? line : null);
+      inSince = related.some(loc => Boolean(changed[loc.path]?.has(loc.line)));
+    }
     if (inSince) return c;
     frozenCount++;
     return { ...c, severity: 'note' };
