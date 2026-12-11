@@ -43,6 +43,15 @@ import {
   recordReviewRound,
   type AnalyticsSqlStorage,
 } from '../worker/src/analytics.ts';
+import {
+  createGuardrailRulePr,
+  GUARDRAIL_END_MARKER,
+  GUARDRAIL_START_MARKER,
+  mergeAgentsMarkdown,
+  RulePrError,
+  utf8ToBase64,
+} from '../worker/src/rule-pr.ts';
+import { GitHubAppError } from '../worker/src/github.ts';
 import type { WorkerEnvVars } from '../worker/src/util.ts';
 import {
   envDefaultsSnapshot,
@@ -1932,6 +1941,329 @@ test('Batch 4: buildWeeklyDigest, validateWeeklyDigest, and evaluateWeeklyDigest
   assert.match(activeDigest.text, /merged with unresolved blocking/i);
   assert.match(activeDigest.text, /https:\/\/bot\.example\/admin/);
 });
+
+test('Phase 3: analytics separates False Positive from Unnecessary Blocking across summary, models, hints, and rule suggestions', () => {
+  const sql = makeMockSqlStorage();
+  initAnalyticsSchema(sql);
+  const now = 1_760_200_000_000;
+
+  // 2 rounds: totalBlocking = 3, verifyDowngraded = 3 -> unnecessaryBlockingRate = 3 / (3 + 3) = 0.5
+  // prevWithdrawn = 0, prevFixed = 2 -> falsePositiveRate = 0 (clean separation!)
+  const r1 = buildReviewRoundMetrics({
+    pr: { title: 'Feature A', user: { login: 'alice' } },
+    head: 'aaa1111',
+    diff: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,1 +1,2 @@\n-x\n+y\n',
+    produced: { complexity: 2, review_minutes: 6 },
+    verdict: 'blocking',
+    comments: [
+      { path: 'src/a.ts', severity: 'blocking', category: 'bug', body: '**[P1] Real bug**' },
+      { path: 'src/a.ts', severity: 'blocking', category: 'bug', body: '**[P1] Real bug 2**' },
+    ],
+    previous: [
+      { ref: 1, path: 'src/a.ts', line: 1, title: 'Prev 1', status: 'fixed', note: 'Fixed' },
+      { ref: 2, path: 'src/a.ts', line: 2, title: 'Prev 2', status: 'fixed', note: 'Fixed' },
+    ],
+    verifyDropped: 0,
+    verifyDowngraded: 2,
+    verifyChecked: 4,
+    model: 'anthropic:claude-sonnet-5-5',
+    reviewedAt: now - 3600_000,
+  });
+  recordReviewRound(sql, { repo: 'acme/app', pr: 101, prState: 'open', metrics: r1, source: 'live' });
+
+  const r2 = buildReviewRoundMetrics({
+    pr: { title: 'Feature B', user: { login: 'bob' } },
+    head: 'bbb2222',
+    diff: 'diff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1,1 +1,2 @@\n-m\n+n\n',
+    produced: { complexity: 2, review_minutes: 6 },
+    verdict: 'blocking',
+    comments: [
+      { path: 'src/b.ts', severity: 'blocking', category: 'logic', body: '**[P1] Logic bug**' },
+    ],
+    verifyDropped: 0,
+    verifyDowngraded: 1,
+    verifyChecked: 2,
+    model: 'anthropic:claude-sonnet-5-5',
+    reviewedAt: now - 1800_000,
+  });
+  recordReviewRound(sql, { repo: 'acme/app', pr: 102, prState: 'open', metrics: r2, source: 'live' });
+
+  const report = queryAnalytics(sql, { days: 30 }, now);
+  assert.equal(report.summary.falsePositiveRate, 0);
+  assert.equal(report.summary.unnecessaryBlockingCount, 3);
+  assert.equal(report.summary.unnecessaryBlockingRate, 0.5);
+  assert.equal(report.byModel[0]?.unnecessaryBlockingRate, 0.5);
+
+  assert.ok(
+    report.tuningHints.some(h => /unnecessary blocking/i.test(h.title) && h.level === 'warn'),
+    'expected unnecessary blocking warning hint',
+  );
+  assert.ok(
+    !report.tuningHints.some(h => /false-positive withdrawal/i.test(h.title)),
+    'should not trigger false-positive withdrawal hint when withdrawnCount is 0',
+  );
+  assert.ok(
+    report.ruleSuggestions.rules.some(r => r.path === 'severity' && /blocking/i.test(r.summary)),
+    'expected severity calibration rule suggestion',
+  );
+});
+
+test('Phase 3: mergeAgentsMarkdown is idempotent and preserves surrounding user content', () => {
+  const first = mergeAgentsMarkdown(null, '## Checklist\n- Check auth');
+  assert.ok(first.startsWith(GUARDRAIL_START_MARKER));
+  assert.ok(first.trim().endsWith(GUARDRAIL_END_MARKER));
+
+  const existing = '# Repo Guide\n\nExisting team notes.\n';
+  const appended = mergeAgentsMarkdown(existing, '## Checklist\n- Rule 1');
+  assert.ok(appended.startsWith('# Repo Guide\n\nExisting team notes.\n\n'));
+  assert.match(appended, /Rule 1/);
+
+  const updated = mergeAgentsMarkdown(appended, '## Checklist\n- Rule 2');
+  assert.ok(updated.includes('Existing team notes.'));
+  assert.ok(!updated.includes('Rule 1'));
+  assert.ok(updated.includes('Rule 2'));
+  assert.equal(updated.split(GUARDRAIL_START_MARKER).length - 1, 1);
+});
+
+test('Phase 3: createGuardrailRulePr creates YAML PR, merges existing AGENTS.md, and reports missing permissions cleanly', async () => {
+  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+  const fakeApp = {
+    async repoInstallation(repo: string) {
+      assert.equal(repo, 'acme/app');
+      return 77;
+    },
+    async installationToken(_id: number, _repo?: string, _minLife?: number, perms?: Record<string, string>) {
+      assert.equal(perms?.contents, 'write');
+      assert.equal(perms?.pull_requests, 'write');
+      return { token: 'ghs_write_tok', exp: Date.now() + 3600_000 };
+    },
+    async request<T = unknown>(method: string, url: string, opts?: { token?: string; body?: unknown }): Promise<T> {
+      calls.push({ method, url, body: opts?.body });
+      if (method === 'GET' && url === '/repos/acme/app') return { default_branch: 'main' } as T;
+      if (method === 'GET' && url === '/repos/acme/app/git/ref/heads/main') return { object: { sha: 'base123' } } as T;
+      if (method === 'POST' && url === '/repos/acme/app/git/refs') return { ref: 'refs/heads/x' } as T;
+      if (method === 'GET' && url.includes('/contents/.github/review-bot.yml')) {
+        throw new GitHubAppError('Not Found', 404);
+      }
+      if (method === 'GET' && url.includes('/contents/AGENTS.md')) {
+        return {
+          sha: 'existing-sha-9',
+          encoding: 'base64',
+          content: utf8ToBase64('# Custom AGENTS\nKeep tests fast.\n'),
+        } as T;
+      }
+      if (method === 'PUT' && url.includes('/contents/')) return { commit: { sha: 'newcommit' } } as T;
+      if (method === 'POST' && url === '/repos/acme/app/pulls') {
+        return { html_url: 'https://github.com/acme/app/pull/88', number: 88 } as T;
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    },
+  };
+
+  // 1. Fresh .github/review-bot.yml PR
+  const yamlRes = await createGuardrailRulePr({
+    app: fakeApp,
+    repo: 'acme/app',
+    target: 'yaml',
+    content: 'verify: all\n',
+    rules: [{ kind: 'verify', path: 'verify: all', summary: 'Enable verifier', evidence: '30% FP' }],
+    days: 30,
+    policy: parseAllowedOwners('acme'),
+    resolveAppOwner: async () => 'acme',
+    now: 1_760_200_000_000,
+  });
+  assert.equal(yamlRes.prNumber, 88);
+  assert.equal(yamlRes.prUrl, 'https://github.com/acme/app/pull/88');
+  assert.equal(yamlRes.path, '.github/review-bot.yml');
+  assert.equal(yamlRes.existed, false);
+  const putYaml = calls.find(c => c.method === 'PUT');
+  assert.ok(putYaml && !(putYaml.body as Record<string, unknown>).sha);
+
+  // 2. Existing AGENTS.md PR preserves user content & sends sha
+  calls.length = 0;
+  const agentsRes = await createGuardrailRulePr({
+    app: fakeApp,
+    repo: 'acme/app',
+    target: 'agents',
+    content: '## Guardrails\n- Check auth',
+    rules: [],
+    days: 14,
+    policy: parseAllowedOwners('acme'),
+    resolveAppOwner: async () => 'acme',
+    now: 1_760_200_001_000,
+  });
+  assert.equal(agentsRes.path, 'AGENTS.md');
+  assert.equal(agentsRes.existed, true);
+  const putAgents = calls.find(c => c.method === 'PUT')!.body as { sha?: string; content: string };
+  assert.equal(putAgents.sha, 'existing-sha-9');
+  const decodedAgents = Buffer.from(putAgents.content, 'base64').toString('utf8');
+  assert.ok(decodedAgents.includes('# Custom AGENTS'));
+  assert.ok(decodedAgents.includes('Check auth'));
+
+  // 3. Missing write permissions returns actionable 403 RulePrError
+  const noWriteApp = {
+    ...fakeApp,
+    async installationToken() {
+      throw new GitHubAppError('Unprocessable Entity', 422);
+    },
+  };
+  await assert.rejects(
+    () => createGuardrailRulePr({
+      app: noWriteApp,
+      repo: 'acme/app',
+      target: 'yaml',
+      content: 'verify: all\n',
+      rules: [],
+      days: 30,
+      policy: parseAllowedOwners('acme'),
+      resolveAppOwner: async () => 'acme',
+    }),
+    (err: unknown) => err instanceof RulePrError && err.status === 403 && /Contents: Read & write/.test(err.message),
+  );
+
+  // 4. Disallowed owner returns 403
+  await assert.rejects(
+    () => createGuardrailRulePr({
+      app: fakeApp,
+      repo: 'evil/repo',
+      target: 'yaml',
+      content: 'verify: all\n',
+      rules: [],
+      days: 30,
+      policy: parseAllowedOwners('acme'),
+      resolveAppOwner: async () => 'acme',
+    }),
+    (err: unknown) => err instanceof RulePrError && err.status === 403,
+  );
+
+  // 5. No-op update (already up to date) returns 409 BEFORE creating any branch
+  const noopCalls: Array<{ method: string; path: string }> = [];
+  const noopApp = {
+    async repoInstallation() { return 42; },
+    async installationToken() { return { token: 'ghs_write', exp: Date.now() + 60_000 }; },
+    async request<T>(method: string, path: string): Promise<T> {
+      noopCalls.push({ method, path });
+      if (method === 'GET' && path === '/repos/acme/app') return { default_branch: 'release/main' } as T;
+      if (method === 'GET' && path === '/repos/acme/app/git/ref/heads/release/main') return { object: { sha: 'base-sha' } } as T;
+      if (method === 'GET' && path.startsWith('/repos/acme/app/contents/.github/review-bot.yml')) {
+        return { sha: 'existing-sha', encoding: 'base64', content: Buffer.from('verify: all\n', 'utf8').toString('base64') } as T;
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  };
+  await assert.rejects(
+    () => createGuardrailRulePr({
+      app: noopApp,
+      repo: 'acme/app',
+      target: 'yaml',
+      content: 'verify: all\n',
+      rules: [],
+      days: 30,
+      policy: parseAllowedOwners('acme'),
+      resolveAppOwner: async () => 'acme',
+    }),
+    (err: unknown) => err instanceof RulePrError && err.status === 409 && /already up to date/i.test(err.message),
+  );
+  // Verifies slash-containing defaultBranch was encoded per segment and NO branch was created
+  assert.ok(noopCalls.some(c => c.path === '/repos/acme/app/git/ref/heads/release/main'));
+  assert.ok(!noopCalls.some(c => c.method === 'POST' && c.path.endsWith('/git/refs')));
+
+  // 6. Existing AGENTS.md without base64 content (e.g. >1MB) refuses to overwrite with 409 and creates no branch
+  const oversizedCalls: Array<{ method: string; path: string }> = [];
+  const oversizedApp = {
+    async repoInstallation() { return 42; },
+    async installationToken() { return { token: 'ghs_write', exp: Date.now() + 60_000 }; },
+    async request<T>(method: string, path: string): Promise<T> {
+      oversizedCalls.push({ method, path });
+      if (method === 'GET' && path === '/repos/acme/app') return { default_branch: 'main' } as T;
+      if (method === 'GET' && path === '/repos/acme/app/git/ref/heads/main') return { object: { sha: 'base-sha' } } as T;
+      if (method === 'GET' && path.startsWith('/repos/acme/app/contents/AGENTS.md')) {
+        return { sha: 'big-sha', type: 'file' } as T;
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  };
+  await assert.rejects(
+    () => createGuardrailRulePr({
+      app: oversizedApp,
+      repo: 'acme/app',
+      target: 'agents',
+      content: '## Review Guardrails\n- Check auth\n',
+      rules: [],
+      days: 30,
+      policy: parseAllowedOwners('acme'),
+      resolveAppOwner: async () => 'acme',
+    }),
+    (err: unknown) => err instanceof RulePrError && err.status === 409 && /refusing to overwrite/i.test(err.message),
+  );
+  assert.ok(!oversizedCalls.some(c => c.method === 'POST' && c.path.endsWith('/git/refs')));
+});
+
+test('Phase 3: handleAdmin POST /admin/api/analytics/rule-pr validates auth, CSRF, repo, and forwards to Hub', async () => {
+  const env = makeAdminEnv();
+  const hubCalls: Array<{ path: string; body: unknown }> = [];
+  const hub = {
+    async fetch(urlStr: string, init?: RequestInit) {
+      const u = new URL(urlStr);
+      if (u.pathname === '/admin/auth-config') {
+        return Response.json({ hasOverride: false, adminUsers: ['alice'], isDefault: false, appOwner: 'alice', appOwnerType: 'User' });
+      }
+      if (u.pathname === '/admin/analytics/rule-pr') {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        hubCalls.push({ path: u.pathname, body });
+        return Response.json({
+          ok: true,
+          prUrl: 'https://github.com/acme/app/pull/99',
+          prNumber: 99,
+          branch: 'litecr/guardrail-review-bot-yml-20261211-0001',
+          path: '.github/review-bot.yml',
+          existed: false,
+        });
+      }
+      return Response.json({ error: 'not found' }, { status: 404 });
+    },
+  };
+
+  const session = await createOAuthSessionCookieValue(env.GITHUB_OAUTH_CLIENT_SECRET!, 'alice');
+  const csrf = await deriveCsrfToken(env.GITHUB_OAUTH_CLIENT_SECRET!, session.nonce);
+  const headers = {
+    cookie: `litecr_admin_session=${session.value}`,
+    origin: 'https://bot.example',
+    'content-type': 'application/json',
+    'x-csrf-token': csrf,
+  };
+
+  // Missing repo -> 400
+  const badRes = await handleAdmin(
+    new Request('https://bot.example/admin/api/analytics/rule-pr', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target: 'yaml', days: 30 }),
+    }),
+    env,
+    hub as never,
+  );
+  assert.equal(badRes.status, 400);
+
+  // Valid request -> forwards to Hub and returns PR metadata
+  const okRes = await handleAdmin(
+    new Request('https://bot.example/admin/api/analytics/rule-pr', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ repo: 'acme/app', target: 'yaml', days: 30 }),
+    }),
+    env,
+    hub as never,
+  );
+  assert.equal(okRes.status, 200);
+  const data = await okRes.json() as { ok: boolean; prNumber: number; prUrl: string };
+  assert.equal(data.ok, true);
+  assert.equal(data.prNumber, 99);
+  assert.equal(data.prUrl, 'https://github.com/acme/app/pull/99');
+  assert.equal(hubCalls.length, 1);
+  assert.deepEqual(hubCalls[0]!.body, { repo: 'acme/app', target: 'yaml', days: 30 });
+});
+
 
 
 

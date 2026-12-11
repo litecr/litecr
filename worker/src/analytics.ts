@@ -975,6 +975,8 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
     legacyDropped: number;
     evaluatedPrev: number;
     withdrawn: number;
+    blockingFindings: number;
+    downgraded: number;
   }>();
 
   for (const p of prs) {
@@ -1000,6 +1002,8 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
           legacyDropped: 0,
           evaluatedPrev: 0,
           withdrawn: 0,
+          blockingFindings: 0,
+          downgraded: 0,
         };
         map.set(model, acc);
       }
@@ -1008,6 +1012,8 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
       if (rd.verdict === 'blocking') acc.blockingRounds++;
       const roundFindings = rd.blockingCount + rd.noteCount;
       acc.findings += roundFindings;
+      acc.blockingFindings += rd.blockingCount;
+      acc.downgraded += rd.verifyDowngraded;
       if (rd.durationMs > 0) {
         acc.durationSum += rd.durationMs;
         acc.durationN++;
@@ -1046,6 +1052,9 @@ function aggregateModels(prs: readonly AnalyticsPrItem[]): AnalyticsModelRow[] {
         totalEstCostUsd: a.hasCost ? Number(a.costSum.toFixed(4)) : null,
         verifyDropRate: verifyDenom ? Number((Math.min(verifyNum, verifyDenom) / verifyDenom).toFixed(3)) : null,
         falsePositiveRate: a.evaluatedPrev ? Number((a.withdrawn / a.evaluatedPrev).toFixed(3)) : null,
+        unnecessaryBlockingRate: (a.blockingFindings + a.downgraded) > 0
+          ? Number((a.downgraded / (a.blockingFindings + a.downgraded)).toFixed(3))
+          : null,
       };
     })
     .sort((a, b) => (b.rounds - a.rounds) || (b.prs - a.prs) || a.model.localeCompare(b.model));
@@ -1782,6 +1791,10 @@ export function queryAnalytics(sql: AnalyticsSqlStorage, opts: QueryAnalyticsOpt
       : null,
     verifyDowngradeRate: verifyCheckedFromRounds > 0
       ? Number((Math.min(verifyDowngradedCheckedTotal, verifyCheckedFromRounds) / verifyCheckedFromRounds).toFixed(3))
+      : null,
+    unnecessaryBlockingCount: verifyDowngradedTotal,
+    unnecessaryBlockingRate: (totalBlocking + verifyDowngradedTotal) > 0
+      ? Number((verifyDowngradedTotal / (totalBlocking + verifyDowngradedTotal)).toFixed(3))
       : null,
     mergedWithBlockingCount,
     mergedWithBlockingRate: mergedPrs > 0 ? Number((mergedWithBlockingCount / mergedPrs).toFixed(3)) : null,

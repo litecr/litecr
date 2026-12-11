@@ -1164,7 +1164,9 @@ function renderDashboardPage(payload: {
           <div class="an-rule-chips" id="an-rule-chips"></div>
           <pre class="an-code-block" id="an-rule-code"></pre>
           <div class="an-card-actions">
+            <button class="btn btn-sm" type="button" id="btn-an-create-rule-pr" disabled title="Select a specific repository filter above to open a Rule PR">Create Rule PR</button>
             <button class="btn btn-sec btn-sm" type="button" id="btn-an-copy-rule">Copy snippet</button>
+            <a class="hidden" id="an-rule-pr-link" target="_blank" rel="noopener noreferrer" style="font-size:12px;font-weight:600"></a>
             <span class="muted" style="font-size:11.5px" id="an-rule-foot"></span>
           </div>
         </section>
@@ -2999,22 +3001,22 @@ function renderDashboardPage(payload: {
         var statsEl = document.getElementById('an-signal-stats');
         if (statsEl) {
           clearChildren(statsEl);
+          var unnecCount = s.unnecessaryBlockingCount !== undefined ? s.unnecessaryBlockingCount : (s.verifyDowngradedTotal || 0);
+          var unnecRate = s.unnecessaryBlockingRate !== undefined ? s.unnecessaryBlockingRate : null;
           var items = [
+            {
+              val: s.falsePositiveRate !== null && s.falsePositiveRate !== undefined ? fmtPct(s.falsePositiveRate) : '—',
+              lbl: 'False Positive (' + (s.withdrawnCount || 0) + ' withdrawn · ' + (s.verifyDroppedTotal || 0) + ' dropped)'
+            },
+            {
+              val: unnecRate !== null ? fmtPct(unnecRate) : String(unnecCount || 0),
+              lbl: 'Unnecessary Blocking (' + (unnecCount || 0) + ' downgraded)'
+            },
             {
               val: String(s.verifyDroppedTotal || 0),
               lbl: s.verifyDropRate !== null && s.verifyDropRate !== undefined
                 ? ('Verifier dropped (' + fmtPct(s.verifyDropRate) + ')')
                 : 'Verifier dropped'
-            },
-            {
-              val: String(s.verifyDowngradedTotal || 0),
-              lbl: s.verifyDowngradeRate !== null && s.verifyDowngradeRate !== undefined
-                ? ('Downgraded (' + fmtPct(s.verifyDowngradeRate) + ')')
-                : 'Downgraded'
-            },
-            {
-              val: s.falsePositiveRate !== null && s.falsePositiveRate !== undefined ? fmtPct(s.falsePositiveRate) : '—',
-              lbl: 'Withdrawn FP (' + (s.withdrawnCount || 0) + ')'
             },
             {
               val: String(s.mergedWithBlockingCount || 0),
@@ -3028,8 +3030,10 @@ function renderDashboardPage(payload: {
             box.className = 'an-signal-stat';
             var v = document.createElement('div');
             v.className = 'an-signal-val';
+            if (idx === 0 && s.falsePositiveRate !== null && s.falsePositiveRate >= 0.2) v.style.color = 'var(--warn)';
+            if (idx === 1 && unnecRate !== null && unnecRate >= 0.25) v.style.color = 'var(--warn)';
+            if (idx === 2 && (s.verifyDroppedTotal || 0) > 0) v.style.color = 'var(--ok)';
             if (idx === 3 && (s.mergedWithBlockingCount || 0) > 0) v.style.color = 'var(--danger)';
-            if (idx === 0 && (s.verifyDroppedTotal || 0) > 0) v.style.color = 'var(--ok)';
             v.textContent = it.val;
             var l = document.createElement('div');
             l.className = 'an-signal-lbl';
@@ -3809,6 +3813,25 @@ function renderDashboardPage(payload: {
           footEl.textContent = 'Not enough recurring findings yet — showing baseline template.';
         }
         codeEl.textContent = analyticsState.ruleTab === 'agents' ? (rs.agentsMarkdown || '') : (rs.reviewBotYaml || '');
+        var prBtn = document.getElementById('btn-an-create-rule-pr');
+        var selectedRepo = analyticsState.repo || '';
+        if (prBtn) {
+          prBtn.disabled = !selectedRepo;
+          prBtn.title = selectedRepo
+            ? ('Open a PR on ' + selectedRepo + ' with this ' + (analyticsState.ruleTab === 'agents' ? 'AGENTS.md checklist' : '.github/review-bot.yml'))
+            : 'Select a specific repository filter above to open a Rule PR';
+        }
+        var linkEl = document.getElementById('an-rule-pr-link');
+        if (linkEl) {
+          var last = analyticsState.lastRulePr;
+          if (last && last.repo === selectedRepo && last.tab === analyticsState.ruleTab) {
+            linkEl.href = last.prUrl;
+            linkEl.textContent = 'PR #' + last.prNumber + ' (' + last.path + ') →';
+            linkEl.classList.remove('hidden');
+          } else {
+            linkEl.classList.add('hidden');
+          }
+        }
       }
 
       function renderAnalyticsDigest(dd) {
@@ -3948,6 +3971,46 @@ function renderDashboardPage(payload: {
         var rs = analyticsState.data && analyticsState.data.ruleSuggestions;
         var text = rs ? (analyticsState.ruleTab === 'agents' ? rs.agentsMarkdown : rs.reviewBotYaml) : '';
         copyTextWithFeedback(document.getElementById('btn-an-copy-rule'), text);
+      });
+
+      document.getElementById('btn-an-create-rule-pr').addEventListener('click', async function () {
+        var repo = analyticsState.repo || '';
+        if (!repo) {
+          showBanner('Select a specific repository filter first to open a Rule PR.', true);
+          return;
+        }
+        var btn = document.getElementById('btn-an-create-rule-pr');
+        var linkEl = document.getElementById('an-rule-pr-link');
+        btn.disabled = true;
+        var prevText = btn.textContent;
+        btn.textContent = 'Creating PR…';
+        try {
+          var data = await apiPost('/admin/api/analytics/rule-pr', {
+            repo: repo,
+            target: analyticsState.ruleTab === 'agents' ? 'agents' : 'yaml',
+            days: analyticsState.days
+          });
+          if (data && data.prUrl) {
+            analyticsState.lastRulePr = {
+              repo: repo,
+              tab: analyticsState.ruleTab,
+              prUrl: data.prUrl,
+              prNumber: data.prNumber,
+              path: data.path || ''
+            };
+            if (linkEl) {
+              linkEl.href = data.prUrl;
+              linkEl.textContent = 'PR #' + data.prNumber + ' (' + (data.path || '') + ') →';
+              linkEl.classList.remove('hidden');
+            }
+          }
+          showBanner('Opened Rule PR #' + (data.prNumber || '') + ' on ' + repo + ' (' + (data.path || '') + ').', false);
+        } catch (err) {
+          showBanner(err.message, true);
+        } finally {
+          btn.textContent = prevText;
+          btn.disabled = !analyticsState.repo;
+        }
       });
 
       document.getElementById('btn-an-copy-digest').addEventListener('click', function () {
@@ -4637,7 +4700,8 @@ export async function handleAdmin(
     path === '/admin/api/reset' ||
     path === '/admin/api/reconcile' ||
     path === '/admin/api/analytics/backfill' ||
-    path === '/admin/api/analytics/digest'
+    path === '/admin/api/analytics/digest' ||
+    path === '/admin/api/analytics/rule-pr'
   ) {
     if (req.method !== 'POST') return jsonResponse({ error: 'method not allowed' }, 405);
     if (!checkSameOrigin(req, url)) return jsonResponse({ error: 'cross-origin request blocked' }, 403);
@@ -4651,7 +4715,8 @@ export async function handleAdmin(
       path === '/admin/api/models' ||
       path === '/admin/api/verify-http-runner' ||
       path === '/admin/api/analytics/backfill' ||
-      path === '/admin/api/analytics/digest'
+      path === '/admin/api/analytics/digest' ||
+      path === '/admin/api/analytics/rule-pr'
     ) {
       try {
         const parsed = await req.json();
@@ -4736,6 +4801,29 @@ export async function handleAdmin(
       const text = await bfRes.text();
       return new Response(text, {
         status: bfRes.status,
+        headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
+      });
+    }
+
+    if (path === '/admin/api/analytics/rule-pr') {
+      const repo = typeof bodyObj.repo === 'string' ? bodyObj.repo.trim() : '';
+      if (!repo) {
+        return jsonResponse({ error: 'repo is required' }, 400);
+      }
+      const target = bodyObj.target === 'agents' ? 'agents' : 'yaml';
+      const rawDays = bodyObj.days !== undefined ? Number(bodyObj.days) : 30;
+      if (!Number.isFinite(rawDays) || rawDays < 0 || rawDays > 365) {
+        return jsonResponse({ error: 'days must be an integer between 0 and 365' }, 400);
+      }
+      const days = Math.round(rawDays);
+      const prRes = await hub.fetch('https://hub/admin/analytics/rule-pr', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ repo, target, days }),
+      });
+      const text = await prRes.text();
+      return new Response(text, {
+        status: prRes.status,
         headers: securityHeaders({ 'content-type': 'application/json; charset=utf-8' }),
       });
     }
