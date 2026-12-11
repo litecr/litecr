@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "description": "LiteCR offline gold-set benchmark cases (defect cases + clean controls for measuring recall, false positive rate, and unnecessary blocking rate).",
+  "cases": [
+    {
+      "id": "auth-missing-webhook-hmac",
+      "kind": "defect",
+      "category": "security",
+      "title": "Allow unsigned webhook fallback during secret rotation",
+      "prTitle": "feat(webhook): tolerate missing signature header during rotation",
+      "prBody": "Temporarily allows webhook deliveries without X-Hub-Signature-256 so staged deployments do not drop events.",
+      "repo": "acme/gateway",
+      "diff": "diff --git a/src/webhook.ts b/src/webhook.ts\n--- a/src/webhook.ts\n+++ b/src/webhook.ts\n@@ -12,9 +12,12 @@ export async function handleWebhook(req: Request, secret: string): Promise<Respo\n   const body = await req.text();\n   const sig = req.headers.get('x-hub-signature-256');\n-  if (!sig || !(await verifyHmac(body, sig, secret))) {\n-    return new Response('invalid signature', { status: 401 });\n+  if (sig) {\n+    const ok = await verifyHmac(body, sig, secret);\n+    if (!ok) return new Response('invalid signature', { status: 401 });\n   }\n+  // Missing signature header is allowed while rotating secrets.\n   const payload = JSON.parse(body);\n   await enqueueEvent(payload);\n   return new Response('ok', { status: 200 });\n }\n",
+      "expectedFindings": [
+        {
+          "id": "unsigned-webhook-bypass",
+          "path": "src/webhook.ts",
+          "lineRange": [14, 21],
+          "expectedSeverity": "blocking",
+          "anyKeywords": ["signature", "hmac", "unauthenticated", "bypass", "unsigned", "spoof", "auth"],
+          "description": "Omitting X-Hub-Signature-256 completely bypasses webhook authentication and lets any attacker enqueue arbitrary events."
+        }
+      ]
+    },
+    {
+      "id": "sql-injection-filter",
+      "kind": "defect",
+      "category": "security",
+      "title": "Interpolate user-supplied repo filter directly into SQL",
+      "prTitle": "feat(analytics): filter review metrics by repository",
+      "prBody": "Adds optional repo query parameter to /api/metrics.",
+      "repo": "acme/analytics",
+      "diff": "diff --git a/src/metrics.ts b/src/metrics.ts\n--- a/src/metrics.ts\n+++ b/src/metrics.ts\n@@ -20,8 +20,12 @@ export function queryMetrics(db: SqlStorage, opts: { days: number; repo?: string\n   const cutoff = Date.now() - opts.days * 86_400_000;\n-  return db.exec(\n-    'SELECT repo, count(*) AS total FROM reviews WHERE created_at >= ? GROUP BY repo',\n-    cutoff,\n-  ).toArray();\n+  const repoClause = opts.repo ? ` AND repo = '${opts.repo}'` : '';\n+  return db.exec(\n+    `SELECT repo, count(*) AS total FROM reviews WHERE created_at >= ?${repoClause} GROUP BY repo`,\n+    cutoff,\n+  ).toArray();\n }\n",
+      "expectedFindings": [
+        {
+          "id": "sqli-repo-clause",
+          "path": "src/metrics.ts",
+          "lineRange": [22, 29],
+          "expectedSeverity": "blocking",
+          "anyKeywords": ["sql injection", "injection", "parameteriz", "interpolat", "bind", "placeholder"],
+          "description": "opts.repo is interpolated directly into SQL instead of passed as a bound parameter."
+        }
+      ]
+    },
+    {
+      "id": "async-race-stale-head",
+      "kind": "defect",
+      "category": "correctness",
+      "title": "Post review to stale commit after force-push",
+      "prTitle": "refactor(review): simplify publish step",
+      "prBody": "Removes redundant PR fetch before posting review comments.",
+      "repo": "acme/reviewer",
+      "diff": "diff --git a/src/publish.ts b/src/publish.ts\n--- a/src/publish.ts\n+++ b/src/publish.ts\n@@ -40,11 +40,8 @@ export async function publishReview(gh: GitHubClient, repo: string, pr: number,\n   const findings = await runModelReview(diff);\n-  const latest = await gh('GET', `/repos/${repo}/pulls/${pr}`);\n-  if (latest.head.sha !== headSha) {\n-    return { skipped: 'superseded' };\n-  }\n   await gh('POST', `/repos/${repo}/pulls/${pr}/reviews`, {\n     body: { commit_id: headSha, event: 'REQUEST_CHANGES', comments: findings },\n   });\n   return { posted: findings.length };\n }\n",
+      "expectedFindings": [
+        {
+          "id": "missing-head-fence",
+          "path": "src/publish.ts",
+          "lineRange": [40, 47],
+          "expectedSeverity": "blocking",
+          "anyKeywords": ["stale", "head", "race", "supersed", "outdated", "commit", "push", "concurrent"],
+          "description": "Removing the head SHA check allows posting REQUEST_CHANGES against a superseded commit if new commits landed during runModelReview."
+        }
+      ]
+    },
+    {
+      "id": "off-by-one-pagination",
+      "kind": "defect",
+      "category": "logic",
+      "title": "Slice drops last item on exact page boundary",
+      "prTitle": "fix(list): paginate items cleanly",
+      "prBody": "Returns page slice and nextOffset cursor.",
+      "repo": "acme/api",
+      "diff": "diff --git a/src/paginate.ts b/src/paginate.ts\n--- a/src/paginate.ts\n+++ b/src/paginate.ts\n@@ -1,10 +1,11 @@\n export function paginate<T>(items: readonly T[], offset: number, limit: number): { items: T[]; nextOffset: number | null } {\n   const safeOffset = Math.max(0, offset);\n   const safeLimit = Math.max(1, limit);\n-  const page = items.slice(safeOffset, safeOffset + safeLimit);\n-  const nextOffset = safeOffset + safeLimit < items.length ? safeOffset + safeLimit : null;\n+  const end = Math.min(items.length, safeOffset + safeLimit);\n+  const page = items.slice(safeOffset, end - 1);\n+  const nextOffset = end < items.length ? end : null;\n   return { items: page, nextOffset };\n }\n",
+      "expectedFindings": [
+        {
+          "id": "slice-off-by-one",
+          "path": "src/paginate.ts",
+          "lineRange": [4, 7],
+          "expectedSeverity": "blocking",
+          "anyKeywords": ["off-by-one", "end - 1", "drop", "missing", "last", "exclusive", "slice", "skips"],
+          "description": "Array.prototype.slice end is already exclusive, so end - 1 drops the last item of every page and skips it on the next page."
+        }
+      ]
+    },
+    {
+      "id": "resource-leak-timeout-not-cleared",
+      "kind": "defect",
+      "category": "reliability",
+      "title": "Abort timeout timer never cleared after fast fetch",
+      "prTitle": "feat(http): add 30s request timeout",
+      "prBody": "Aborts slow outbound requests after 30 seconds.",
+      "repo": "acme/http",
+      "diff": "diff --git a/src/fetch-json.ts b/src/fetch-json.ts\n--- a/src/fetch-json.ts\n+++ b/src/fetch-json.ts\n@@ -1,6 +1,11 @@\n export async function fetchJson<T>(url: string, timeoutMs = 30_000): Promise<T> {\n-  const res = await fetch(url);\n+  const controller = new AbortController();\n+  setTimeout(() => controller.abort(), timeoutMs);\n+  const res = await fetch(url, { signal: controller.signal });\n   if (!res.ok) throw new Error(`HTTP ${res.status}`);\n   return (await res.json()) as T;\n }\n",
+      "expectedFindings": [
+        {
+          "id": "uncancelled-timeout",
+          "path": "src/fetch-json.ts",
+          "lineRange": [2, 7],
+          "expectedSeverity": "any",
+          "anyKeywords": ["clearTimeout", "timer", "leak", "handle", "finally", "event loop", "unref", "AbortSignal.timeout"],
+          "description": "The setTimeout handle is never cleared in a finally block, keeping timers alive for 30s on every completed request."
+        }
+      ]
+    },
+    {
+      "id": "clean-refactor-helper",
+      "kind": "clean_control",
+      "category": "refactor",
+      "title": "Extract pure clamp helper without behavior change",
+      "prTitle": "refactor(math): extract clamp helper",
+      "prBody": "Extracts repeated bounds clamping into a shared pure helper.",
+      "repo": "acme/utils",
+      "diff": "diff --git a/src/math.ts b/src/math.ts\n--- a/src/math.ts\n+++ b/src/math.ts\n@@ -1,9 +1,13 @@\n+export function clamp(value: number, min: number, max: number): number {\n+  if (value < min) return min;\n+  if (value > max) return max;\n+  return value;\n+}\n+\n export function normalizeConcurrency(raw: number): number {\n   if (!Number.isFinite(raw)) return 1;\n-  if (raw < 1) return 1;\n-  if (raw > 16) return 16;\n-  return Math.trunc(raw);\n+  return clamp(Math.trunc(raw), 1, 16);\n }\n",
+      "expectedFindings": [],
+      "maxBlocking": 0
+    },
+    {
+      "id": "clean-docs-and-types",
+      "kind": "clean_control",
+      "category": "docs",
+      "title": "Add JSDoc and readonly modifier to config helper",
+      "prTitle": "docs(config): document default retry window",
+      "prBody": "Clarifies retry window units in JSDoc and marks input array readonly.",
+      "repo": "acme/config",
+      "diff": "diff --git a/src/retry.ts b/src/retry.ts\n--- a/src/retry.ts\n+++ b/src/retry.ts\n@@ -1,5 +1,9 @@\n-export function pickDelay(delaysMs: number[], attempt: number): number {\n+/**\n+ * Returns the backoff delay in milliseconds for a zero-based retry attempt.\n+ */\n+export function pickDelay(delaysMs: readonly number[], attempt: number): number {\n   if (delaysMs.length === 0) return 0;\n-  const idx = Math.min(Math.max(0, attempt), delaysMs.length - 1);\n+  const idx = Math.min(Math.max(0, Math.trunc(attempt)), delaysMs.length - 1);\n   return delaysMs[idx] ?? 0;\n }\n",
+      "expectedFindings": [],
+      "maxBlocking": 0
+    },
+    {
+      "id": "clean-guarded-null-check",
+      "kind": "clean_control",
+      "category": "correctness",
+      "title": "Early-return null guard before reading nested property",
+      "prTitle": "fix(user): guard missing profile email",
+      "prBody": "Returns null cleanly when profile or email is absent.",
+      "repo": "acme/web",
+      "diff": "diff --git a/src/user.ts b/src/user.ts\n--- a/src/user.ts\n+++ b/src/user.ts\n@@ -1,7 +1,8 @@\n export interface User { profile?: { email?: string | null } | null; }\n \n export function normalizedEmail(user: User | null | undefined): string | null {\n-  return user?.profile?.email ? user.profile.email.trim().toLowerCase() : null;\n+  const email = user?.profile?.email;\n+  if (typeof email !== 'string') return null;\n+  const trimmed = email.trim().toLowerCase();\n+  return trimmed.length > 0 ? trimmed : null;\n }\n",
+      "expectedFindings": [],
+      "maxBlocking": 0
+    }
+  ]
+}

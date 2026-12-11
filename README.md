@@ -293,6 +293,9 @@ or build locally (`docker build -t litecr .`) or run with Node 22.18+ and git 2.
 npm run typecheck     # strict TypeScript checks (Node + Cloudflare Worker, zero-build)
 npm test              # unit tests: the review core against a fake GitHub and a local git remote
 npm run test:e2e      # the Worker under wrangler dev, a self-hosted runner, and cascade fallback, end to end
+npm run eval -- --dry-run                                        # validate offline gold-set benchmark (eval/cases.json)
+npm run eval -- --runs 2 --verify blocking --out eval-base.json  # benchmark model + verifier and save scorecard
+npm run eval -- --compare eval-base.json                         # compare against baseline (exits 2 on regression)
 ```
 
 ## License
