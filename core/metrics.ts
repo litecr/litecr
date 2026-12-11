@@ -384,6 +384,7 @@ export interface AnalyticsModelRow {
   totalEstCostUsd: number | null;
   verifyDropRate: number | null;
   falsePositiveRate: number | null;
+  unnecessaryBlockingRate?: number | null;
 }
 
 export interface AnalyticsHotspotRow {
@@ -459,6 +460,8 @@ export interface AnalyticsSummary {
   verifyCheckedTotal: number;
   verifyDropRate: number | null;
   verifyDowngradeRate: number | null;
+  unnecessaryBlockingCount?: number;
+  unnecessaryBlockingRate?: number | null;
   mergedWithBlockingCount: number;
   mergedWithBlockingRate: number | null;
   avgComplexity: number;
@@ -1011,6 +1014,18 @@ export function buildTuningHints(args: {
       title: `Elevated false-positive withdrawal rate (${pct}%)`,
       detail: `${summary.withdrawnCount} finding${summary.withdrawnCount === 1 ? '' : 's'} were withdrawn on follow-up rounds. Enable full verifier cross-checking or add repo-specific boundaries in .github/review-bot.yml.`,
       configSnippet: `verify: all\npath_instructions:\n  - path: "**"\n    instructions: |\n      Only flag high-confidence bugs and regressions; skip stylistic nits.`,
+    });
+  }
+
+  const unnecCount = summary.unnecessaryBlockingCount ?? summary.verifyDowngradedTotal;
+  const unnecRate = summary.unnecessaryBlockingRate ?? null;
+  if (unnecRate !== null && unnecRate >= 0.25 && unnecCount >= 3) {
+    const pct = Math.round(unnecRate * 100);
+    hints.push({
+      level: 'warn',
+      title: `Elevated unnecessary blocking rate (${pct}%)`,
+      detail: `${unnecCount} proposed blocker${unnecCount === 1 ? '' : 's'} were downgraded to non-blocking notes (over-stated severity rather than false claims). Keep verify: blocking enabled and calibrate severity boundaries in .github/review-bot.yml.`,
+      configSnippet: `verify: blocking\npath_instructions:\n  - path: "**"\n    instructions: |\n      Reserve blocking severity for concrete merge-stoppers (security, data loss, crashes); use non-blocking notes for defense-in-depth or low-impact edge cases.`,
     });
   }
 
@@ -1802,8 +1817,10 @@ export function buildRuleSuggestions(args: {
     });
   }
 
-  // 4. Verifier mode recommendation.
+  // 4. Verifier mode & severity calibration recommendation.
   let verifyMode: 'all' | null = null;
+  const unnecCount = summary.unnecessaryBlockingCount ?? summary.verifyDowngradedTotal;
+  const unnecRate = summary.unnecessaryBlockingRate ?? null;
   if (summary.falsePositiveRate !== null && summary.falsePositiveRate >= 0.18 && summary.withdrawnCount >= 2) {
     verifyMode = 'all';
     rules.push({
@@ -1811,6 +1828,14 @@ export function buildRuleSuggestions(args: {
       path: 'verify: all',
       summary: 'Enable independent verifier across all findings',
       evidence: `${Math.round(summary.falsePositiveRate * 100)}% withdrawal rate (${summary.withdrawnCount} withdrawn)`,
+    });
+  } else if (unnecRate !== null && unnecRate >= 0.25 && unnecCount >= 2) {
+    verifyMode = 'all';
+    rules.push({
+      kind: 'verify',
+      path: 'severity',
+      summary: 'Reserve blocking severity for concrete merge-stoppers',
+      evidence: `${Math.round(unnecRate * 100)}% unnecessary blocking (${unnecCount} downgraded to notes)`,
     });
   } else if (summary.verifyDroppedTotal + summary.verifyDowngradedTotal >= 2) {
     verifyMode = 'all';

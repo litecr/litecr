@@ -2,6 +2,7 @@
 // self-hosted runners' WebSockets, and reconciles against GitHub so no head goes unreviewed.
 import { DurableObject } from 'cloudflare:workers';
 import { GitHubApp } from './github.ts';
+import { createGuardrailRulePr, RulePrError, type GuardrailTarget } from './rule-pr.ts';
 import {
   buildProvider,
   InWorker,
@@ -1026,6 +1027,41 @@ export class Hub extends DurableObject<WorkerEnv> {
         return Response.json({ ok: true, ...res });
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+      }
+    }
+    if (p === '/admin/analytics/rule-pr' && req.method === 'POST') {
+      let body: { repo?: string; target?: string; days?: number } = {};
+      try { body = await req.json<typeof body>(); } catch {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      const repo = typeof body?.repo === 'string' ? body.repo.trim() : '';
+      const target: GuardrailTarget = body?.target === 'agents' ? 'agents' : 'yaml';
+      const rawDays = body?.days !== undefined ? Number(body.days) : 30;
+      const days = Number.isFinite(rawDays) && rawDays >= 0 ? Math.min(365, Math.round(rawDays)) : 30;
+      if (!repo) {
+        return Response.json({ error: 'repo is required (select a specific repository first)' }, { status: 400 });
+      }
+      try {
+        const analytics = queryAnalytics(this.sql, { days, repo });
+        const content = target === 'agents'
+          ? analytics.ruleSuggestions.agentsMarkdown
+          : analytics.ruleSuggestions.reviewBotYaml;
+        const result = await createGuardrailRulePr({
+          app: this.app,
+          repo,
+          target,
+          content,
+          rules: analytics.ruleSuggestions.rules,
+          days,
+          policy: this.cfg.allowedOwners,
+          resolveAppOwner: () => this.resolveAppOwner(),
+        });
+        return Response.json({ ok: true, ...result });
+      } catch (err) {
+        if (err instanceof RulePrError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 502 });
       }
     }
     if (p === '/admin/auth-config' && req.method === 'GET') {
