@@ -22,6 +22,8 @@ export interface EvalCase {
   prBody?: string;
   repo?: string;
   diff?: string;
+  /** Optional multi-file checkout fixture (repo-relative path -> PR head content) for agent-mode eval. */
+  files?: Record<string, string>;
   /** Optional public GitHub commit-pair source (fetched on demand when diff is omitted). */
   github?: {
     repo: string;
@@ -132,6 +134,23 @@ export function validateDataset(raw: unknown): EvalCaseDataset {
     const kind = c.kind === 'clean_control' ? 'clean_control' : c.kind === 'defect' ? 'defect' : null;
     if (!kind) throw new Error(`eval case "${id}" has invalid kind: ${String(c.kind)}`);
     const diff = typeof c.diff === 'string' ? c.diff : undefined;
+    let files: Record<string, string> | undefined;
+    if (c.files !== undefined) {
+      if (!c.files || typeof c.files !== 'object' || Array.isArray(c.files)) {
+        throw new Error(`eval case "${id}" files must be an object mapping relative paths to strings`);
+      }
+      files = {};
+      for (const [rel, content] of Object.entries(c.files as Record<string, unknown>)) {
+        const clean = rel.replace(/\\/g, '/').trim();
+        if (!clean || clean.startsWith('/') || /^[a-zA-Z]:/.test(clean) || clean.split('/').includes('..')) {
+          throw new Error(`eval case "${id}" has unsafe fixture path: ${rel}`);
+        }
+        if (typeof content !== 'string') {
+          throw new Error(`eval case "${id}" fixture "${rel}" must have string content`);
+        }
+        files[clean] = content;
+      }
+    }
     const github = c.github && typeof c.github === 'object' ? (c.github as EvalCase['github']) : undefined;
     if (!diff && !github) throw new Error(`eval case "${id}" must provide either "diff" or "github"`);
     if (github && (!github.repo || !github.baseSha || !github.headSha)) {
@@ -155,6 +174,7 @@ export function validateDataset(raw: unknown): EvalCaseDataset {
       prBody: typeof c.prBody === 'string' ? c.prBody : undefined,
       repo: typeof c.repo === 'string' ? c.repo : undefined,
       diff,
+      files,
       github,
       expectedFindings,
       maxBlocking: typeof c.maxBlocking === 'number' ? c.maxBlocking : undefined,

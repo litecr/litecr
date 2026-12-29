@@ -79,6 +79,53 @@ export interface PromptPullRequest {
   body?: string | null;
 }
 
+export function formatDiffStat(diff: string, maxFiles = 60): string {
+  if (!diff || !diff.trim()) return '';
+  const files: Array<{ path: string; added: number; deleted: number }> = [];
+  let current: { path: string; added: number; deleted: number } | null = null;
+  let inHunk = false;
+
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      inHunk = false;
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      const rawPath = m ? m[2]!.replace(/^"|"$/g, '') : '';
+      current = { path: rawPath, added: 0, deleted: 0 };
+      files.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (!inHunk && line.startsWith('+++ ')) {
+      const rest = line.slice(4).split('\t')[0]!.trim().replace(/^"|"$/g, '');
+      if (rest !== '/dev/null') current.path = rest.startsWith('b/') ? rest.slice(2) : rest;
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith('+')) current.added++;
+    else if (line.startsWith('-')) current.deleted++;
+  }
+
+  const valid = files.filter(f => f.path);
+  if (!valid.length) return '';
+  let totalAdded = 0;
+  let totalDeleted = 0;
+  for (const f of valid) {
+    totalAdded += f.added;
+    totalDeleted += f.deleted;
+  }
+  const shown = valid.slice(0, Math.max(1, maxFiles));
+  const lines = shown.map(f => `- ${f.path} (+${f.added} / -${f.deleted})`);
+  if (valid.length > shown.length) {
+    lines.push(`- ... and ${valid.length - shown.length} more file(s)`);
+  }
+  lines.push(`Total: ${valid.length} file${valid.length === 1 ? '' : 's'} (+${totalAdded} / -${totalDeleted})`);
+  return lines.join('\n');
+}
+
 export interface BuildPromptArgs {
   bot: string;
   repo: string;
@@ -87,6 +134,7 @@ export interface BuildPromptArgs {
   head: string;
   diffFile?: string;
   shardNote?: string;
+  diffStat?: string;
   previous?: string;
   pathInstructions?: string;
   linkedIssues?: string;
@@ -102,6 +150,7 @@ export function buildPrompt({
   head,
   diffFile = DIFF_FILE,
   shardNote = '',
+  diffStat = '',
   previous = '',
   pathInstructions = '',
   linkedIssues = '',
@@ -109,13 +158,14 @@ export function buildPrompt({
   excludedFiles = 0,
 }: BuildPromptArgs): string {
   const excludedNote = excludedFiles ? ` (${excludedFiles} file${excludedFiles === 1 ? '' : 's'} excluded by .github/review-bot.yml path_filters)` : '';
+  const diffStatBlock = diffStat ? `\nChanged files summary:\n${diffStat}\n` : '';
   return `You are ${bot}, an automated code reviewer for GitHub pull request ${repo}#${pr.number}: "${pr.title}".
 The working directory is a checkout of the PR head (${head}). The PR's changes (\`git diff ${base}...${head}\`) are in
 ${diffFile}${excludedNote} and its commits in ${LOG_FILE}; the files under .pr-review/ are not part of the PR.
 ${shardNote ? '\n' + shardNote + '\n' : ''}
 PR description:
 ${(pr.body || '(none)').slice(0, 6000)}
-${linkedIssues ? '\n' + linkedIssues + '\n' : ''}${failedChecks ? '\n' + failedChecks + '\n' : ''}${pathInstructions ? '\n' + pathInstructions + '\n' : ''}${previous ? '\n' + previous + '\n' : ''}
+${diffStatBlock}${linkedIssues ? '\n' + linkedIssues + '\n' : ''}${failedChecks ? '\n' + failedChecks + '\n' : ''}${pathInstructions ? '\n' + pathInstructions + '\n' : ''}${previous ? '\n' + previous + '\n' : ''}
 Do this:
 1. Read the repository's AGENTS.md / CLAUDE.md / CONTRIBUTING.md / .github/copilot-instructions.md / .github/review-bot.md (root and in directories the PR touches) if present; their rules count${pathInstructions ? ' alongside the path-specific instructions above' : ''}.
 2. Read the full diff (${diffFile})${previous ? ', focusing on what changed since your previous review,' : ''} then read the surrounding code as needed to understand it.${linkedIssues ? ' Check that the changes address the linked issues without missing edge cases or regressions.' : ''}

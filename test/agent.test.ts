@@ -5,9 +5,10 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { createCheckoutTools, resolveInsideWorktree, runAgent } from '../core/agent.ts';
+import { execFileSync } from 'node:child_process';
+import { createCheckoutTools, isAnthropicModel, resolveInsideWorktree, runAgent } from '../core/agent.ts';
 import type { ModelEnv } from '../core/llm.ts';
-import { RESULT_SCHEMA } from '../core/prompt.ts';
+import { buildPrompt, formatDiffStat, RESULT_SCHEMA } from '../core/prompt.ts';
 import { runTask } from '../core/review.ts';
 import { loadConfig } from '../core/config.ts';
 import type { ModelReviewOutput } from '../core/types.ts';
@@ -256,3 +257,154 @@ test('runAgent aborts with timeout error when model stalls past timeoutMs', asyn
     /timed out/,
   );
 });
+
+test('grep_files returns surrounding context_lines for both literal and regex search', async t => {
+  const fx = makeFixtureRepo();
+  t.after(fx.cleanup);
+  fs.writeFileSync(
+    path.join(fx.root, 'src', 'ctx.ts'),
+    ['line1', 'line2', 'const targetValue = 42;', 'line4', 'line5'].join('\n') + '\n',
+  );
+  const tools = createCheckoutTools(fx.root);
+  const lit = await tools.grep_files.execute!({ query: 'targetValue', context_lines: 1 }, {} as never) as {
+    matches: Array<{ path: string; line: number; text: string; context?: string[] }>;
+  };
+  assert.equal(lit.matches.length, 1);
+  assert.equal(lit.matches[0]?.line, 3);
+  assert.deepEqual(lit.matches[0]?.context, ['2 | line2', '3 | const targetValue = 42;', '4 | line4']);
+
+  const re = await tools.grep_files.execute!({ query: 'target[A-Z]\\w+', is_regex: true, context_lines: 2 }, {} as never) as {
+    matches: Array<{ path: string; line: number; text: string; context?: string[] }>;
+  };
+  assert.equal(re.matches.length, 1);
+  assert.equal(re.matches[0]?.context?.length, 5);
+
+  const noCtx = await tools.grep_files.execute!({ query: 'targetValue' }, {} as never) as {
+    matches: Array<{ context?: string[] }>;
+  };
+  assert.equal(noCtx.matches[0]?.context, undefined);
+});
+
+test('file_history returns recent commits for tracked files and rejects escapes/.pr-review', async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'prb-hist-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const sh = (...args: string[]) => execFileSync('git', args, { cwd: base, stdio: 'pipe' });
+  sh('init');
+  sh('config', 'core.autocrlf', 'false');
+  sh('config', 'user.email', 'dev@example.com');
+  sh('config', 'user.name', 'Dev');
+  fs.mkdirSync(path.join(base, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(base, '.pr-review'), { recursive: true });
+  fs.writeFileSync(path.join(base, '.pr-review', 'changes.diff'), 'diff\n');
+  fs.writeFileSync(path.join(base, 'src', 'a.ts'), 'export const v = 1;\n');
+  sh('add', 'src/a.ts');
+  sh('commit', '-m', 'initial version');
+  fs.writeFileSync(path.join(base, 'src', 'a.ts'), 'export const v = 2;\n');
+  sh('add', 'src/a.ts');
+  sh('commit', '-m', 'fix off-by-one bug');
+
+  const tools = createCheckoutTools(base);
+  const res = await tools.file_history.execute!({ path: 'src/a.ts', max_commits: 5 }, {} as never) as {
+    commits: Array<{ sha: string; author: string; subject: string }>;
+  };
+  assert.equal(res.commits.length, 2);
+  assert.equal(res.commits[0]?.subject, 'fix off-by-one bug');
+  assert.equal(res.commits[1]?.subject, 'initial version');
+
+  const blockedPr = await tools.file_history.execute!({ path: '.pr-review/changes.diff' }, {} as never) as { error?: string };
+  assert.match(String(blockedPr.error || ''), /cannot read git history/);
+  const blockedEscape = await tools.file_history.execute!({ path: '../outside.txt' }, {} as never) as { error?: string };
+  assert.match(String(blockedEscape.error || ''), /escapes repository root/);
+});
+
+test('formatDiffStat summarizes file counts and buildPrompt injects Changed files summary', () => {
+  const diff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,2 +1,3 @@',
+    ' const a = 1;',
+    '-const b = 2;',
+    '+const b = 3;',
+    '+const c = 4;',
+    'diff --git a/src/b.ts b/src/b.ts',
+    '--- a/src/b.ts',
+    '+++ b/src/b.ts',
+    '@@ -1 +1 @@',
+    '-old',
+    '---',
+    '+new',
+    '+++count;',
+  ].join('\n');
+  const stat = formatDiffStat(diff);
+  assert.match(stat, /- src\/a\.ts \(\+2 \/ -1\)/);
+  assert.match(stat, /- src\/b\.ts \(\+2 \/ -2\)/);
+  assert.match(stat, /Total: 2 files \(\+4 \/ -3\)/);
+
+  const prompt = buildPrompt({
+    bot: 'sayu-bot',
+    repo: 'acme/app',
+    pr: { number: 7, title: 'Test PR', body: 'desc' },
+    base: 'aaa',
+    head: 'bbb',
+    diffStat: stat,
+  });
+  assert.match(prompt, /Changed files summary:\n- src\/a\.ts/);
+});
+
+test('runAgent sends Anthropic ephemeral cache_control on system and initial user message', async t => {
+  assert.equal(isAnthropicModel('anthropic:claude-sonnet-4-6'), true);
+  assert.equal(isAnthropicModel('claude-sonnet-4-6'), true);
+  assert.equal(isAnthropicModel('openai:gpt-5'), false);
+  assert.equal(isAnthropicModel(''), false);
+
+  const fx = makeFixtureRepo();
+  t.after(fx.cleanup);
+  let capturedBody: Record<string, unknown> | null = null;
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    capturedBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'msg_cache',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-test',
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          summary: 'Clean.',
+          comments: [],
+          previous: [],
+          validation: 'Read diff.',
+          complexity: 1,
+          review_minutes: 2,
+        }),
+      }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 10 },
+    }));
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  t.after(() => server.close());
+  const port = (server.address() as AddressInfo).port;
+
+  await runAgent<ModelReviewOutput>({
+    cwd: fx.root,
+    env: { ANTHROPIC_API_KEY: 'k', ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` },
+    model: 'anthropic:claude-test',
+    prompt: 'review this PR',
+    schema: RESULT_SCHEMA,
+    timeoutMs: 10_000,
+    maxSteps: 2,
+  });
+
+  const body = capturedBody as {
+    system?: Array<{ cache_control?: { type?: string } }>;
+    messages?: Array<{ content?: Array<{ cache_control?: { type?: string } }> }>;
+  } | null;
+  assert.equal(body?.system?.[0]?.cache_control?.type, 'ephemeral');
+  assert.equal(body?.messages?.[0]?.content?.[0]?.cache_control?.type, 'ephemeral');
+});
+

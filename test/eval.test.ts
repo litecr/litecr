@@ -123,6 +123,9 @@ test('scoreCase and scoreSuite compute union/mean/strict recall, FP rate, unnece
   assert.match(txt, /Unnecessary Blocking Rate:/);
 });
 
+import { materializeCaseCheckout, parseEvalArgs } from '../eval/run.ts';
+import { DIFF_FILE, LOG_FILE } from '../core/prompt.ts';
+
 test('eval/run.ts --dry-run executes end-to-end and outputs Grade A scorecard', () => {
   const out = execFileSync(process.execPath, ['eval/run.ts', '--dry-run', '--runs', '2'], {
     encoding: 'utf8',
@@ -130,4 +133,43 @@ test('eval/run.ts --dry-run executes end-to-end and outputs Grade A scorecard', 
   assert.match(out, /Grade A/);
   assert.match(out, /Union Recall:\s+100\.0%/);
   assert.match(out, /Clean Control Pass Rate:\s+100\.0%/);
+});
+
+test('multi-file checkout fixtures validate, materialize safely, and reject path traversal', () => {
+  const raw = JSON.parse(fs.readFileSync(path.resolve('eval/cases.json'), 'utf8'));
+  const dataset = validateDataset(raw);
+  const multifile = dataset.cases.filter(c => c.files && Object.keys(c.files).length > 0);
+  assert.ok(multifile.length >= 3, 'expected at least 3 multi-file checkout cases');
+
+  const sample = multifile[0]!;
+  const mat = materializeCaseCheckout(sample, sample.diff!);
+  try {
+    assert.ok(fs.existsSync(path.join(mat.dir, DIFF_FILE)));
+    assert.ok(fs.existsSync(path.join(mat.dir, LOG_FILE)));
+    for (const rel of Object.keys(sample.files!)) {
+      assert.equal(fs.readFileSync(path.join(mat.dir, rel), 'utf8'), sample.files![rel]);
+    }
+  } finally {
+    mat.cleanup();
+  }
+  assert.equal(fs.existsSync(mat.dir), false);
+
+  assert.throws(
+    () => validateDataset({
+      version: 1,
+      cases: [{
+        id: 'bad-path',
+        kind: 'clean_control',
+        category: 'test',
+        title: 'Bad',
+        diff: '@@ -1 +1 @@',
+        files: { '../escape.ts': 'x' },
+        expectedFindings: [],
+      }],
+    }),
+    /unsafe fixture path/,
+  );
+
+  assert.equal(parseEvalArgs(['--mode', 'checkout']).mode, 'checkout');
+  assert.throws(() => parseEvalArgs(['--mode', 'invalid']), /--mode must be/);
 });
