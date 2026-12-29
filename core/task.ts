@@ -158,7 +158,8 @@ export async function prepareReviewContext(
   const [linkedIssues, failedChecks] = await Promise.all([
     loadLinkedIssues(gh, config, task.repo, task.pr, log),
     loadFailedChecks(gh, task.repo, head, {
-      excludeNames: [config.bot, config.botLogin, config.commandBot || ''].filter(Boolean),
+      excludeNames: ['pr-review-bot', config.bot, config.botLogin, config.commandBot || ''].filter(Boolean),
+      waitTimeoutMs: (repoConfig.wait_for_checks ?? 0) * 1000,
       log,
     }),
   ]);

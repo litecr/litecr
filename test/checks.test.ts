@@ -85,3 +85,63 @@ test('loadFailedChecks fails open on 403 or API errors', async () => {
   const failed = await loadFailedChecks(gh, 'acme/app', 'deadbeef');
   assert.deepEqual(failed, []);
 });
+
+test('loadFailedChecks waits for pending non-excluded checks when waitTimeoutMs > 0', async () => {
+  let pollCount = 0;
+  const sleeps: number[] = [];
+  const gh = (async (_method: string, p: string) => {
+    if (p.includes('/check-runs')) {
+      pollCount++;
+      return {
+        check_runs: [
+          {
+            id: 1,
+            name: 'pr-review-bot',
+            status: 'in_progress',
+            conclusion: null,
+          },
+          {
+            id: 2,
+            name: 'ci-test',
+            status: pollCount < 3 ? 'in_progress' : 'completed',
+            conclusion: pollCount < 3 ? null : 'failure',
+            output: { title: 'unit tests failed', summary: '', annotations_count: 0 },
+          },
+        ],
+      };
+    }
+    throw new Error(`unexpected path: ${p}`);
+  }) as unknown as GitHubClient;
+
+  const failed = await loadFailedChecks(gh, 'acme/app', 'deadbeef', {
+    excludeNames: ['pr-review-bot'],
+    waitTimeoutMs: 10_000,
+    pollIntervalMs: 100,
+    sleep: async ms => { sleeps.push(ms); },
+  });
+  assert.equal(pollCount, 3);
+  assert.equal(sleeps.length, 2);
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0]!.name, 'ci-test');
+});
+
+test('loadFailedChecks returns immediately when only excluded check is pending', async () => {
+  let pollCount = 0;
+  const gh = (async () => {
+    pollCount++;
+    return {
+      check_runs: [
+        { id: 1, name: 'pr-review-bot', status: 'in_progress', conclusion: null },
+      ],
+    };
+  }) as unknown as GitHubClient;
+
+  const failed = await loadFailedChecks(gh, 'acme/app', 'deadbeef', {
+    excludeNames: ['pr-review-bot'],
+    waitTimeoutMs: 10_000,
+    pollIntervalMs: 100,
+    sleep: async () => { throw new Error('should not sleep'); },
+  });
+  assert.equal(pollCount, 1);
+  assert.deepEqual(failed, []);
+});

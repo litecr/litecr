@@ -30,8 +30,15 @@ test('parseRepoConfig handles empty, valid, normalized, and invalid YAML', () =>
       verify: null,
       diagram: null,
       goalpost_freeze: true,
+      wait_for_checks: 0,
     });
   }
+
+  assert.equal(parseRepoConfig('wait_for_checks: true').wait_for_checks, 120);
+  assert.equal(parseRepoConfig('wait_for_checks: false').wait_for_checks, 0);
+  assert.equal(parseRepoConfig('wait_for_checks: 45').wait_for_checks, 45);
+  assert.equal(parseRepoConfig('wait_for_checks: 999').wait_for_checks, 300);
+  assert.equal(parseRepoConfig('wait_for_checks: -5').wait_for_checks, 0);
 
   const cfg = parseRepoConfig(`
 auto_review:

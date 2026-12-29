@@ -146,6 +146,7 @@ export interface RepoConfig {
   verify: VerifyMode | null;
   diagram: DiagramMode | null;
   goalpost_freeze?: boolean;
+  wait_for_checks?: number;
 }
 
 export interface CheckAnnotation {

@@ -34,6 +34,7 @@ export const DEFAULT_REPO_CONFIG: Readonly<RepoConfig> = Object.freeze({
   verify: null,
   diagram: null,
   goalpost_freeze: true,
+  wait_for_checks: 0,
 });
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -99,7 +100,17 @@ export function parseRepoConfig(text: unknown): RepoConfig {
   const verify = parseVerifyMode(doc.verify);
   const diagram = parseDiagramMode(doc.diagram);
   const goalpost_freeze = typeof doc.goalpost_freeze === 'boolean' ? doc.goalpost_freeze : true;
-  return { auto_review, path_filters, path_instructions, verify, diagram, goalpost_freeze };
+  const wait_for_checks = parseWaitForChecks(doc.wait_for_checks);
+  return { auto_review, path_filters, path_instructions, verify, diagram, goalpost_freeze, wait_for_checks };
+}
+
+function parseWaitForChecks(v: unknown): number {
+  if (v === true) return 120;
+  if (v === false || v == null) return 0;
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+    return Math.min(300, Math.floor(v));
+  }
+  return 0;
 }
 
 function cloneDefault(): RepoConfig {
@@ -110,6 +121,7 @@ function cloneDefault(): RepoConfig {
     verify: null,
     diagram: null,
     goalpost_freeze: true,
+    wait_for_checks: 0,
   };
 }
 

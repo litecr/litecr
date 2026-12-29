@@ -47,34 +47,72 @@ interface GitHubAnnotationItem {
 export interface LoadFailedChecksOptions {
   /** Check run names to ignore (e.g. the bot's own review check). Case-insensitive. */
   excludeNames?: readonly string[];
+  /** Optional max wait (ms) for in-progress non-excluded check runs to complete before reading failures. */
+  waitTimeoutMs?: number;
+  /** Polling interval (ms) when waiting for in-progress checks (default 5000). */
+  pollIntervalMs?: number;
+  /** Injectable sleep for tests. */
+  sleep?: (ms: number) => Promise<void>;
   log?: LogFn;
 }
 
+const defaultSleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+
 /**
  * Loads completed failing CI check runs and (for up to 3 runs with annotations) their top annotations
- * for `head`. Best-effort: missing permissions (e.g. 403 without checks:read) or transient errors
- * are logged and return [] so reviews never fail because of CI metadata.
+ * for `head`. When `waitTimeoutMs > 0` and non-excluded checks are currently queued/in_progress,
+ * polls until they complete or the timeout expires. Best-effort: failures never block a review.
  */
 export async function loadFailedChecks(
   gh: GitHubClient,
   repo: string,
   head: string,
-  { excludeNames = [], log = () => {} }: LoadFailedChecksOptions = {},
+  {
+    excludeNames = [],
+    waitTimeoutMs = 0,
+    pollIntervalMs = 5000,
+    sleep = defaultSleep,
+    log = () => {},
+  }: LoadFailedChecksOptions = {},
 ): Promise<FailedCheckSummary[]> {
   if (!repo || !head) return [];
-  let res: GitHubCheckRunsResponse;
-  try {
-    res = await gh<GitHubCheckRunsResponse>(
-      'GET',
-      `/repos/${repo}/commits/${encodeURIComponent(head)}/check-runs?per_page=50`,
-    );
-  } catch (e) {
-    log('ci checks unavailable', e instanceof Error ? e.message : String(e));
-    return [];
+  const excluded = new Set(excludeNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
+  const fetchRuns = async (): Promise<GitHubCheckRunItem[] | null> => {
+    try {
+      const res = await gh<GitHubCheckRunsResponse>(
+        'GET',
+        `/repos/${repo}/commits/${encodeURIComponent(head)}/check-runs?per_page=50`,
+      );
+      return Array.isArray(res?.check_runs) ? res.check_runs : [];
+    } catch (e) {
+      log('ci checks unavailable', e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  };
+
+  let runs = await fetchRuns();
+  if (!runs) return [];
+
+  const maxWait = Math.max(0, Math.min(300_000, Math.floor(waitTimeoutMs)));
+  if (maxWait > 0) {
+    const deadline = Date.now() + maxWait;
+    const interval = Math.max(50, Math.floor(pollIntervalMs));
+    while (true) {
+      const externalRuns = runs.filter(r => r && r.name && !excluded.has(r.name.trim().toLowerCase()));
+      const hasPending = externalRuns.some(r => r.status !== 'completed');
+      if (!hasPending) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        log('wait_for_checks timed out with pending checks', externalRuns.filter(r => r.status !== 'completed').map(r => r.name).join(', '));
+        break;
+      }
+      await sleep(Math.min(interval, remaining));
+      const next = await fetchRuns();
+      if (!next) break;
+      runs = next;
+    }
   }
 
-  const excluded = new Set(excludeNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
-  const runs = Array.isArray(res?.check_runs) ? res.check_runs : [];
   const failing = runs
     .filter(r => {
       if (!r || !r.name) return false;
