@@ -4,6 +4,7 @@
 // the structured JSON object for the requested schema.
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { generateText, tool, jsonSchema, Output, stepCountIs, type ModelMessage } from 'ai';
 import { languageModel, type LanguageModelInstance, type ModelEnv } from './llm.ts';
@@ -24,11 +25,12 @@ const MAX_REGEX_LENGTH = 200;
 const BINARY_CHECK_BYTES = 8192;
 
 const SYSTEM_PROMPT = `You are a read-only code review agent inspecting a checked-out pull request.
-You have four read-only tools confined strictly to the repository checkout:
+You have five read-only tools confined strictly to the repository checkout:
 - read_file: read numbered line ranges from any text file inside the checkout (including .pr-review/changes.diff, .pr-review/since-last.diff, .pr-review/commits.txt, and .pr-review/archify-schemas/*).
 - list_dir: list files and subdirectories in a directory.
 - glob_files: find files matching a glob pattern relative to the repository root.
-- grep_files: search file contents by literal substring or regex.
+- grep_files: search file contents by literal substring or regex (with optional surrounding context_lines).
+- file_history: inspect recent git commit messages for a specific file to understand recent design intent.
 
 Rules:
 - All paths are relative to the repository root.
@@ -187,6 +189,12 @@ export interface GrepFilesInput {
   path?: string;
   glob?: string;
   max_matches?: number;
+  context_lines?: number;
+}
+
+export interface FileHistoryInput {
+  path: string;
+  max_commits?: number;
 }
 
 export interface CheckoutToolsOptions {
@@ -198,11 +206,12 @@ const REGEX_WORKER_SCRIPT = `
 'use strict';
 const fs = require('node:fs');
 const { parentPort, workerData } = require('node:worker_threads');
-const { files, query, flags, maxMatches, maxScanBytes, maxLineChars, maxPreviewChars, binaryCheckBytes } = workerData;
+const { files, query, flags, maxMatches, contextLines, maxScanBytes, maxLineChars, maxPreviewChars, binaryCheckBytes } = workerData;
 const regex = new RegExp(query, flags);
 const matches = [];
 let scannedBytes = 0;
 let truncated = false;
+const preview = s => (s.length > maxPreviewChars ? s.slice(0, maxPreviewChars) + '\\u2026' : s);
 for (const file of files) {
   if (scannedBytes + file.size > maxScanBytes) {
     truncated = true;
@@ -229,11 +238,19 @@ for (const file of files) {
     const rawLine = lines[i];
     const scanLine = rawLine.length > maxLineChars ? rawLine.slice(0, maxLineChars) : rawLine;
     if (regex.test(scanLine)) {
-      matches.push({
+      const entry = {
         path: file.rel,
         line: i + 1,
-        text: rawLine.length > maxPreviewChars ? rawLine.slice(0, maxPreviewChars) + '\\u2026' : rawLine,
-      });
+        text: preview(rawLine),
+      };
+      if (contextLines > 0) {
+        const ctx = [];
+        const lo = Math.max(0, i - contextLines);
+        const hi = Math.min(lines.length - 1, i + contextLines);
+        for (let k = lo; k <= hi; k++) ctx.push((k + 1) + ' | ' + preview(lines[k]));
+        entry.context = ctx;
+      }
+      matches.push(entry);
       if (matches.length >= maxMatches) {
         truncated = true;
         break;
@@ -250,6 +267,7 @@ function runRegexInWorker({
   query,
   flags,
   maxMatches,
+  contextLines,
   walkTruncated,
   timeoutMs,
   signal,
@@ -258,6 +276,7 @@ function runRegexInWorker({
   query: string;
   flags: string;
   maxMatches: number;
+  contextLines: number;
   walkTruncated: boolean;
   timeoutMs: number;
   signal?: AbortSignal;
@@ -276,6 +295,7 @@ function runRegexInWorker({
         query,
         flags,
         maxMatches,
+        contextLines,
         maxScanBytes: MAX_GREP_SCAN_BYTES,
         maxLineChars: 4000,
         maxPreviewChars: MAX_LINE_PREVIEW_CHARS,
@@ -445,6 +465,7 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: 
     const isRegex = Boolean(input.is_regex);
     const caseSensitive = Boolean(input.case_sensitive);
     const maxMatches = clampInt(input.max_matches, 50, 1, 200);
+    const contextLines = clampInt(input.context_lines, 0, 0, 5);
     const globFilter = input.glob ? String(input.glob).trim() : '';
     const flags = caseSensitive ? '' : 'i';
 
@@ -508,15 +529,19 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: 
         query,
         flags,
         maxMatches,
+        contextLines,
         walkTruncated,
         timeoutMs: Math.min(regexTimeoutMs, remaining),
         signal,
       });
     }
 
-    const matches: Array<{ path: string; line: number; text: string }> = [];
+    const matches: Array<{ path: string; line: number; text: string; context?: string[] }> = [];
     let scannedBytes = 0;
     let truncated = false;
+    const previewLine = (s: string): string => (
+      s.length > MAX_LINE_PREVIEW_CHARS ? s.slice(0, MAX_LINE_PREVIEW_CHARS) + '…' : s
+    );
 
     const searchFile = (relPosix: string, realPath: string): boolean => {
       if (signal?.aborted) return false;
@@ -547,11 +572,19 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: 
         const scanLine = rawLine.length > 4000 ? rawLine.slice(0, 4000) : rawLine;
         const matched = caseSensitive ? scanLine.includes(needle) : scanLine.toLowerCase().includes(needle);
         if (matched) {
-          matches.push({
+          const entry: { path: string; line: number; text: string; context?: string[] } = {
             path: relPosix,
             line: i + 1,
-            text: rawLine.length > MAX_LINE_PREVIEW_CHARS ? rawLine.slice(0, MAX_LINE_PREVIEW_CHARS) + '…' : rawLine,
-          });
+            text: previewLine(rawLine),
+          };
+          if (contextLines > 0) {
+            const ctx: string[] = [];
+            const lo = Math.max(0, i - contextLines);
+            const hi = Math.min(lines.length - 1, i + contextLines);
+            for (let k = lo; k <= hi; k++) ctx.push(`${k + 1} | ${previewLine(lines[k]!)}`);
+            entry.context = ctx;
+          }
+          matches.push(entry);
           if (matches.length >= maxMatches) {
             truncated = true;
             return false;
@@ -580,6 +613,37 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: 
     }
 
     return { matches, truncated };
+  };
+
+  const fileHistory = (input: FileHistoryInput): Record<string, unknown> => {
+    if (signal?.aborted) return { error: 'aborted' };
+    const resolved = resolveInsideWorktree(rootReal, input.path);
+    if (!resolved.ok) return { error: resolved.error };
+    if (resolved.rel === '.' || resolved.rel === '.pr-review' || resolved.rel.startsWith('.pr-review/')) {
+      return { error: `cannot read git history for ${resolved.rel}` };
+    }
+    const maxCommits = clampInt(input.max_commits, 5, 1, 10);
+    try {
+      const out = execFileSync(
+        'git',
+        ['log', '--no-color', '-n', String(maxCommits), '--format=%h\t%cs\t%an\t%s', '--', resolved.rel],
+        { cwd: rootReal, encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+      ).trim();
+      if (!out) return { path: resolved.rel, commits: [] };
+      const commits = out.split(/\r?\n/).map(line => {
+        const [sha = '', date = '', author = '', ...rest] = line.split('\t');
+        const subject = rest.join('\t');
+        return {
+          sha,
+          date,
+          author,
+          subject: subject.length > MAX_LINE_PREVIEW_CHARS ? subject.slice(0, MAX_LINE_PREVIEW_CHARS) + '…' : subject,
+        };
+      });
+      return { path: resolved.rel, commits };
+    } catch {
+      return { path: resolved.rel, commits: [], note: 'git history unavailable' };
+    }
   };
 
   return {
@@ -635,12 +699,32 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: 
           path: { type: 'string', description: 'Optional relative file or directory to scope the search (default ".").' },
           glob: { type: 'string', description: 'Optional glob filter for file paths (e.g. "**/*.ts").' },
           max_matches: { type: 'integer', description: 'Maximum matches to return (default 50, max 200).' },
+          context_lines: { type: 'integer', description: 'Optional number of surrounding lines before and after each match (default 0, max 5).' },
         },
       }),
       execute: async input => grepFiles(input),
     }),
+    file_history: tool({
+      description: 'Show recent git commit summaries (sha, date, author, subject) touching a specific file inside the repository checkout.',
+      inputSchema: jsonSchema<FileHistoryInput>({
+        type: 'object',
+        additionalProperties: false,
+        required: ['path'],
+        properties: {
+          path: { type: 'string', description: 'File path relative to the repository root (e.g. "src/app.ts").' },
+          max_commits: { type: 'integer', description: 'Maximum recent commits to return (default 5, max 10).' },
+        },
+      }),
+      execute: async input => fileHistory(input),
+    }),
   };
 }
+
+export function isAnthropicModel(model: string): boolean {
+  return String(model || '').trim().toLowerCase().startsWith('anthropic:');
+}
+
+const ANTHROPIC_EPHEMERAL_CACHE = { anthropic: { cacheControl: { type: 'ephemeral' } } } as const;
 
 export interface RunAgentOptions {
   cwd: string;
@@ -690,12 +774,19 @@ export async function runAgentWithUsage<T = unknown>({
   const deadlineMs = Date.now() + timeoutMs;
   const outputSpec = Output.object({ schema: jsonSchema<T>(schema as Parameters<typeof jsonSchema>[0]) });
   const tools = createCheckoutTools(cwd, controller.signal, { deadlineMs });
+  const useAnthropicCache = isAnthropicModel(model);
+  const systemParam = useAnthropicCache
+    ? { role: 'system' as const, content: SYSTEM_PROMPT, providerOptions: ANTHROPIC_EPHEMERAL_CACHE }
+    : SYSTEM_PROMPT;
+  const initialUserMessage: ModelMessage = useAnthropicCache
+    ? { role: 'user', content: prompt, providerOptions: ANTHROPIC_EPHEMERAL_CACHE }
+    : { role: 'user', content: prompt };
 
   try {
     const res = await generateText({
       model: resolvedModel,
-      system: SYSTEM_PROMPT,
-      prompt,
+      system: systemParam,
+      messages: [initialUserMessage],
       tools,
       stopWhen: stepCountIs(Math.max(1, maxSteps)),
       output: outputSpec,
@@ -712,7 +803,7 @@ export async function runAgentWithUsage<T = unknown>({
     // give it one tool-less wrap-up turn to emit the structured final answer.
     if (!controller.signal.aborted && res.finishReason === 'tool-calls') {
       const messages: ModelMessage[] = [
-        { role: 'user', content: prompt },
+        initialUserMessage,
         ...res.response.messages,
         {
           role: 'user',
@@ -721,7 +812,7 @@ export async function runAgentWithUsage<T = unknown>({
       ];
       const finalRes = await generateText({
         model: resolvedModel,
-        system: SYSTEM_PROMPT,
+        system: systemParam,
         messages,
         output: outputSpec,
         maxOutputTokens: maxTokens,
