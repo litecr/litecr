@@ -77,7 +77,7 @@ export function startSelfHosted({
   capacity = 1,
   name = '',
   group = '',
-  bootId = crypto.randomUUID(),
+  bootId = '',
   via = 'self-hosted',
   idleTimeoutMs = 0,
   maxRuntimeMs = 0,
@@ -91,6 +91,7 @@ export function startSelfHosted({
 }: StartSelfHostedOptions): SelfHostedHandle {
   const baseUrl = workerUrl.replace(/\/$/, '');
   const url = baseUrl.replace(/^http/, 'ws') + '/connect';
+  const effectiveBootId = bootId.trim() || crypto.randomUUID();
   let sock: WebSocket | null = null;
   let runnerId = '';
   let latestRuntimeConfig: RunnerRuntimeConfig | undefined;
@@ -238,7 +239,7 @@ export function startSelfHosted({
         capacity,
         name,
         ...(group ? { group } : {}),
-        ...(bootId ? { bootId } : {}),
+        ...(effectiveBootId ? { bootId: effectiveBootId } : {}),
         ...(draining ? { draining: true } : {}),
         running: [...running.keys()],
       }));

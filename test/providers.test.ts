@@ -369,6 +369,7 @@ test('draining runner with an in-flight task reconnects after socket drop with d
       workerUrl: 'https://worker.test',
       runnerToken: 'tok',
       group: '',
+      bootId: '   ',
       via: 'self-hosted',
       config: cfg,
       notify: () => {},

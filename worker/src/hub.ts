@@ -1527,6 +1527,7 @@ export class Hub extends DurableObject<WorkerEnv> {
           const ost = other.deserializeAttachment() as RunnerAttachment | null;
           if (!ost?.authed || !ost.id || !ost.bootId || ost.bootId !== bootId) continue;
           this.sql.exec(`UPDATE tasks SET orphan_at = ? WHERE runner = ? AND state = 'assigned'`, now, ost.id);
+          try { other.serializeAttachment({ ...ost, authed: false }); } catch {}
           try { other.close(4002, 'replaced by reconnect'); } catch {}
         }
       }
