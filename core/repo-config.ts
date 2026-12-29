@@ -281,7 +281,7 @@ function stripDiffPrefix(p: string, prefix: string): string {
   return u.startsWith(prefix) ? u.slice(prefix.length) : u;
 }
 
-function sectionPath(section: string): string | null {
+export function sectionPath(section: string): string | null {
   const lines = section.split('\n');
   let plus: string | null = null;
   let minus: string | null = null;

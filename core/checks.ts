@@ -49,7 +49,7 @@ export interface LoadFailedChecksOptions {
   excludeNames?: readonly string[];
   /** Optional max wait (ms) for in-progress non-excluded check runs to complete before reading failures. */
   waitTimeoutMs?: number;
-  /** Polling interval (ms) when waiting for in-progress checks (default 5000). */
+  /** Polling interval (ms) when waiting for in-progress checks (default 10000). */
   pollIntervalMs?: number;
   /** Injectable sleep for tests. */
   sleep?: (ms: number) => Promise<void>;
@@ -70,7 +70,7 @@ export async function loadFailedChecks(
   {
     excludeNames = [],
     waitTimeoutMs = 0,
-    pollIntervalMs = 5000,
+    pollIntervalMs = 10_000,
     sleep = defaultSleep,
     log = () => {},
   }: LoadFailedChecksOptions = {},

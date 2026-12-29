@@ -19,6 +19,7 @@ import {
   mapWithConcurrency,
   mergeShardResults,
   partitionDiffShards,
+  scopePreviousForShard,
 } from './shard.ts';
 import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.ts';
 import { resolveDiagramMode, utf8Bytes } from './diagram-shared.ts';
@@ -272,7 +273,7 @@ function review(
     const shards = partitionDiffShards(filtered.diff, {
       minFiles: Number(process.env.REVIEW_SHARD_MIN_FILES) || undefined,
       minBytes: Number(process.env.REVIEW_SHARD_MIN_BYTES) || undefined,
-      maxShards: process.env.REVIEW_SHARD_MAX !== undefined ? Number(process.env.REVIEW_SHARD_MAX) : undefined,
+      maxShards: process.env.REVIEW_SHARD_MAX?.trim() ? Number(process.env.REVIEW_SHARD_MAX) : undefined,
     });
     const reviewStart = Date.now();
     let parsed: ModelReviewOutput;
@@ -282,9 +283,14 @@ function review(
         const shardFile = `.pr-review/shard-${shard.index + 1}.diff`;
         fs.writeFileSync(path.join(run, shardFile), shard.diff);
         const shardInstructions = formatPathInstructions(matchPathInstructions(repoConfig, shard.files));
+        const { scoped: shardPrevious, otherFindings } = scopePreviousForShard(previous, shard, shards);
+        const shardPrevText = previousSection(shardPrevious, { head, sinceDiff, sinceNote, rewritten, goalpostFreeze });
+        const otherPrevNote = otherFindings.length
+          ? `\nEarlier findings owned by other shards (do NOT repeat in "comments" or evaluate in "previous"): ${otherFindings.slice(0, 15).map(f => `#${f.ref} (${f.path || '?'}${f.line ? ':' + f.line : ''}: ${f.title})`).join('; ')}.`
+          : '';
         const shardNote = `Sharded review pass ${shard.index + 1}/${shards.length} (focus area: ${shard.label}; ${shard.files.length} files). `
           + `Review every file in ${shardFile}: ${shard.files.slice(0, 20).join(', ')}${shard.files.length > 20 ? `, ... (+${shard.files.length - 20} more)` : ''}. `
-          + `The full PR diff is still available in ${DIFF_FILE} and you may read any file in the checkout to verify cross-module callers and contracts.`;
+          + `The full PR diff is still available in ${DIFF_FILE} and you may read any file in the checkout to verify cross-module callers and contracts.${otherPrevNote}`;
         const shardPrompt = buildPrompt({
           bot: config.bot,
           repo,
@@ -293,7 +299,7 @@ function review(
           head,
           diffFile: shardFile,
           shardNote,
-          previous: shard.index === 0 ? prevText : '',
+          previous: shardPrevText,
           pathInstructions: shardInstructions,
           linkedIssues: linkedIssuesText,
           failedChecks: failedChecksText,

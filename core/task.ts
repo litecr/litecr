@@ -96,6 +96,12 @@ export interface ReviewLifecycleOptions {
   config: TaskConfig;
   log?: LogFn;
   attempt?: string;
+  /**
+   * Whether `wait_for_checks` may block-poll inside `prepareReviewContext`.
+   * Defaults to true for checkout runners; pass false in Cloudflare Workers DO alarms
+   * so check polling cannot exhaust the 50-subrequest limit or stall other queued runs.
+   */
+  allowCheckWait?: boolean;
 }
 
 /**
@@ -104,7 +110,7 @@ export interface ReviewLifecycleOptions {
  */
 export async function prepareReviewContext(
   task: TaskPayload,
-  { gh, config, log = () => {} }: Omit<ReviewLifecycleOptions, 'attempt'>,
+  { gh, config, log = () => {}, allowCheckWait = true }: Omit<ReviewLifecycleOptions, 'attempt'>,
 ): Promise<TaskExecutionResult | PreparedReviewContext> {
   const startedAt = Date.now();
   const pr = await gh<GitHubPullRequest>('GET', `/repos/${task.repo}/pulls/${task.pr}`);
@@ -159,7 +165,7 @@ export async function prepareReviewContext(
     loadLinkedIssues(gh, config, task.repo, task.pr, log),
     loadFailedChecks(gh, task.repo, head, {
       excludeNames: ['pr-review-bot', config.bot, config.botLogin, config.commandBot || ''].filter(Boolean),
-      waitTimeoutMs: (repoConfig.wait_for_checks ?? 0) * 1000,
+      waitTimeoutMs: allowCheckWait ? (repoConfig.wait_for_checks ?? 0) * 1000 : 0,
       log,
     }),
   ]);

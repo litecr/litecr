@@ -1,6 +1,7 @@
 // Large-PR diff sharding: partitions a unified diff into balanced module-grouped shards
 // for concurrent review sub-passes and merges their structured findings cleanly.
-import type { ModelComment, ModelPreviousAnswer, ModelReviewOutput } from './types.ts';
+import type { ModelComment, ModelPreviousAnswer, ModelReviewOutput, PreviousFinding, PreviousRound } from './types.ts';
+import { sectionPath } from './repo-config.ts';
 
 export const DEFAULT_SHARD_MIN_FILES = 15;
 export const DEFAULT_SHARD_MIN_BYTES = 40_000;
@@ -33,30 +34,46 @@ export function splitDiffSections(diff: string): DiffFileSection[] {
   const rawSections = diff.split(/(?=^diff --git )/m).filter(s => s.trim().length > 0);
   const out: DiffFileSection[] = [];
   for (const section of rawSections) {
-    let filePath = '';
-    for (const line of section.split(/\r?\n/)) {
-      if (line.startsWith('+++ ')) {
-        const rest = line.slice(4).split('\t')[0]!.trim().replace(/^"|"$/g, '');
-        if (rest !== '/dev/null') {
-          filePath = rest.startsWith('b/') ? rest.slice(2) : rest;
-          break;
-        }
-      } else if (line.startsWith('@@ ')) {
-        break;
-      }
-    }
-    if (!filePath) {
-      const m = /^diff --git a\/(.+?) b\/(.+)$/m.exec(section);
-      if (m) filePath = m[2]!.replace(/^"|"$/g, '');
-    }
+    const filePath = sectionPath(section);
     if (!filePath) continue;
     out.push({
-      path: filePath.replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, ''),
+      path: filePath,
       section,
       bytes: Buffer.byteLength(section, 'utf8'),
     });
   }
   return out;
+}
+
+function normShardPath(p: string | null | undefined): string {
+  return String(p || '').replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+}
+
+/**
+ * Scopes a PreviousRound to a single shard so every shard receives follow-up context
+ * (`sinceDiff`, `goalpostFreeze`, and prior findings not to duplicate) while only evaluating
+ * `previous` verdicts for findings belonging to its own files (unmapped findings go to shard 0).
+ */
+export function scopePreviousForShard(
+  previous: PreviousRound | null | undefined,
+  shard: DiffShard,
+  allShards: readonly DiffShard[],
+): { scoped: PreviousRound | null; otherFindings: PreviousFinding[] } {
+  if (!previous) return { scoped: null, otherFindings: [] };
+  const shardFiles = new Set(shard.files.map(normShardPath));
+  const allFiles = new Set(allShards.flatMap(s => s.files.map(normShardPath)));
+  const owned: PreviousFinding[] = [];
+  const other: PreviousFinding[] = [];
+  for (const f of previous.findings || []) {
+    const fp = normShardPath(f.path);
+    const belongsHere = shardFiles.has(fp) || (shard.index === 0 && !allFiles.has(fp));
+    if (belongsHere) owned.push(f);
+    else other.push(f);
+  }
+  return {
+    scoped: { ...previous, findings: owned },
+    otherFindings: other,
+  };
 }
 
 function moduleGroupKey(filePath: string): string {
