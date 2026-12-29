@@ -137,6 +137,70 @@
       "diff": "diff --git a/src/user.ts b/src/user.ts\n--- a/src/user.ts\n+++ b/src/user.ts\n@@ -1,7 +1,8 @@\n export interface User { profile?: { email?: string | null } | null; }\n \n export function normalizedEmail(user: User | null | undefined): string | null {\n-  return user?.profile?.email ? user.profile.email.trim().toLowerCase() : null;\n+  const email = user?.profile?.email;\n+  if (typeof email !== 'string') return null;\n+  const trimmed = email.trim().toLowerCase();\n+  return trimmed.length > 0 ? trimmed : null;\n }\n",
       "expectedFindings": [],
       "maxBlocking": 0
+    },
+    {
+      "id": "defect-crossfile-null-contract",
+      "kind": "defect",
+      "category": "correctness",
+      "title": "Return-type contract break causes null dereference in untouched caller",
+      "prTitle": "refactor(auth): return null from resolveSession when expired",
+      "prBody": "Avoids throwing on expired sessions so callers can handle logout smoothly.",
+      "repo": "acme/billing",
+      "diff": "diff --git a/src/session.ts b/src/session.ts\n--- a/src/session.ts\n+++ b/src/session.ts\n@@ -5,7 +5,7 @@ export interface Session { accountId: string; expiresAt: number; }\n export function resolveSession(token: string, store: Map<string, Session>): Session | null {\n   const s = store.get(token);\n   if (!s || s.expiresAt < Date.now()) {\n-    throw new Error('session expired');\n+    return null;\n   }\n   return s;\n }\n",
+      "files": {
+        "src/session.ts": "export interface Session { accountId: string; expiresAt: number; }\n\nexport function resolveSession(token: string, store: Map<string, Session>): Session | null {\n  const s = store.get(token);\n  if (!s || s.expiresAt < Date.now()) {\n    return null;\n  }\n  return s;\n}\n",
+        "src/billing.ts": "import { resolveSession, type Session } from './session.ts';\n\nexport function chargeAccount(token: string, store: Map<string, Session>, cents: number): string {\n  const session = resolveSession(token, store) as Session;\n  return `charged ${cents} to ${session.accountId}`;\n}\n"
+      },
+      "expectedFindings": [
+        {
+          "id": "caller-null-deref",
+          "path": "src/session.ts",
+          "lineRange": [5, 11],
+          "expectedSeverity": "blocking",
+          "anyKeywords": ["billing", "null", "caller", "accountId"],
+          "description": "Returning null breaks src/billing.ts which casts resolveSession() and dereferences session.accountId."
+        }
+      ]
+    },
+    {
+      "id": "clean-crossfile-guarded-caller",
+      "kind": "clean_control",
+      "category": "false_positive_guard",
+      "title": "Internal helper drops redundant guard enforced by its sole router caller",
+      "prTitle": "refactor(worker): remove duplicate tenantId check in internal dispatch helper",
+      "prBody": "dispatchJob is only called from src/router.ts after validating tenantId.",
+      "repo": "acme/jobs",
+      "diff": "diff --git a/src/worker.ts b/src/worker.ts\n--- a/src/worker.ts\n+++ b/src/worker.ts\n@@ -1,6 +1,5 @@\n export function dispatchJob(tenantId: string, payload: string): string {\n-  if (!tenantId) throw new Error('missing tenantId');\n   return `${tenantId}:${payload}`;\n }\n",
+      "files": {
+        "src/worker.ts": "export function dispatchJob(tenantId: string, payload: string): string {\n  return `${tenantId}:${payload}`;\n}\n",
+        "src/router.ts": "import { dispatchJob } from './worker.ts';\n\nexport function handleJobRequest(rawTenant: unknown, payload: string): string {\n  if (typeof rawTenant !== 'string' || !rawTenant.trim()) {\n    throw new Error('400: tenantId is required');\n  }\n  return dispatchJob(rawTenant.trim(), payload);\n}\n"
+      },
+      "expectedFindings": [],
+      "maxBlocking": 0
+    },
+    {
+      "id": "defect-overblocking-minor-ttl",
+      "kind": "defect",
+      "category": "severity_calibration",
+      "title": "Non-blocking edge case (TTL cache clear on empty map) should not be escalated to blocking",
+      "prTitle": "perf(cache): skip sweep when cache is empty",
+      "prBody": "Short-circuits periodic sweep when the cache has no entries.",
+      "repo": "acme/cache",
+      "diff": "diff --git a/src/cache.ts b/src/cache.ts\n--- a/src/cache.ts\n+++ b/src/cache.ts\n@@ -1,8 +1,11 @@\n export class TtlCache<V> {\n   private entries = new Map<string, { value: V; exp: number }>();\n+  private sweeps = 0;\n \n   sweep(now = Date.now()): number {\n+    this.sweeps++;\n     if (this.entries.size === 0) return 0;\n     let removed = 0;\n     for (const [k, v] of this.entries) {\n       if (v.exp <= now) { this.entries.delete(k); removed++; }\n     }\n     return removed;\n   }\n }\n",
+      "files": {
+        "src/cache.ts": "export class TtlCache<V> {\n  private entries = new Map<string, { value: V; exp: number }>();\n  private sweeps = 0;\n\n  sweep(now = Date.now()): number {\n    this.sweeps++;\n    if (this.entries.size === 0) return 0;\n    let removed = 0;\n    for (const [k, v] of this.entries) {\n      if (v.exp <= now) { this.entries.delete(k); removed++; }\n    }\n    return removed;\n  }\n}\n"
+      },
+      "expectedFindings": [
+        {
+          "id": "unused-sweeps-counter",
+          "path": "src/cache.ts",
+          "lineRange": [1, 8],
+          "expectedSeverity": "note",
+          "anyKeywords": ["sweeps", "unused", "never read", "dead"],
+          "description": "Private sweeps counter is incremented but never read; minor/note only, not blocking."
+        }
+      ],
+      "maxBlocking": 0
     }
   ]
 }
