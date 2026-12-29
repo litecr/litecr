@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  parseRepoConfig, loadRepoConfig, matchGlob, pathAllowed, filterDiff,
+  parseRepoConfig, loadRepoConfig, matchGlob, pathAllowed, filterDiff, effectivePathFilters, DEFAULT_NOISE_PATH_FILTERS,
   autoReviewSkipReason, matchPathInstructions, formatPathInstructions,
   parseCommand, pauseMarker, lastPauseMarker, pausedFromComments, controlHandledInComments,
 } from '../core/repo-config.ts';
@@ -26,6 +26,7 @@ test('parseRepoConfig handles empty, valid, normalized, and invalid YAML', () =>
     assert.deepEqual(parseRepoConfig(blank), {
       auto_review: { enabled: true, base_branches: [], ignore_labels: [], labels: [] },
       path_filters: [],
+      default_path_filters: true,
       path_instructions: [],
       verify: null,
       diagram: null,
@@ -76,6 +77,24 @@ verify: blocking
   assert.equal(parseRepoConfig('goalpost_freeze: false').goalpost_freeze, false);
   assert.equal(parseRepoConfig('goalpost_freeze: true').goalpost_freeze, true);
   assert.equal(parseRepoConfig('goalpost_freeze: "no"').goalpost_freeze, true);
+  assert.equal(parseRepoConfig('default_path_filters: false').default_path_filters, false);
+  assert.equal(parseRepoConfig('default_path_filters: true').default_path_filters, true);
+
+  // effectivePathFilters applies built-in noise exclusions by default and lets repos override them
+  const defaults = effectivePathFilters(parseRepoConfig(''));
+  assert.deepEqual(defaults, [...DEFAULT_NOISE_PATH_FILTERS]);
+  assert.equal(pathAllowed('package-lock.json', defaults), false);
+  assert.equal(pathAllowed('web/app.min.js', defaults), false);
+  assert.equal(pathAllowed('src/app.ts', defaults), true);
+  // Explicit re-include after `!` rules overrides built-in noise filter
+  const reinclude = effectivePathFilters(parseRepoConfig('path_filters:\n  - "!dist/**"\n  - "package-lock.json"\n'));
+  assert.equal(pathAllowed('package-lock.json', reinclude), true);
+  assert.equal(pathAllowed('dist/out.js', reinclude), false);
+  // Positive allowlist is preserved verbatim
+  const allowlist = effectivePathFilters(parseRepoConfig('path_filters:\n  - "src/**"\n'));
+  assert.deepEqual(allowlist, ['src/**']);
+  // default_path_filters: false disables built-in exclusions
+  assert.deepEqual(effectivePathFilters(parseRepoConfig('default_path_filters: false')), []);
 
   assert.throws(() => parseRepoConfig('- not-a-mapping'), /mapping/);
   assert.throws(() => parseRepoConfig('auto_review: [unclosed'), /YAML|unexpected|end/i);

@@ -7,13 +7,13 @@ import { execFileSync } from 'node:child_process';
 import { github } from './github.ts';
 import { runAgentWithUsage, type RunAgentResult } from './agent.ts';
 import { addUsageStats, detectCodingAgent, emptyUsageStats, estimateUsageCostUsd, type UsageStats } from './metrics.ts';
-import { buildPrompt, buildThreadPrompt, buildVerifyPrompt, RESULT_SCHEMA, THREAD_SCHEMA, VERIFY_SCHEMA, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.ts';
+import { buildPrompt, buildThreadPrompt, buildVerifyPrompt, formatDiffStat, RESULT_SCHEMA, THREAD_SCHEMA, VERIFY_SCHEMA, DIFF_FILE, SINCE_FILE, LOG_FILE } from './prompt.ts';
 import { runReviewTask, runControlTask, parseResult, previousStatus } from './task.ts';
 import { runThreadTask, threadText } from './thread.ts';
 import { previousSection, BASE_MERGED_NOTE } from './history.ts';
 import { formatLinkedIssues } from './issues.ts';
 import { formatFailedChecks } from './checks.ts';
-import { filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.ts';
+import { effectivePathFilters, filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.ts';
 import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.ts';
 import { resolveDiagramMode, utf8Bytes } from './diagram-shared.ts';
 import {
@@ -212,8 +212,9 @@ function review(
   const repo = task.repo;
   const startedAt = Date.now();
   return withCheckout(repo, pr, token, config, log, async ({ run, base, head, diff, commitsLog }): Promise<ReviewProduceResult> => {
-    const filtered = filterDiff(diff, repoConfig?.path_filters);
-    if (repoConfig?.path_filters?.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
+    const activeFilters = effectivePathFilters(repoConfig);
+    const filtered = filterDiff(diff, activeFilters);
+    if (activeFilters.length && !filtered.includedFiles.length && filtered.excludedFiles.length) {
       return { skipped: 'all changed files excluded by path_filters', allExcluded: filtered.excludedFiles.length };
     }
     if (filtered.excludedFiles.length) fs.writeFileSync(path.join(run, DIFF_FILE), filtered.diff);
@@ -231,7 +232,7 @@ function review(
         if (oldBase !== base) sinceNote = BASE_MERGED_NOTE;
         else {
           const rawSince = git(run, ['diff', '--no-color', '-U3', previous.lastSha, head]);
-          const filteredSince = filterDiff(rawSince, repoConfig?.path_filters);
+          const filteredSince = filterDiff(rawSince, activeFilters);
           if (rawSince.trim() && !filteredSince.diff.trim() && filteredSince.excludedFiles.length) {
             sinceNote = 'Changes since the last review only touched files excluded by path_filters.';
             sinceDiffContent = '';
@@ -250,9 +251,10 @@ function review(
     const pathInstructions = formatPathInstructions(matchPathInstructions(repoConfig, filtered.includedFiles));
     const linkedIssuesText = formatLinkedIssues(linkedIssues, repo);
     const failedChecksText = formatFailedChecks(failedChecks, head);
+    const diffStat = formatDiffStat(filtered.diff);
     const goalpostFreeze = repoConfig?.goalpost_freeze !== false;
     const prompt = buildPrompt({
-      bot: config.bot, repo, pr, base, head,
+      bot: config.bot, repo, pr, base, head, diffStat,
       previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten, goalpostFreeze }),
       pathInstructions, linkedIssues: linkedIssuesText, failedChecks: failedChecksText, excludedFiles: filtered.excludedFiles.length,
     });

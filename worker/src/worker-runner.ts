@@ -46,7 +46,7 @@ import {
   THREAD_SCHEMA,
   VERIFY_SCHEMA,
 } from '../../core/prompt.ts';
-import { filterDiff, formatPathInstructions, matchPathInstructions } from '../../core/repo-config.ts';
+import { effectivePathFilters, filterDiff, formatPathInstructions, matchPathInstructions } from '../../core/repo-config.ts';
 import { finalizeReviewTask, prepareReviewContext, type PreparedReviewContext } from '../../core/task.ts';
 import { runThreadTask, threadText } from '../../core/thread.ts';
 import type {
@@ -236,15 +236,16 @@ export async function advanceWorkerRunStage(
     }
 
     log('worker stage=prepare', `${task.repo}#${task.pr}@${prep.head.slice(0, 7)}`, task.trigger);
+    const activeFilters = effectivePathFilters(prep.repoConfig);
     const diffRes = await buildStructuredPrDiff({
       gh,
       repo: task.repo,
       prNumber: task.pr,
-      pathFilters: prep.repoConfig.path_filters,
+      pathFilters: activeFilters,
       maxDiffBytes: config.maxDiffBytes,
     });
     const allExcluded =
-      prep.repoConfig.path_filters?.length && !diffRes.includedFiles.length && diffRes.excludedFiles.length
+      activeFilters.length && !diffRes.includedFiles.length && diffRes.excludedFiles.length
         ? diffRes.excludedFiles.length
         : 0;
     if (allExcluded) {
@@ -284,7 +285,7 @@ export async function advanceWorkerRunStage(
         else if (oldBase && newBase) {
           const rawSince = await gh('GET', url, { accept: 'application/vnd.github.diff', raw: true }).then(asText, () => null);
           if (rawSince != null) {
-            const fs = filterDiff(rawSince, prep.repoConfig.path_filters);
+            const fs = filterDiff(rawSince, activeFilters);
             if (rawSince.trim() && !fs.diff.trim() && fs.excludedFiles.length) {
               sinceFilteredOut = true;
               since = '';

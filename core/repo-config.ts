@@ -22,6 +22,26 @@ const MAX_INSTRUCTION_CHARS = 4000;
 const MAX_PROMPT_INSTRUCTIONS_CHARS = 8000;
 const CONFIG_PATHS = ['.github/review-bot.yml', '.github/review-bot.yaml'] as const;
 
+export const DEFAULT_NOISE_PATH_FILTERS: readonly string[] = Object.freeze([
+  '!**/package-lock.json',
+  '!**/yarn.lock',
+  '!**/pnpm-lock.yaml',
+  '!**/Cargo.lock',
+  '!**/Gemfile.lock',
+  '!**/poetry.lock',
+  '!**/composer.lock',
+  '!**/go.sum',
+  '!**/uv.lock',
+  '!**/bun.lock',
+  '!**/bun.lockb',
+  '!**/*.min.js',
+  '!**/*.min.css',
+  '!**/*.map',
+  '!**/*.pb.go',
+  '!**/*.generated.*',
+  '!**/*.snap',
+]);
+
 export const DEFAULT_REPO_CONFIG: Readonly<RepoConfig> = Object.freeze({
   auto_review: Object.freeze({
     enabled: true,
@@ -30,6 +50,7 @@ export const DEFAULT_REPO_CONFIG: Readonly<RepoConfig> = Object.freeze({
     labels: Object.freeze([]) as unknown as string[],
   }),
   path_filters: Object.freeze([]) as unknown as string[],
+  default_path_filters: true,
   path_instructions: Object.freeze([]) as unknown as PathInstruction[],
   verify: null,
   diagram: null,
@@ -78,6 +99,7 @@ export function parseRepoConfig(text: unknown): RepoConfig {
   };
 
   const path_filters = strList(doc.path_filters, { limit: MAX_FILTERS });
+  const default_path_filters = typeof doc.default_path_filters === 'boolean' ? doc.default_path_filters : true;
 
   const path_instructions: PathInstruction[] = [];
   if (Array.isArray(doc.path_instructions)) {
@@ -99,18 +121,36 @@ export function parseRepoConfig(text: unknown): RepoConfig {
   const verify = parseVerifyMode(doc.verify);
   const diagram = parseDiagramMode(doc.diagram);
   const goalpost_freeze = typeof doc.goalpost_freeze === 'boolean' ? doc.goalpost_freeze : true;
-  return { auto_review, path_filters, path_instructions, verify, diagram, goalpost_freeze };
+  return { auto_review, path_filters, default_path_filters, path_instructions, verify, diagram, goalpost_freeze };
 }
 
 function cloneDefault(): RepoConfig {
   return {
     auto_review: { enabled: true, base_branches: [], ignore_labels: [], labels: [] },
     path_filters: [],
+    default_path_filters: true,
     path_instructions: [],
     verify: null,
     diagram: null,
     goalpost_freeze: true,
   };
+}
+
+/**
+ * Resolves the effective path_filters list by prepending built-in noise exclusions (lockfiles,
+ * minified/sourcemap/generated/snapshot files) unless `default_path_filters: false` is set or
+ * the repository uses an explicit allowlist (`path_filters` whose first rule is positive).
+ * When user rules start with `!`, user rules are appended after defaults so later positive rules
+ * (e.g. `package-lock.json`) can explicitly re-include a default-excluded file.
+ */
+export function effectivePathFilters(
+  cfg?: Pick<RepoConfig, 'path_filters' | 'default_path_filters'> | null,
+): string[] {
+  const userFilters = cfg?.path_filters?.length ? [...cfg.path_filters] : [];
+  if (cfg?.default_path_filters === false) return userFilters;
+  if (!userFilters.length) return [...DEFAULT_NOISE_PATH_FILTERS];
+  if (!userFilters[0]!.startsWith('!')) return userFilters;
+  return [...DEFAULT_NOISE_PATH_FILTERS, ...userFilters];
 }
 
 /**

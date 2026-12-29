@@ -142,6 +142,7 @@ export interface PathInstruction {
 export interface RepoConfig {
   auto_review: RepoAutoReviewConfig;
   path_filters: string[];
+  default_path_filters?: boolean;
   path_instructions: PathInstruction[];
   verify: VerifyMode | null;
   diagram: DiagramMode | null;
