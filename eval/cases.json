@@ -146,7 +146,7 @@
       "prTitle": "refactor(auth): return null from resolveSession when expired",
       "prBody": "Avoids throwing on expired sessions so callers can handle logout smoothly.",
       "repo": "acme/billing",
-      "diff": "diff --git a/src/session.ts b/src/session.ts\n--- a/src/session.ts\n+++ b/src/session.ts\n@@ -5,7 +5,7 @@ export interface Session { accountId: string; expiresAt: number; }\n export function resolveSession(token: string, store: Map<string, Session>): Session | null {\n   const s = store.get(token);\n   if (!s || s.expiresAt < Date.now()) {\n-    throw new Error('session expired');\n+    return null;\n   }\n   return s;\n }\n",
+      "diff": "diff --git a/src/session.ts b/src/session.ts\n--- a/src/session.ts\n+++ b/src/session.ts\n@@ -3,7 +3,7 @@ export interface Session { accountId: string; expiresAt: number; }\n export function resolveSession(token: string, store: Map<string, Session>): Session | null {\n   const s = store.get(token);\n   if (!s || s.expiresAt < Date.now()) {\n-    throw new Error('session expired');\n+    return null;\n   }\n   return s;\n }\n",
       "files": {
         "src/session.ts": "export interface Session { accountId: string; expiresAt: number; }\n\nexport function resolveSession(token: string, store: Map<string, Session>): Session | null {\n  const s = store.get(token);\n  if (!s || s.expiresAt < Date.now()) {\n    return null;\n  }\n  return s;\n}\n",
         "src/billing.ts": "import { resolveSession, type Session } from './session.ts';\n\nexport function chargeAccount(token: string, store: Map<string, Session>, cents: number): string {\n  const session = resolveSession(token, store) as Session;\n  return `charged ${cents} to ${session.accountId}`;\n}\n"
@@ -155,7 +155,7 @@
         {
           "id": "caller-null-deref",
           "path": "src/session.ts",
-          "lineRange": [5, 11],
+          "lineRange": [3, 9],
           "expectedSeverity": "blocking",
           "anyKeywords": ["billing", "null", "caller", "accountId"],
           "description": "Returning null breaks src/billing.ts which casts resolveSession() and dereferences session.accountId."
