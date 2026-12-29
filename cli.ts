@@ -55,7 +55,7 @@ if (cmd === 'runner') {
     capacity: Number(env.RUNNER_CAPACITY || 1),
     name: env.RUNNER_NAME || '',
     group: env.RUNNER_GROUP || '',
-    bootId: env.RUNNER_BOOT_ID || '',
+    bootId: env.RUNNER_BOOT_ID || undefined,
     via: env.RUNNER_VIA || 'self-hosted',
     idleTimeoutMs: Number.isFinite(idleTimeoutSec) && idleTimeoutSec > 0 ? idleTimeoutSec * 1000 : 0,
     maxRuntimeMs: Number.isFinite(maxRuntimeSec) && maxRuntimeSec > 0 ? maxRuntimeSec * 1000 : 0,

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildProvider, ContainerRunner, HttpRunner, type CascadeStage, type ProviderHub, type SchedulableTask } from '../worker/src/providers.ts';
 import { handleContainerFetch, type ContainerLike } from '../worker/src/container-logic.ts';
-import { graphqlAuthorAllowed, reopenWaitMs } from '../worker/src/util.ts';
+import { graphqlAuthorAllowed, prReviewKey, reopenWaitMs, shouldDeferThreadTask } from '../worker/src/util.ts';
 import { computeAdmissionDeadlineMs, startSelfHosted } from '../runner/self-hosted.ts';
 import { loadConfig } from '../core/config.ts';
 import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.ts';
@@ -369,6 +369,7 @@ test('draining runner with an in-flight task reconnects after socket drop with d
       workerUrl: 'https://worker.test',
       runnerToken: 'tok',
       group: '',
+      bootId: '   ',
       via: 'self-hosted',
       config: cfg,
       notify: () => {},
@@ -378,6 +379,8 @@ test('draining runner with an in-flight task reconnects after socket drop with d
     assert.equal(socketsOpened, 2, 'draining runner with in-flight task must reconnect after socket drop');
     assert.equal(hellos[1]?.draining, true);
     assert.deepEqual(hellos[1]?.running, [91]);
+    assert.ok(typeof hellos[0]?.bootId === 'string' && hellos[0].bootId.length > 0);
+    assert.equal(hellos[1]?.bootId, hellos[0]?.bootId);
     assert.equal(results.length, 1);
     assert.equal(results[0]?.id, 91);
     assert.equal(results[0]?.status, 'done');
@@ -441,4 +444,17 @@ test('HttpRunner dispatches via dispatchHttp, respects maxConcurrency/503 wait, 
   assert.equal(await cascade.offer(t), 'assigned');
   assert.equal(hub.saved.at(-1)?.where, 'p.2');
 });
+
+test('shouldDeferThreadTask defers thread tasks only while a review is active on the same PR', () => {
+  const active = new Set([prReviewKey('Acme/App', 42)]);
+  assert.equal(shouldDeferThreadTask({ trigger: 'thread', repo: 'acme/app', pr: 42 }, active), true);
+  assert.equal(shouldDeferThreadTask({ trigger: 'thread', repo: 'ACME/APP', pr: 42 }, active), true);
+  assert.equal(shouldDeferThreadTask({ trigger: 'thread', repo: 'acme/app', pr: 43 }, active), false);
+  assert.equal(shouldDeferThreadTask({ trigger: 'thread', repo: 'other/app', pr: 42 }, active), false);
+  assert.equal(shouldDeferThreadTask({ trigger: 'auto', repo: 'acme/app', pr: 42 }, active), false);
+  assert.equal(shouldDeferThreadTask({ trigger: 'command', repo: 'acme/app', pr: 42 }, active), false);
+  assert.equal(shouldDeferThreadTask({ trigger: 'pause', repo: 'acme/app', pr: 42 }, active), false);
+  assert.equal(shouldDeferThreadTask({ trigger: 'thread', repo: 'acme/app', pr: 42 }, new Set()), false);
+});
+
 

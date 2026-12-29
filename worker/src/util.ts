@@ -1029,6 +1029,25 @@ export function reopenWaitMs(state: string, reopens = 0): number {
   return FAILED_REOPEN_S[Math.min(Math.max(0, reopens | 0), FAILED_REOPEN_S.length - 1)]! * 1000;
 }
 
+export const PR_REVIEW_TRIGGERS = ['auto', 'command', 'rerun'] as const;
+
+export function prReviewKey(repo: string, pr: number): string {
+  return `${String(repo || '').toLowerCase()}#${pr}`;
+}
+
+/**
+ * Defers a `thread` reply task while a full PR review (`auto`, `command`, or `rerun`) is
+ * pending or running for the same PR so the review pass can resolve fixed threads first
+ * instead of racing against thread-reply tasks on the same head commit.
+ */
+export function shouldDeferThreadTask(
+  task: { trigger?: string; repo: string; pr: number },
+  activeReviewPrs: ReadonlySet<string>,
+): boolean {
+  if (task.trigger !== 'thread') return false;
+  return activeReviewPrs.has(prReviewKey(task.repo, task.pr));
+}
+
 export type HttpRunnerVerifyResult =
   | {
     ok: true;
