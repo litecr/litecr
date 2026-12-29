@@ -270,10 +270,12 @@ function review(
       }
     };
 
+    const rawShardMax = process.env.REVIEW_SHARD_MAX?.trim();
+    const parsedShardMax = rawShardMax ? Number(rawShardMax) : Number.NaN;
     const shards = partitionDiffShards(filtered.diff, {
       minFiles: Number(process.env.REVIEW_SHARD_MIN_FILES) || undefined,
       minBytes: Number(process.env.REVIEW_SHARD_MIN_BYTES) || undefined,
-      maxShards: process.env.REVIEW_SHARD_MAX?.trim() ? Number(process.env.REVIEW_SHARD_MAX) : undefined,
+      maxShards: Number.isFinite(parsedShardMax) ? parsedShardMax : undefined,
     });
     const reviewStart = Date.now();
     let parsed: ModelReviewOutput;

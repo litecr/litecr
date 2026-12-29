@@ -92,7 +92,8 @@ function moduleGroupKey(filePath: string): string {
 export function partitionDiffShards(diff: string, options: PartitionOptions = {}): DiffShard[] | null {
   const minFiles = options.minFiles ?? DEFAULT_SHARD_MIN_FILES;
   const minBytes = options.minBytes ?? DEFAULT_SHARD_MIN_BYTES;
-  const maxShards = Math.max(1, Math.min(8, options.maxShards ?? DEFAULT_MAX_SHARDS));
+  const rawMax = options.maxShards ?? DEFAULT_MAX_SHARDS;
+  const maxShards = Math.max(1, Math.min(8, Number.isFinite(rawMax) ? Math.floor(rawMax) : DEFAULT_MAX_SHARDS));
   if (maxShards < 2) return null;
 
   const sections = splitDiffSections(diff);

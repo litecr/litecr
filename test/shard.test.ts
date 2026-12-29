@@ -145,3 +145,14 @@ test('mapWithConcurrency bounds parallel execution and preserves result order', 
   assert.deepEqual(results, [10, 20, 30, 40, 50]);
   assert.ok(maxActive <= 2);
 });
+
+test('partitionDiffShards falls back to default when maxShards is NaN or non-finite', () => {
+  const diff = [
+    fakeSection('core/a.ts', 60),
+    fakeSection('core/b.ts', 60),
+    fakeSection('worker/c.ts', 60),
+    fakeSection('worker/d.ts', 60),
+  ].join('\n');
+  const shards = partitionDiffShards(diff, { minFiles: 2, minBytes: 10, maxShards: Number.NaN });
+  assert.ok(shards && shards.length >= 2);
+});
