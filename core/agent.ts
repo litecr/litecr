@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { generateText, tool, jsonSchema, Output, stepCountIs, type ModelMessage } from 'ai';
-import { languageModel, type LanguageModelInstance, type ModelEnv } from './llm.ts';
+import { languageModel, parseModel, type LanguageModelInstance, type ModelEnv } from './llm.ts';
 import { addUsageStats, extractAiSdkUsage, type UsageStats } from './metrics.ts';
 import { matchGlob } from './repo-config.ts';
 
@@ -721,7 +721,8 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: 
 }
 
 export function isAnthropicModel(model: string): boolean {
-  return String(model || '').trim().toLowerCase().startsWith('anthropic:');
+  const { provider, id } = parseModel(model);
+  return Boolean(id) && provider === 'anthropic';
 }
 
 const ANTHROPIC_EPHEMERAL_CACHE = { anthropic: { cacheControl: { type: 'ephemeral' } } } as const;

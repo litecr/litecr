@@ -105,8 +105,8 @@ export function formatDiffStat(diff: string, maxFiles = 60): string {
       continue;
     }
     if (!inHunk) continue;
-    if (line.startsWith('+') && !line.startsWith('+++')) current.added++;
-    else if (line.startsWith('-') && !line.startsWith('---')) current.deleted++;
+    if (line.startsWith('+')) current.added++;
+    else if (line.startsWith('-')) current.deleted++;
   }
 
   const valid = files.filter(f => f.path);

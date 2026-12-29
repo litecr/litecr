@@ -332,12 +332,14 @@ test('formatDiffStat summarizes file counts and buildPrompt injects Changed file
     '+++ b/src/b.ts',
     '@@ -1 +1 @@',
     '-old',
+    '---',
     '+new',
+    '+++count;',
   ].join('\n');
   const stat = formatDiffStat(diff);
   assert.match(stat, /- src\/a\.ts \(\+2 \/ -1\)/);
-  assert.match(stat, /- src\/b\.ts \(\+1 \/ -1\)/);
-  assert.match(stat, /Total: 2 files \(\+3 \/ -2\)/);
+  assert.match(stat, /- src\/b\.ts \(\+2 \/ -2\)/);
+  assert.match(stat, /Total: 2 files \(\+4 \/ -3\)/);
 
   const prompt = buildPrompt({
     bot: 'sayu-bot',
@@ -352,7 +354,9 @@ test('formatDiffStat summarizes file counts and buildPrompt injects Changed file
 
 test('runAgent sends Anthropic ephemeral cache_control on system and initial user message', async t => {
   assert.equal(isAnthropicModel('anthropic:claude-sonnet-4-6'), true);
+  assert.equal(isAnthropicModel('claude-sonnet-4-6'), true);
   assert.equal(isAnthropicModel('openai:gpt-5'), false);
+  assert.equal(isAnthropicModel(''), false);
 
   const fx = makeFixtureRepo();
   t.after(fx.cleanup);
