@@ -77,7 +77,7 @@ export function startSelfHosted({
   capacity = 1,
   name = '',
   group = '',
-  bootId = '',
+  bootId = crypto.randomUUID(),
   via = 'self-hosted',
   idleTimeoutMs = 0,
   maxRuntimeMs = 0,

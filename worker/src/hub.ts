@@ -27,11 +27,13 @@ import {
   parseCachedAppOwnerInfo,
   parseHttpRunnerEndpointInput,
   parseHttpRunnerVerifyResponse,
+  prReviewKey,
   reopenWaitMs,
   repoOwner,
   safeEqual,
   sanitizeStoredOverrides,
   settings,
+  shouldDeferThreadTask,
   validateAiBaseUrl,
   validateAiSecretValue,
   validateHttpRunnerUrl,
@@ -186,6 +188,7 @@ interface RunnerAttachment {
   capacity?: number;
   at?: number;
   group?: string;
+  bootId?: string;
   draining?: boolean;
 }
 
@@ -196,6 +199,7 @@ interface AuthedRunnerAttachment {
   capacity: number;
   at: number;
   group: string;
+  bootId?: string;
   draining: boolean;
 }
 
@@ -1390,11 +1394,20 @@ export class Hub extends DurableObject<WorkerEnv> {
               break;
             }
           }
+          const activeReviewPrs = new Set(
+            this.sql
+              .exec<{ repo: string; pr: number }>(
+                `SELECT DISTINCT repo, pr FROM tasks WHERE state IN ('pending', 'assigned') AND trigger IN ('auto', 'command', 'rerun')`,
+              )
+              .toArray()
+              .map(r => prReviewKey(r.repo, r.pr)),
+          );
           for (const t of pending) {
             if (!isOwnerAllowed(repoOwner(t.repo), policy, appOwner)) {
               this.save(t, { state: 'skipped', detail: 'owner not in ALLOWED_OWNERS' });
               continue;
             }
+            if (shouldDeferThreadTask(t, activeReviewPrs)) continue;
             try {
               const r = await this.provider.offer(t);
               if (r !== 'assigned') this.save(t, {}); // keep the cascade's stage
@@ -1488,6 +1501,7 @@ export class Hub extends DurableObject<WorkerEnv> {
       }
       const id = crypto.randomUUID();
       const group = String(m.group || '').slice(0, 64);
+      const bootId = String(m.bootId || '').slice(0, 64);
       const att: AuthedRunnerAttachment = {
         authed: true,
         id,
@@ -1495,6 +1509,7 @@ export class Hub extends DurableObject<WorkerEnv> {
         capacity: Math.max(1, Math.min(16, Number(m.capacity) || 1)),
         at: Date.now(),
         group,
+        ...(bootId ? { bootId } : {}),
         draining: Boolean(m.draining),
       };
       ws.serializeAttachment(att);
@@ -1503,6 +1518,17 @@ export class Hub extends DurableObject<WorkerEnv> {
       // Tasks this runner was already working on before a reconnect stay with it.
       for (const tid of Array.isArray(m.running) ? m.running : []) {
         this.sql.exec(`UPDATE tasks SET runner = ?, orphan_at = NULL WHERE id = ? AND state = 'assigned'`, id, Number(tid));
+      }
+      // Close any stale half-open socket left behind by the same runner process reconnecting.
+      if (bootId) {
+        const now = Date.now();
+        for (const other of this.ctx.getWebSockets()) {
+          if (other === ws) continue;
+          const ost = other.deserializeAttachment() as RunnerAttachment | null;
+          if (!ost?.authed || !ost.id || !ost.bootId || ost.bootId !== bootId) continue;
+          this.sql.exec(`UPDATE tasks SET orphan_at = ? WHERE runner = ? AND state = 'assigned'`, now, ost.id);
+          try { other.close(4002, 'replaced by reconnect'); } catch {}
+        }
       }
       this.touchRunner();
       await this.dispatch();
