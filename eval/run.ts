@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,10 +10,14 @@ import {
   reviewWithModelWithUsage,
   type ModelEnv,
 } from '../core/llm.ts';
+import { runAgentWithUsage } from '../core/agent.ts';
 import {
+  DIFF_FILE,
+  LOG_FILE,
   RESULT_SCHEMA,
   VERIFY_SCHEMA,
   buildDiffPrompt,
+  buildPrompt,
   buildVerifyPrompt,
 } from '../core/prompt.ts';
 import {
@@ -39,6 +44,8 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CASES_PATH = path.join(HERE, 'cases.json');
 
+export type EvalMode = 'auto' | 'diff' | 'checkout';
+
 export interface EvalCliOptions {
   casesPath: string;
   caseIds: string[];
@@ -46,6 +53,7 @@ export interface EvalCliOptions {
   model: string;
   verifyModel: string;
   verifyMode: VerifyMode;
+  mode: EvalMode;
   dryRun: boolean;
   outPath?: string;
   markdownPath?: string;
@@ -60,6 +68,7 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
     model: process.env.REVIEW_MODEL || DEFAULT_REVIEW_MODEL,
     verifyModel: process.env.REVIEW_VERIFY_MODEL || process.env.REVIEW_MODEL || DEFAULT_REVIEW_MODEL,
     verifyMode: parseVerifyMode(process.env.REVIEW_VERIFY) || 'off',
+    mode: 'auto',
     dryRun: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -84,6 +93,10 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
       const parsed = parseVerifyMode(next());
       if (!parsed) throw new Error('--verify must be off, blocking, or all');
       opts.verifyMode = parsed;
+    } else if (a === '--mode') {
+      const m = next();
+      if (m !== 'auto' && m !== 'diff' && m !== 'checkout') throw new Error('--mode must be auto, diff, or checkout');
+      opts.mode = m;
     } else if (a === '--dry-run') {
       opts.dryRun = true;
     } else if (a === '--out') {
@@ -102,6 +115,7 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
           '  --model <provider:id>   Model spec (default: REVIEW_MODEL or anthropic:claude-sonnet-5-5)',
           '  --verify <mode>         off | blocking | all (default: REVIEW_VERIFY or off)',
           '  --verify-model <spec>   Model spec for verifier pass',
+          '  --mode <mode>           auto | diff | checkout (default: auto; uses checkout agent when case defines files)',
           '  --dry-run               Validate dataset & run deterministic mock self-check (no LLM calls)',
           '  --out <file>            Write JSON scorecard to file',
           '  --markdown <file>       Write Markdown scorecard to file',
@@ -114,6 +128,38 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
     }
   }
   return opts;
+}
+
+export interface MaterializedCheckout {
+  dir: string;
+  cleanup: () => void;
+}
+
+/** Materializes a case's multi-file fixture and .pr-review metadata into a temporary checkout directory. */
+export function materializeCaseCheckout(c: EvalCase, diff: string): MaterializedCheckout {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `litecr-eval-${c.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-`));
+  const rootReal = fs.realpathSync(dir);
+  for (const [rel, content] of Object.entries(c.files || {})) {
+    const clean = rel.replace(/\\/g, '/').trim();
+    if (!clean || clean.startsWith('/') || /^[a-zA-Z]:/.test(clean) || clean.split('/').includes('..')) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw new Error(`unsafe fixture path: ${rel}`);
+    }
+    const target = path.resolve(rootReal, clean);
+    if (!target.startsWith(rootReal + path.sep)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw new Error(`fixture path escapes temp root: ${rel}`);
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content, 'utf8');
+  }
+  fs.mkdirSync(path.join(rootReal, '.pr-review'), { recursive: true });
+  fs.writeFileSync(path.join(rootReal, DIFF_FILE), diff, 'utf8');
+  fs.writeFileSync(path.join(rootReal, LOG_FILE), `eval-head ${c.prTitle || c.title}\n`, 'utf8');
+  return {
+    dir: rootReal,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
 }
 
 async function resolveCaseDiff(c: EvalCase): Promise<string> {
@@ -162,41 +208,94 @@ async function runSingleCasePass(
     head: { sha: head, ref: 'eval-head' },
     base: { sha: base, ref: 'main' },
   };
-  const prompt = buildDiffPrompt({
-    bot: 'litecr-eval',
-    repo,
-    pr,
-    diff,
-    truncated: false,
-  });
-  const first = await reviewWithModelWithUsage<ModelReviewOutput>({
-    model: opts.model,
-    prompt,
-    schema: RESULT_SCHEMA,
-    env,
-  });
-  let totalCost = estimateUsageCostUsd(opts.model, first.usage) ?? 0;
-  let parsed: ModelReviewOutput = first.output;
+  const hasFiles = Boolean(c.files && Object.keys(c.files).length > 0);
+  const useCheckout = opts.mode === 'checkout' || (opts.mode === 'auto' && hasFiles);
+  let totalCost = 0;
+  let parsed: ModelReviewOutput;
 
-  const candidates = selectVerifyCandidates(parsed.comments || [], opts.verifyMode);
-  if (candidates.length > 0) {
-    const verifyPrompt = buildVerifyPrompt({
+  if (useCheckout) {
+    const checkout = materializeCaseCheckout(c, diff);
+    try {
+      const prompt = buildPrompt({
+        bot: 'litecr-eval',
+        repo,
+        pr,
+        base,
+        head,
+      });
+      const first = await runAgentWithUsage<ModelReviewOutput>({
+        cwd: checkout.dir,
+        model: opts.model,
+        prompt,
+        schema: RESULT_SCHEMA,
+        env,
+        timeoutMs: 180_000,
+      });
+      totalCost += estimateUsageCostUsd(opts.model, first.usage) ?? 0;
+      parsed = first.output;
+
+      const candidates = selectVerifyCandidates(parsed.comments || [], opts.verifyMode);
+      if (candidates.length > 0) {
+        const verifyPrompt = buildVerifyPrompt({
+          bot: 'litecr-eval',
+          repo,
+          pr,
+          base,
+          head,
+          candidatesText: formatVerifyCandidates(candidates),
+        });
+        const verified = await runAgentWithUsage({
+          cwd: checkout.dir,
+          model: opts.verifyModel,
+          prompt: verifyPrompt,
+          schema: VERIFY_SCHEMA,
+          env,
+          timeoutMs: 120_000,
+        });
+        totalCost += estimateUsageCostUsd(opts.verifyModel, verified.usage) ?? 0;
+        const decisions = validateVerifyResult(verified.output);
+        parsed = applyVerifyDecisions(parsed, decisions, candidates).result;
+      }
+    } finally {
+      checkout.cleanup();
+    }
+  } else {
+    const prompt = buildDiffPrompt({
       bot: 'litecr-eval',
       repo,
       pr,
-      base,
-      head,
-      candidatesText: formatVerifyCandidates(candidates),
+      diff,
+      truncated: false,
     });
-    const verified = await reviewWithModelWithUsage({
-      model: opts.verifyModel,
-      prompt: `${verifyPrompt}\n\n<pr-diff>\n${diff}\n</pr-diff>`,
-      schema: VERIFY_SCHEMA,
+    const first = await reviewWithModelWithUsage<ModelReviewOutput>({
+      model: opts.model,
+      prompt,
+      schema: RESULT_SCHEMA,
       env,
     });
-    totalCost += estimateUsageCostUsd(opts.verifyModel, verified.usage) ?? 0;
-    const decisions = validateVerifyResult(verified.output);
-    parsed = applyVerifyDecisions(parsed, decisions, candidates).result;
+    totalCost += estimateUsageCostUsd(opts.model, first.usage) ?? 0;
+    parsed = first.output;
+
+    const candidates = selectVerifyCandidates(parsed.comments || [], opts.verifyMode);
+    if (candidates.length > 0) {
+      const verifyPrompt = buildVerifyPrompt({
+        bot: 'litecr-eval',
+        repo,
+        pr,
+        base,
+        head,
+        candidatesText: formatVerifyCandidates(candidates),
+      });
+      const verified = await reviewWithModelWithUsage({
+        model: opts.verifyModel,
+        prompt: `${verifyPrompt}\n\n<pr-diff>\n${diff}\n</pr-diff>`,
+        schema: VERIFY_SCHEMA,
+        env,
+      });
+      totalCost += estimateUsageCostUsd(opts.verifyModel, verified.usage) ?? 0;
+      const decisions = validateVerifyResult(verified.output);
+      parsed = applyVerifyDecisions(parsed, decisions, candidates).result;
+    }
   }
 
   return {
