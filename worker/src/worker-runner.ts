@@ -230,7 +230,7 @@ export async function advanceWorkerRunStage(
   const { task } = state;
 
   if (state.stage === 'prepare') {
-    const prep = await prepareReviewContext(task, { gh, config, log });
+    const prep = await prepareReviewContext(task, { gh, config, log, allowCheckWait: false });
     if ('status' in prep) {
       return { done: true, result: prep };
     }

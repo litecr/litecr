@@ -132,6 +132,8 @@ export interface BuildPromptArgs {
   pr: PromptPullRequest | GitHubPullRequest;
   base: string;
   head: string;
+  diffFile?: string;
+  shardNote?: string;
   diffStat?: string;
   previous?: string;
   pathInstructions?: string;
@@ -146,6 +148,8 @@ export function buildPrompt({
   pr,
   base,
   head,
+  diffFile = DIFF_FILE,
+  shardNote = '',
   diffStat = '',
   previous = '',
   pathInstructions = '',
@@ -157,14 +161,14 @@ export function buildPrompt({
   const diffStatBlock = diffStat ? `\nChanged files summary:\n${diffStat}\n` : '';
   return `You are ${bot}, an automated code reviewer for GitHub pull request ${repo}#${pr.number}: "${pr.title}".
 The working directory is a checkout of the PR head (${head}). The PR's changes (\`git diff ${base}...${head}\`) are in
-${DIFF_FILE}${excludedNote} and its commits in ${LOG_FILE}; the files under .pr-review/ are not part of the PR.
-
+${diffFile}${excludedNote} and its commits in ${LOG_FILE}; the files under .pr-review/ are not part of the PR.
+${shardNote ? '\n' + shardNote + '\n' : ''}
 PR description:
 ${(pr.body || '(none)').slice(0, 6000)}
 ${diffStatBlock}${linkedIssues ? '\n' + linkedIssues + '\n' : ''}${failedChecks ? '\n' + failedChecks + '\n' : ''}${pathInstructions ? '\n' + pathInstructions + '\n' : ''}${previous ? '\n' + previous + '\n' : ''}
 Do this:
 1. Read the repository's AGENTS.md / CLAUDE.md / CONTRIBUTING.md / .github/copilot-instructions.md / .github/review-bot.md (root and in directories the PR touches) if present; their rules count${pathInstructions ? ' alongside the path-specific instructions above' : ''}.
-2. Read the full diff (${DIFF_FILE})${previous ? ', focusing on what changed since your previous review,' : ''} then read the surrounding code as needed to understand it.${linkedIssues ? ' Check that the changes address the linked issues without missing edge cases or regressions.' : ''}
+2. Read the full diff (${diffFile})${previous ? ', focusing on what changed since your previous review,' : ''} then read the surrounding code as needed to understand it.${linkedIssues ? ' Check that the changes address the linked issues without missing edge cases or regressions.' : ''}
 3. ${STANDARDS}
 4. Verify every suspicion against the code before reporting it. Drop anything you cannot back with a concrete scenario.
 5. Do not modify any files.

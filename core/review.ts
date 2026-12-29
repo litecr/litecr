@@ -14,6 +14,13 @@ import { previousSection, BASE_MERGED_NOTE } from './history.ts';
 import { formatLinkedIssues } from './issues.ts';
 import { formatFailedChecks } from './checks.ts';
 import { effectivePathFilters, filterDiff, matchPathInstructions, formatPathInstructions } from './repo-config.ts';
+import {
+  DEFAULT_SHARD_CONCURRENCY,
+  mapWithConcurrency,
+  mergeShardResults,
+  partitionDiffShards,
+  scopePreviousForShard,
+} from './shard.ts';
 import { resolveVerifyMode, selectVerifyCandidates, formatVerifyCandidates, validateVerifyResult, applyVerifyDecisions, computeVerifyBudgetMs } from './verify.ts';
 import { resolveDiagramMode, utf8Bytes } from './diagram-shared.ts';
 import {
@@ -253,11 +260,7 @@ function review(
     const failedChecksText = formatFailedChecks(failedChecks, head);
     const diffStat = formatDiffStat(filtered.diff);
     const goalpostFreeze = repoConfig?.goalpost_freeze !== false;
-    const prompt = buildPrompt({
-      bot: config.bot, repo, pr, base, head, diffStat,
-      previous: previousSection(previous, { head, sinceDiff, sinceNote, rewritten, goalpostFreeze }),
-      pathInstructions, linkedIssues: linkedIssuesText, failedChecks: failedChecksText, excludedFiles: filtered.excludedFiles.length,
-    });
+    const prevText = previousSection(previous, { head, sinceDiff, sinceNote, rewritten, goalpostFreeze });
     let totalUsage = emptyUsageStats();
     let stageCostSum = 0;
     let hasStageCost = false;
@@ -268,12 +271,63 @@ function review(
         hasStageCost = true;
       }
     };
+
+    const rawShardMax = process.env.REVIEW_SHARD_MAX?.trim();
+    const parsedShardMax = rawShardMax ? Number(rawShardMax) : Number.NaN;
+    const shards = partitionDiffShards(filtered.diff, {
+      minFiles: Number(process.env.REVIEW_SHARD_MIN_FILES) || undefined,
+      minBytes: Number(process.env.REVIEW_SHARD_MIN_BYTES) || undefined,
+      maxShards: Number.isFinite(parsedShardMax) ? parsedShardMax : undefined,
+    });
     const reviewStart = Date.now();
-    const mainRun = await runModel(run, prompt, config);
+    let parsed: ModelReviewOutput;
+    if (shards && shards.length >= 2) {
+      log(`sharded review: ${shards.length} shards for ${filtered.includedFiles.length} files`);
+      const shardOutputs = await mapWithConcurrency(shards, DEFAULT_SHARD_CONCURRENCY, async shard => {
+        const shardFile = `.pr-review/shard-${shard.index + 1}.diff`;
+        fs.writeFileSync(path.join(run, shardFile), shard.diff);
+        const shardInstructions = formatPathInstructions(matchPathInstructions(repoConfig, shard.files));
+        const { scoped: shardPrevious, otherFindings } = scopePreviousForShard(previous, shard, shards);
+        const shardPrevText = previousSection(shardPrevious, { head, sinceDiff, sinceNote, rewritten, goalpostFreeze });
+        const otherPrevNote = otherFindings.length
+          ? `\nEarlier findings owned by other shards (do NOT repeat in "comments" or evaluate in "previous"): ${otherFindings.slice(0, 15).map(f => `#${f.ref} (${f.path || '?'}${f.line ? ':' + f.line : ''}: ${f.title})`).join('; ')}.`
+          : '';
+        const shardNote = `Sharded review pass ${shard.index + 1}/${shards.length} (focus area: ${shard.label}; ${shard.files.length} files). `
+          + `Review every file in ${shardFile}: ${shard.files.slice(0, 20).join(', ')}${shard.files.length > 20 ? `, ... (+${shard.files.length - 20} more)` : ''}. `
+          + `The full PR diff is still available in ${DIFF_FILE} and you may read any file in the checkout to verify cross-module callers and contracts.${otherPrevNote}`;
+        const shardPrompt = buildPrompt({
+          bot: config.bot,
+          repo,
+          pr,
+          base,
+          head,
+          diffFile: shardFile,
+          shardNote,
+          diffStat: formatDiffStat(shard.diff),
+          previous: shardPrevText,
+          pathInstructions: shardInstructions,
+          linkedIssues: linkedIssuesText,
+          failedChecks: failedChecksText,
+          excludedFiles: filtered.excludedFiles.length,
+        });
+        const shardRun = await runModel(run, shardPrompt, config);
+        totalUsage = addUsageStats(totalUsage, shardRun.usage);
+        addStageCost(config.model, shardRun.usage);
+        return parseResult<ModelReviewOutput>(shardRun.output);
+      });
+      parsed = mergeShardResults(shardOutputs);
+    } else {
+      const prompt = buildPrompt({
+        bot: config.bot, repo, pr, base, head, diffStat,
+        previous: prevText,
+        pathInstructions, linkedIssues: linkedIssuesText, failedChecks: failedChecksText, excludedFiles: filtered.excludedFiles.length,
+      });
+      const mainRun = await runModel(run, prompt, config);
+      totalUsage = addUsageStats(totalUsage, mainRun.usage);
+      addStageCost(config.model, mainRun.usage);
+      parsed = parseResult<ModelReviewOutput>(mainRun.output);
+    }
     const reviewMs = Date.now() - reviewStart;
-    totalUsage = addUsageStats(totalUsage, mainRun.usage);
-    addStageCost(config.model, mainRun.usage);
-    const parsed = parseResult<ModelReviewOutput>(mainRun.output);
     let finalResult = parsed;
     let verifyDropped = 0;
     let verifyDowngraded = 0;
