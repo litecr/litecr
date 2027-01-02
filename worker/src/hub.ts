@@ -376,6 +376,7 @@ export class Hub extends DurableObject<WorkerEnv> {
   httpRunnerToken: string | null = null;
   workerOrigin = '';
   checkChains: Map<number, Promise<void>>;
+  diagramChains: Map<string, Promise<void>>;
   app: GitHubApp;
   provider: ProviderNode<LoadedTask>;
   dispatching = false;
@@ -400,6 +401,7 @@ export class Hub extends DurableObject<WorkerEnv> {
       try { this.sql.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch {} // the task's Check Run, visibility, and what it reports
     }
     this.checkChains = new Map();
+    this.diagramChains = new Map();
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, at INTEGER NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS worker_runs (task_id INTEGER PRIMARY KEY, state_json TEXT NOT NULL, updated_at INTEGER NOT NULL)');
@@ -1903,7 +1905,9 @@ export class Hub extends DurableObject<WorkerEnv> {
     if (!t || t.state !== 'assigned' || !mayReport(t) || Number(m.attempt) !== t.attempts) return false;
     if (m.status === 'done' || m.status === 'skipped') {
       if (m.status === 'done' && Array.isArray(m.resolve) && m.resolve.length) await this.resolveThreads(t, m.resolve.slice(0, 50));
-      if (m.status === 'done' && this.cfg.diagrams && m.diagram && !['thread', 'control'].includes(t.trigger)) await this.publishTaskDiagram(t, m.diagram);
+      const diagramTarget = m.status === 'done' && this.cfg.diagrams && m.diagram && !['thread', 'control'].includes(t.trigger)
+        ? { installation_id: t.installation_id, repo: t.repo, pr: t.pr, head_sha: t.head_sha }
+        : null;
       if (m.status === 'done' && !['thread', 'pause', 'resume'].includes(t.trigger)) {
         const metrics = sanitizeReviewRoundMetrics(m.metrics) || (
           (m.head || t.head_sha)
@@ -1959,6 +1963,7 @@ export class Hub extends DurableObject<WorkerEnv> {
           review_url: m.reviewUrl ? String(m.reviewUrl).slice(0, 300) : null,
         });
       }
+      if (diagramTarget) this.publishTaskDiagramLater(diagramTarget, m.diagram);
     } else {
       this.failed(t, String(m.reason || 'failed'));
     }
@@ -2041,10 +2046,29 @@ export class Hub extends DurableObject<WorkerEnv> {
   }
 
   /**
+   * Publishes runner-rendered PR diagram SVGs in the background via `ctx.waitUntil`, serialized per PR,
+   * so Check completion and subsequent task dispatch are never blocked on GitHub Git Data API round-trips.
+   */
+  publishTaskDiagramLater(
+    target: Pick<LoadedTask, 'installation_id' | 'repo' | 'pr' | 'head_sha'>,
+    diagram: unknown,
+  ): void {
+    const key = `${target.repo}#${target.pr}`;
+    const prev = this.diagramChains.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(() => this.publishTaskDiagram(target, diagram));
+    this.diagramChains.set(key, next);
+    next.finally(() => { if (this.diagramChains.get(key) === next) this.diagramChains.delete(key); });
+    this.ctx.waitUntil(next);
+  }
+
+  /**
    * Publishes runner-rendered PR diagram SVGs onto the repository's orphan asset branch and upserts a
    * sticky diagram comment. Only the Worker holds `contents: write`, briefly and for this repository.
    */
-  async publishTaskDiagram(t: LoadedTask, diagram: unknown): Promise<void> {
+  async publishTaskDiagram(
+    t: Pick<LoadedTask, 'installation_id' | 'repo' | 'pr' | 'head_sha'>,
+    diagram: unknown,
+  ): Promise<void> {
     try {
       await publishDiagram({
         app: this.app,

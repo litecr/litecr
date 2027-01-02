@@ -25,6 +25,7 @@ import {
   buildDiagramPrompt,
   buildDiagramRepairPrompt,
   isMaterialDiff,
+  shouldSkipIncrementalDiagram,
   computeDiagramBudgetMs,
   renderDiagramBundle,
   isRecoverableDiagramError,
@@ -669,3 +670,131 @@ test('self-hosted runner delivers oversized results via HTTP POST /tasks/:id/res
     fs.rmSync(git.root, { recursive: true, force: true });
   }
 });
+
+test('shouldSkipIncrementalDiagram skips trivial follow-ups after material rounds but regenerates when material or forced', () => {
+  const materialDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    ...Array.from({ length: 50 }, (_, i) => `+export const a${i} = ${i};`),
+    'diff --git a/src/b.ts b/src/b.ts',
+    '--- a/src/b.ts',
+    '+++ b/src/b.ts',
+    ...Array.from({ length: 30 }, (_, i) => `+export const b${i} = ${i};`),
+  ].join('\n');
+  const trivialDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '-export const a0 = 0;',
+    '+export const a0 = 1;',
+  ].join('\n');
+
+  const skipRes = shouldSkipIncrementalDiagram({
+    base: '0'.repeat(40),
+    previousSha: SAMPLE_HEAD,
+    head: SAMPLE_HEAD_2,
+    sinceDiff: trivialDiff,
+    previousDiff: materialDiff,
+    mode: 'auto',
+    trigger: 'auto',
+  });
+  assert.equal(skipRes.skip, true);
+  assert.match(skipRes.reason || '', /incremental changes since/);
+
+  // Material incremental commit still regenerates
+  assert.equal(shouldSkipIncrementalDiagram({
+    base: '0'.repeat(40),
+    previousSha: SAMPLE_HEAD,
+    head: SAMPLE_HEAD_2,
+    sinceDiff: materialDiff,
+    previousDiff: materialDiff,
+    mode: 'auto',
+    trigger: 'auto',
+  }).skip, false);
+
+  // Crossing threshold from a previously non-material round must not skip
+  assert.equal(shouldSkipIncrementalDiagram({
+    base: '0'.repeat(40),
+    previousSha: SAMPLE_HEAD,
+    head: SAMPLE_HEAD_2,
+    sinceDiff: trivialDiff,
+    previousDiff: trivialDiff,
+    mode: 'auto',
+    trigger: 'auto',
+  }).skip, false);
+
+  // Never skip in always mode or on manual/rerun triggers
+  for (const overrides of [
+    { mode: 'always' as const, trigger: 'auto' },
+    { mode: 'auto' as const, trigger: 'command' },
+    { mode: 'auto' as const, trigger: 'rerun' },
+  ]) {
+    assert.equal(shouldSkipIncrementalDiagram({
+      base: '0'.repeat(40),
+      previousSha: SAMPLE_HEAD,
+      head: SAMPLE_HEAD_2,
+      sinceDiff: trivialDiff,
+      previousDiff: materialDiff,
+      ...overrides,
+    }).skip, false);
+  }
+});
+
+test('buildDiagramPrompt inlines small diffs safely and includes compact layout guidance', () => {
+  const prompt = buildDiagramPrompt({
+    bot: BOT,
+    repo: 'acme/app',
+    pr: { number: 3, title: 'Add cache', body: '' },
+    base: '0'.repeat(40),
+    head: SAMPLE_HEAD,
+    mode: 'auto',
+    inlineDiff: 'diff --git a/src/cache.ts b/src/cache.ts\n+export const x = 1;',
+  });
+  assert.match(prompt, /The full PR diff is included below/);
+  assert.match(prompt, /<= 8 nodes per view/);
+  assert.match(prompt, /```diff\ndiff --git a\/src\/cache\.ts/);
+});
+
+test('runTask runs verifier and diagram concurrently and logs stage timing summary', async () => {
+  const git = makeGitRemote();
+  const gh = await startFakeGitHub({ head: git.head, bare: git.bare });
+  const logs: string[] = [];
+  const cfg = loadConfig({
+    BOT_SLUG: BOT,
+    GITHUB_API: gh.api,
+    GITHUB_GIT_BASE: git.gitBase,
+    WORK_DIR: path.join(git.root, 'wd'),
+    ANTHROPIC_API_KEY: 'test-model-key',
+    ANTHROPIC_BASE_URL: gh.api,
+    REVIEW_AUTHORS: 'alice',
+    REVIEW_VERIFY: 'all',
+    REVIEW_DIAGRAM: 'always',
+  });
+  try {
+    process.env.FAKE_REVIEW = JSON.stringify({
+      summary: 'Found one issue.',
+      comments: [{ path: 'app.js', start_line: null, line: 2, severity: 'blocking', body: '**[P1] real bug**', suggestion: null, agent_prompt: null }],
+      previous: [],
+      validation: 'Checked app.js.',
+    });
+    process.env.FAKE_VERIFY = JSON.stringify({
+      decisions: [{ id: 1, verdict: 'keep', drop_suggestion: false, reason: 'Confirmed.' }],
+      validation: 'Verified app.js:2.',
+    });
+    const out = await runTask(
+      { repo: 'acme/app', pr: 1, trigger: 'auto', headSha: git.head, diagrams: true },
+      { token: 'inst-token', config: cfg, log: (...a) => logs.push(a.join(' ')) },
+    );
+    assert.equal(out.status, 'done');
+    assert.equal(out.verdict, 'blocking');
+    assert.ok(out.diagram);
+    assert.ok(logs.some(l => /stages: review=.*verify=.*diagram=.*total=.*tokens in=/.test(l)), `expected stage summary log: ${logs.join('\n')}`);
+  } finally {
+    delete process.env.FAKE_REVIEW;
+    delete process.env.FAKE_VERIFY;
+    gh.server.close();
+    fs.rmSync(git.root, { recursive: true, force: true });
+  }
+});
+

@@ -357,7 +357,7 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: 
     const lines = text.split(/\r?\n/);
     const totalLines = lines.length;
     const startLine = clampInt(input.start_line, 1, 1, Math.max(1, totalLines));
-    const maxLines = clampInt(input.max_lines, 250, 1, 500);
+    const maxLines = clampInt(input.max_lines, 500, 1, 1000);
     const out: string[] = [];
     let chars = 0;
     let endLine = startLine - 1;
@@ -656,7 +656,7 @@ export function createCheckoutTools(cwd: string, signal?: AbortSignal, options: 
         properties: {
           path: { type: 'string', description: 'Path relative to the repository root (e.g. "src/app.ts" or ".pr-review/changes.diff").' },
           start_line: { type: 'integer', description: '1-based start line (default 1).' },
-          max_lines: { type: 'integer', description: 'Maximum lines to return (default 250, max 500).' },
+          max_lines: { type: 'integer', description: 'Maximum lines to return (default 500, max 1000).' },
         },
       }),
       execute: async input => readFile(input),
