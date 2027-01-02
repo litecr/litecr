@@ -433,6 +433,7 @@ test('discoverInstructionFiles finds root and touched-dir files while blocking s
   fs.mkdirSync(path.join(fx.root, 'unrelated'), { recursive: true });
   fs.mkdirSync(path.join(fx.root, '.github'), { recursive: true });
   fs.writeFileSync(path.join(fx.root, 'AGENTS.md'), '# root rules\n');
+  fs.symlinkSync(path.join(fx.root, 'AGENTS.md'), path.join(fx.root, 'CLAUDE.md'));
   fs.writeFileSync(path.join(fx.root, '.github', 'copilot-instructions.md'), '# copilot\n');
   fs.writeFileSync(path.join(fx.root, 'src', 'CLAUDE.md'), '# src rules\n');
   fs.writeFileSync(path.join(fx.root, 'unrelated', 'AGENTS.md'), '# untouched\n');

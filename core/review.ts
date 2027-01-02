@@ -91,16 +91,15 @@ export function discoverInstructionFiles(repoRoot: string, touchedFiles: readonl
       dir = parent;
     }
   }
-  const found: string[] = [];
+  const found = new Set<string>();
   for (const rel of candidates) {
     const resolved = resolveInsideWorktree(rootReal, rel);
     if (!resolved.ok) continue;
     try {
-      if (fs.statSync(resolved.real).isFile()) found.push(resolved.rel);
+      if (fs.statSync(resolved.real).isFile()) found.add(resolved.rel);
     } catch {}
   }
-  found.sort();
-  return found;
+  return [...found].sort();
 }
 
 export interface RunTaskContext {
