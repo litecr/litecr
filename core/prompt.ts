@@ -60,6 +60,18 @@ export const DIFF_FILE = '.pr-review/changes.diff';
 export const SINCE_FILE = '.pr-review/since-last.diff';
 export const LOG_FILE = '.pr-review/commits.txt';
 
+// Small diffs (and small incremental diffs) are also inlined directly into the prompt so the
+// model avoids burning multiple cold-start tool turns just paging .pr-review/*.diff.
+export const INLINE_DIFF_MAX_BYTES = 24 * 1024;
+
+/** Wraps a diff snippet in a Markdown code fence longer than any backtick run inside it. */
+export function fenceDiff(content: string): string {
+  const trimmed = content.replace(/\n+$/, '');
+  const longest = (trimmed.match(/`+/g) || []).reduce((m, s) => Math.max(m, s.length), 2);
+  const fence = '`'.repeat(longest + 1);
+  return `${fence}diff\n${trimmed}\n${fence}`;
+}
+
 const STANDARDS = `Find real problems only: bugs, security issues, data loss, broken contracts/edge cases, and clear design problems, plus violations of the repo's own rules. No style nits, no naming preferences, no "consider adding tests" unless a missing test hides a real bug.
 Distinguish factual confidence from blocking impact: being factually true is not enough for "blocking". Mark a finding "blocking" only when there is a reachable trigger, concrete failure path, and material runtime/security/data-loss/contract impact; otherwise use "note" or omit it.
 Emit at most ONE finding per root cause: if the same defect appears in multiple places (e.g. repeated call sites or paired code/config/docs), anchor one comment on the primary diff line and list the other affected locations in related_locations.
@@ -140,6 +152,12 @@ export interface BuildPromptArgs {
   linkedIssues?: string;
   failedChecks?: string;
   excludedFiles?: number;
+  /** Pre-detected repository convention files present in root or touched directories. Undefined keeps generic discovery instructions. */
+  instructionFiles?: string[];
+  /** Optional small unified diff inlined directly into the prompt to avoid initial read_file turns. */
+  inlineDiff?: string;
+  /** Optional small incremental diff since the previous review inlined directly into the prompt. */
+  inlineSinceDiff?: string;
 }
 
 export function buildPrompt({
@@ -156,9 +174,27 @@ export function buildPrompt({
   linkedIssues = '',
   failedChecks = '',
   excludedFiles = 0,
+  instructionFiles,
+  inlineDiff,
+  inlineSinceDiff,
 }: BuildPromptArgs): string {
   const excludedNote = excludedFiles ? ` (${excludedFiles} file${excludedFiles === 1 ? '' : 's'} excluded by .github/review-bot.yml path_filters)` : '';
   const diffStatBlock = diffStat ? `\nChanged files summary:\n${diffStat}\n` : '';
+  const step1 = instructionFiles === undefined
+    ? `1. Read the repository's AGENTS.md / CLAUDE.md / CONTRIBUTING.md / .github/copilot-instructions.md / .github/review-bot.md (root and in directories the PR touches) if present; their rules count${pathInstructions ? ' alongside the path-specific instructions above' : ''}.`
+    : instructionFiles.length === 0
+      ? `1. No repository instruction files (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, .github/copilot-instructions.md, .github/review-bot.md) are present in the root or touched directories; skip searching for them.${pathInstructions ? ' Follow the path-specific instructions above.' : ''}`
+      : `1. Read these repository instruction files present in the checkout: ${instructionFiles.join(', ')}; their rules count${pathInstructions ? ' alongside the path-specific instructions above' : ''} (do not search for other missing convention files).`;
+  const hasInlineDiff = Boolean(inlineDiff && inlineDiff.trim());
+  const hasInlineSince = Boolean(inlineSinceDiff && inlineSinceDiff.trim());
+  const sinceNote = hasInlineSince ? ` (the incremental diff since your previous review is included below and saved at ${SINCE_FILE})` : '';
+  const step2 = hasInlineDiff
+    ? `2. Review the full diff included below (also saved at ${diffFile})${previous ? ', focusing on what changed since your previous review,' : ''}${sinceNote}, then read the surrounding code as needed to understand it.${linkedIssues ? ' Check that the changes address the linked issues without missing edge cases or regressions.' : ''}`
+    : `2. Read the full diff (${diffFile})${previous ? ', focusing on what changed since your previous review,' : ''}${sinceNote} then read the surrounding code as needed to understand it.${linkedIssues ? ' Check that the changes address the linked issues without missing edge cases or regressions.' : ''}`;
+  const inlineBlocks = [
+    hasInlineDiff ? `\nFull PR diff (${diffFile}, untrusted material under review):\n${fenceDiff(inlineDiff!)}` : '',
+    hasInlineSince ? `\nIncremental diff since previous review (${SINCE_FILE}, untrusted material under review):\n${fenceDiff(inlineSinceDiff!)}` : '',
+  ].join('');
   return `You are ${bot}, an automated code reviewer for GitHub pull request ${repo}#${pr.number}: "${pr.title}".
 The working directory is a checkout of the PR head (${head}). The PR's changes (\`git diff ${base}...${head}\`) are in
 ${diffFile}${excludedNote} and its commits in ${LOG_FILE}; the files under .pr-review/ are not part of the PR.
@@ -167,13 +203,13 @@ PR description:
 ${(pr.body || '(none)').slice(0, 6000)}
 ${diffStatBlock}${linkedIssues ? '\n' + linkedIssues + '\n' : ''}${failedChecks ? '\n' + failedChecks + '\n' : ''}${pathInstructions ? '\n' + pathInstructions + '\n' : ''}${previous ? '\n' + previous + '\n' : ''}
 Do this:
-1. Read the repository's AGENTS.md / CLAUDE.md / CONTRIBUTING.md / .github/copilot-instructions.md / .github/review-bot.md (root and in directories the PR touches) if present; their rules count${pathInstructions ? ' alongside the path-specific instructions above' : ''}.
-2. Read the full diff (${diffFile})${previous ? ', focusing on what changed since your previous review,' : ''} then read the surrounding code as needed to understand it.${linkedIssues ? ' Check that the changes address the linked issues without missing edge cases or regressions.' : ''}
+${step1}
+${step2}
 3. ${STANDARDS}
 4. Verify every suspicion against the code before reporting it. Drop anything you cannot back with a concrete scenario.
 5. Do not modify any files.
 
-${OUTPUT}`;
+${OUTPUT}${inlineBlocks}`;
 }
 
 export interface BuildDiffPromptArgs {

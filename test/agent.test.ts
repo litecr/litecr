@@ -8,8 +8,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createCheckoutTools, isAnthropicModel, resolveInsideWorktree, runAgent } from '../core/agent.ts';
 import type { ModelEnv } from '../core/llm.ts';
-import { buildPrompt, formatDiffStat, RESULT_SCHEMA } from '../core/prompt.ts';
-import { runTask } from '../core/review.ts';
+import { buildPrompt, fenceDiff, formatDiffStat, RESULT_SCHEMA } from '../core/prompt.ts';
+import { discoverInstructionFiles, runTask } from '../core/review.ts';
 import { loadConfig } from '../core/config.ts';
 import type { ModelReviewOutput } from '../core/types.ts';
 import { BOT, makeGitRemote, startFakeGitHub } from './fake-github.ts';
@@ -407,4 +407,66 @@ test('runAgent sends Anthropic ephemeral cache_control on system and initial use
   assert.equal(body?.system?.[0]?.cache_control?.type, 'ephemeral');
   assert.equal(body?.messages?.[0]?.content?.[0]?.cache_control?.type, 'ephemeral');
 });
+
+test('read_file defaults to 500 lines and supports up to 1000 lines', async t => {
+  const fx = makeFixtureRepo();
+  t.after(fx.cleanup);
+  const longLines = Array.from({ length: 620 }, (_, i) => `const v${i + 1} = ${i + 1};`).join('\n') + '\n';
+  fs.writeFileSync(path.join(fx.root, 'src', 'long.ts'), longLines);
+  const tools = createCheckoutTools(fx.root);
+  const execCtx = { toolCallId: 't-long', messages: [], context: {} } as Parameters<NonNullable<typeof tools.read_file.execute>>[1];
+
+  const defRead = await tools.read_file.execute!({ path: 'src/long.ts' }, execCtx) as Record<string, unknown>;
+  assert.equal(defRead.start_line, 1);
+  assert.equal(defRead.end_line, 500);
+  assert.equal(defRead.truncated, true);
+
+  const bigRead = await tools.read_file.execute!({ path: 'src/long.ts', max_lines: 1000 }, execCtx) as Record<string, unknown>;
+  assert.equal(bigRead.end_line, 621);
+  assert.equal(bigRead.truncated, false);
+});
+
+test('discoverInstructionFiles finds root and touched-dir files while blocking symlinks and missing paths', t => {
+  const fx = makeFixtureRepo();
+  t.after(fx.cleanup);
+  fs.mkdirSync(path.join(fx.root, 'src', 'nested'), { recursive: true });
+  fs.mkdirSync(path.join(fx.root, 'unrelated'), { recursive: true });
+  fs.mkdirSync(path.join(fx.root, '.github'), { recursive: true });
+  fs.writeFileSync(path.join(fx.root, 'AGENTS.md'), '# root rules\n');
+  fs.writeFileSync(path.join(fx.root, '.github', 'copilot-instructions.md'), '# copilot\n');
+  fs.writeFileSync(path.join(fx.root, 'src', 'CLAUDE.md'), '# src rules\n');
+  fs.writeFileSync(path.join(fx.root, 'unrelated', 'AGENTS.md'), '# untouched\n');
+  fs.symlinkSync(fx.outside, path.join(fx.root, 'CONTRIBUTING.md'));
+
+  const found = discoverInstructionFiles(fx.root, ['src/nested/file.ts']);
+  assert.deepEqual(found, ['.github/copilot-instructions.md', 'AGENTS.md', 'src/CLAUDE.md']);
+  assert.ok(!found.includes('CONTRIBUTING.md'), 'escaping symlink must be ignored');
+  assert.ok(!found.includes('unrelated/AGENTS.md'), 'untouched directory instruction file must be ignored');
+});
+
+test('buildPrompt handles pre-detected instructionFiles and safely fences inline diffs', () => {
+  const baseArgs = {
+    bot: BOT,
+    repo: 'acme/app',
+    pr: { number: 7, title: 'Fix parser', body: '' },
+    base: 'a'.repeat(40),
+    head: 'b'.repeat(40),
+  };
+
+  const pNone = buildPrompt({ ...baseArgs, instructionFiles: [] });
+  assert.match(pNone, /No repository instruction files .* skip searching for them/);
+
+  const pFound = buildPrompt({
+    ...baseArgs,
+    instructionFiles: ['AGENTS.md', 'src/CLAUDE.md'],
+    inlineDiff: 'diff --git a/a.md b/a.md\n+```ts\n+const x = 1;\n+```',
+    inlineSinceDiff: 'diff --git a/a.md b/a.md\n+const y = 2;',
+  });
+  assert.match(pFound, /Read these repository instruction files present in the checkout: AGENTS\.md, src\/CLAUDE\.md/);
+  assert.match(pFound, /Review the full diff included below/);
+  assert.match(pFound, /````diff\ndiff --git a\/a\.md b\/a\.md\n\+```ts/);
+  assert.match(pFound, /Incremental diff since previous review/);
+  assert.equal(fenceDiff('a\n```b\nc'), '````diff\na\n```b\nc\n````');
+});
+
 
